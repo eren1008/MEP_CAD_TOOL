@@ -1,5 +1,5 @@
 #define MyAppName "MEP, Fire Fighting, Fire Alarm & Life Safety Tool (AutoCAD 2020-2027)"
-#define MyAppVersion "8.3.0"
+#define MyAppVersion "8.4.0"
 #define MyAppPublisher "Eng. Ahmed Reda"
 #define BundleFolder "HvacDuctTool.bundle"
 
