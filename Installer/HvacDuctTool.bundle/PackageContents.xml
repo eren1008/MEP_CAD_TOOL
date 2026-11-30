@@ -1,0 +1,242 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ApplicationPackage SchemaVersion="1.0"
+                    AutodeskProduct="AutoCAD"
+                    ProductType="Application"
+                    Name="MEP, Fire Fighting, Fire Alarm, CO &amp; Life Safety Auto-Design Suite"
+                    AppVersion="8.3.0"
+                    Description="Universal Automatic MEP, HVAC Duct/ESP, Fire Fighting, Fire Alarm, CO &amp; Life Safety Plugin (AutoCAD 2020-2027) - Prepared by Eng. Ahmed Reda"
+                    Author="Eng. Ahmed Reda"
+                    ProductCode="{A1B2C3D4-E5F6-4789-A012-3456789ABCDE}"
+                    UpgradeCode="{F1E2D3C4-B5A6-4987-9012-EDCBA9876543}">
+
+  <CompanyDetails Name="Eng. Ahmed Reda - Senior Mechanical Engineer" Phone="+966567161956" />
+
+  <!-- AutoCAD 2020, 2021, 2022, 2023, 2024 (.NET Framework 4.7 / 4.8) -->
+  <Components Description="AutoCAD 2020-2024">
+    <RuntimeRequirements OS="Win64" Platform="AutoCAD*" SeriesMin="R23.1" SeriesMax="R24.3" />
+    <ComponentEntry AppName="HvacDuctPlugin"
+                    Version="8.3.0"
+                    ModuleName="./Contents/2020_2024/HvacDuctPlugin.dll"
+                    AppDescription="Complete Automatic MEP &amp; Life Safety Engine (2020-2024)"
+                    AppType=".Net"
+                    LoadOnAutoCADStartup="True">
+      <Commands GroupName="MEP_CAD_CMDS">
+        <Command Local="AUTO_DUCT_DESIGN" Global="AUTO_DUCT_DESIGN" />
+        <Command Local="DRAW_DUCT_CONT" Global="DRAW_DUCT_CONT" />
+        <Command Local="TAG_DUCT_CFM" Global="TAG_DUCT_CFM" />
+        <Command Local="ADD_DUCT_INSULATION" Global="ADD_DUCT_INSULATION" />
+        <Command Local="DRAW_DUCT_BRANCH" Global="DRAW_DUCT_BRANCH" />
+        <Command Local="INSERT_VCD" Global="INSERT_VCD" />
+        <Command Local="INSERT_FD" Global="INSERT_FD" />
+        <Command Local="INSERT_FSD" Global="INSERT_FSD" />
+        <Command Local="INSERT_SIDE_GRILLE" Global="INSERT_SIDE_GRILLE" />
+        <Command Local="INSERT_CEILING_DIFF" Global="INSERT_CEILING_DIFF" />
+        <Command Local="INSERT_SEF" Global="INSERT_SEF" />
+        <Command Local="INSERT_AHU" Global="INSERT_AHU" />
+        <Command Local="DRAW_PIPE_STEEL" Global="DRAW_PIPE_STEEL" />
+        <Command Local="DRAW_PIPE_PVC" Global="DRAW_PIPE_PVC" />
+        <Command Local="DRAW_PIPE_PPR" Global="DRAW_PIPE_PPR" />
+        <Command Local="DRAW_PIPE_HDPE" Global="DRAW_PIPE_HDPE" />
+        <Command Local="DRAW_PIPE_BRANCH" Global="DRAW_PIPE_BRANCH" />
+        <Command Local="INSERT_PIPE_VALVE" Global="INSERT_PIPE_VALVE" />
+        <Command Local="INSERT_PIPE_RISER" Global="INSERT_PIPE_RISER" />
+        <Command Local="INSERT_DRAIN_ACC" Global="INSERT_DRAIN_ACC" />
+        <Command Local="INSERT_WATER_ACC" Global="INSERT_WATER_ACC" />
+        <Command Local="AUTO_FIRE_PLAN" Global="AUTO_FIRE_PLAN" />
+        <Command Local="AUTO_SPRINKLER_LAYOUT" Global="AUTO_SPRINKLER_LAYOUT" />
+        <Command Local="INSERT_SPRINKLER" Global="INSERT_SPRINKLER" />
+        <Command Local="DRAW_PIPE_FIRE" Global="DRAW_PIPE_FIRE" />
+        <Command Local="INSERT_FIRE_VALVE" Global="INSERT_FIRE_VALVE" />
+        <Command Local="INSERT_ZCV" Global="INSERT_ZCV" />
+        <Command Local="INSERT_FIRE_PUMP" Global="INSERT_FIRE_PUMP" />
+        <Command Local="INSERT_FIRE_EQ" Global="INSERT_FIRE_EQ" />
+        <Command Local="DRAW_PIPE_GAS" Global="DRAW_PIPE_GAS" />
+        <Command Local="INSERT_GAS_CYL" Global="INSERT_GAS_CYL" />
+        <Command Local="INSERT_GAS_NOZZLE" Global="INSERT_GAS_NOZZLE" />
+        <Command Local="INSERT_GAS_PANEL" Global="INSERT_GAS_PANEL" />
+        <Command Local="FIRE_PUMP_CALC" Global="FIRE_PUMP_CALC" />
+        <Command Local="AUTO_FIRE_ALARM" Global="AUTO_FIRE_ALARM" />
+        <Command Local="INSERT_FA_DETECTOR" Global="INSERT_FA_DETECTOR" />
+        <Command Local="DRAW_FA_CABLE" Global="DRAW_FA_CABLE" />
+        <Command Local="INSERT_FACP" Global="INSERT_FACP" />
+        <Command Local="INSERT_FA_MODULE" Global="INSERT_FA_MODULE" />
+        <Command Local="INSERT_FA_NOTIF" Global="INSERT_FA_NOTIF" />
+        <Command Local="AUTO_CO_LAYOUT" Global="AUTO_CO_LAYOUT" />
+        <Command Local="INSERT_CO_PANEL" Global="INSERT_CO_PANEL" />
+        <Command Local="INSERT_CO_DEVICE" Global="INSERT_CO_DEVICE" />
+        <Command Local="DRAW_CO_CABLE" Global="DRAW_CO_CABLE" />
+        <Command Local="AUTO_LIFE_SAFETY_PLAN" Global="AUTO_LIFE_SAFETY_PLAN" />
+        <Command Local="LS_FIRE_WALL" Global="LS_FIRE_WALL" />
+        <Command Local="LS_PROTECTION_CHECK" Global="LS_PROTECTION_CHECK" />
+        <Command Local="LS_OCCUPANT_LOAD" Global="LS_OCCUPANT_LOAD" />
+        <Command Local="LS_TRAVEL_DISTANCE" Global="LS_TRAVEL_DISTANCE" />
+        <Command Local="LS_COMMON_PATH" Global="LS_COMMON_PATH" />
+        <Command Local="LS_EGRESS_SYMBOL" Global="LS_EGRESS_SYMBOL" />
+        <Command Local="INSERT_LEGEND_HVAC" Global="INSERT_LEGEND_HVAC" />
+        <Command Local="INSERT_LEGEND_PIPING" Global="INSERT_LEGEND_PIPING" />
+        <Command Local="INSERT_LEGEND_FIRE" Global="INSERT_LEGEND_FIRE" />
+        <Command Local="INSERT_LEGEND_FA" Global="INSERT_LEGEND_FA" />
+        <Command Local="INSERT_LEGEND_CO" Global="INSERT_LEGEND_CO" />
+        <Command Local="INSERT_LEGEND_LS" Global="INSERT_LEGEND_LS" />
+        <Command Local="INSERT_LEGEND_ALL" Global="INSERT_LEGEND_ALL" />
+        <Command Local="MEP_LICENSE_LOGIN" Global="MEP_LICENSE_LOGIN" />
+
+        <Command Local="MEP_CHECK_UPDATE" Global="MEP_CHECK_UPDATE" />
+        <Command Local="ABOUT_MEP_DEV" Global="ABOUT_MEP_DEV" />
+      </Commands>
+    </ComponentEntry>
+  </Components>
+
+  <!-- AutoCAD 2025, 2026 (.NET 8.0) -->
+  <Components Description="AutoCAD 2025-2026">
+    <RuntimeRequirements OS="Win64" Platform="AutoCAD*" SeriesMin="R25.0" SeriesMax="R25.9" />
+    <ComponentEntry AppName="HvacDuctPlugin"
+                    Version="8.3.0"
+                    ModuleName="./Contents/2025_2026/HvacDuctPlugin.dll"
+                    AppDescription="Complete Automatic MEP &amp; Life Safety Engine (2025-2026)"
+                    AppType=".Net"
+                    LoadOnAutoCADStartup="True">
+      <Commands GroupName="MEP_CAD_CMDS">
+        <Command Local="AUTO_DUCT_DESIGN" Global="AUTO_DUCT_DESIGN" />
+        <Command Local="DRAW_DUCT_CONT" Global="DRAW_DUCT_CONT" />
+        <Command Local="TAG_DUCT_CFM" Global="TAG_DUCT_CFM" />
+        <Command Local="ADD_DUCT_INSULATION" Global="ADD_DUCT_INSULATION" />
+        <Command Local="DRAW_DUCT_BRANCH" Global="DRAW_DUCT_BRANCH" />
+        <Command Local="INSERT_VCD" Global="INSERT_VCD" />
+        <Command Local="INSERT_FD" Global="INSERT_FD" />
+        <Command Local="INSERT_FSD" Global="INSERT_FSD" />
+        <Command Local="INSERT_SIDE_GRILLE" Global="INSERT_SIDE_GRILLE" />
+        <Command Local="INSERT_CEILING_DIFF" Global="INSERT_CEILING_DIFF" />
+        <Command Local="INSERT_SEF" Global="INSERT_SEF" />
+        <Command Local="INSERT_AHU" Global="INSERT_AHU" />
+        <Command Local="DRAW_PIPE_STEEL" Global="DRAW_PIPE_STEEL" />
+        <Command Local="DRAW_PIPE_PVC" Global="DRAW_PIPE_PVC" />
+        <Command Local="DRAW_PIPE_PPR" Global="DRAW_PIPE_PPR" />
+        <Command Local="DRAW_PIPE_HDPE" Global="DRAW_PIPE_HDPE" />
+        <Command Local="DRAW_PIPE_BRANCH" Global="DRAW_PIPE_BRANCH" />
+        <Command Local="INSERT_PIPE_VALVE" Global="INSERT_PIPE_VALVE" />
+        <Command Local="INSERT_PIPE_RISER" Global="INSERT_PIPE_RISER" />
+        <Command Local="INSERT_DRAIN_ACC" Global="INSERT_DRAIN_ACC" />
+        <Command Local="INSERT_WATER_ACC" Global="INSERT_WATER_ACC" />
+        <Command Local="AUTO_FIRE_PLAN" Global="AUTO_FIRE_PLAN" />
+        <Command Local="AUTO_SPRINKLER_LAYOUT" Global="AUTO_SPRINKLER_LAYOUT" />
+        <Command Local="INSERT_SPRINKLER" Global="INSERT_SPRINKLER" />
+        <Command Local="DRAW_PIPE_FIRE" Global="DRAW_PIPE_FIRE" />
+        <Command Local="INSERT_FIRE_VALVE" Global="INSERT_FIRE_VALVE" />
+        <Command Local="INSERT_ZCV" Global="INSERT_ZCV" />
+        <Command Local="INSERT_FIRE_PUMP" Global="INSERT_FIRE_PUMP" />
+        <Command Local="INSERT_FIRE_EQ" Global="INSERT_FIRE_EQ" />
+        <Command Local="DRAW_PIPE_GAS" Global="DRAW_PIPE_GAS" />
+        <Command Local="INSERT_GAS_CYL" Global="INSERT_GAS_CYL" />
+        <Command Local="INSERT_GAS_NOZZLE" Global="INSERT_GAS_NOZZLE" />
+        <Command Local="INSERT_GAS_PANEL" Global="INSERT_GAS_PANEL" />
+        <Command Local="FIRE_PUMP_CALC" Global="FIRE_PUMP_CALC" />
+        <Command Local="AUTO_FIRE_ALARM" Global="AUTO_FIRE_ALARM" />
+        <Command Local="INSERT_FA_DETECTOR" Global="INSERT_FA_DETECTOR" />
+        <Command Local="DRAW_FA_CABLE" Global="DRAW_FA_CABLE" />
+        <Command Local="INSERT_FACP" Global="INSERT_FACP" />
+        <Command Local="INSERT_FA_MODULE" Global="INSERT_FA_MODULE" />
+        <Command Local="INSERT_FA_NOTIF" Global="INSERT_FA_NOTIF" />
+        <Command Local="AUTO_CO_LAYOUT" Global="AUTO_CO_LAYOUT" />
+        <Command Local="INSERT_CO_PANEL" Global="INSERT_CO_PANEL" />
+        <Command Local="INSERT_CO_DEVICE" Global="INSERT_CO_DEVICE" />
+        <Command Local="DRAW_CO_CABLE" Global="DRAW_CO_CABLE" />
+        <Command Local="AUTO_LIFE_SAFETY_PLAN" Global="AUTO_LIFE_SAFETY_PLAN" />
+        <Command Local="LS_FIRE_WALL" Global="LS_FIRE_WALL" />
+        <Command Local="LS_PROTECTION_CHECK" Global="LS_PROTECTION_CHECK" />
+        <Command Local="LS_OCCUPANT_LOAD" Global="LS_OCCUPANT_LOAD" />
+        <Command Local="LS_TRAVEL_DISTANCE" Global="LS_TRAVEL_DISTANCE" />
+        <Command Local="LS_COMMON_PATH" Global="LS_COMMON_PATH" />
+        <Command Local="LS_EGRESS_SYMBOL" Global="LS_EGRESS_SYMBOL" />
+        <Command Local="INSERT_LEGEND_HVAC" Global="INSERT_LEGEND_HVAC" />
+        <Command Local="INSERT_LEGEND_PIPING" Global="INSERT_LEGEND_PIPING" />
+        <Command Local="INSERT_LEGEND_FIRE" Global="INSERT_LEGEND_FIRE" />
+        <Command Local="INSERT_LEGEND_FA" Global="INSERT_LEGEND_FA" />
+        <Command Local="INSERT_LEGEND_CO" Global="INSERT_LEGEND_CO" />
+        <Command Local="INSERT_LEGEND_LS" Global="INSERT_LEGEND_LS" />
+        <Command Local="INSERT_LEGEND_ALL" Global="INSERT_LEGEND_ALL" />
+        <Command Local="MEP_LICENSE_LOGIN" Global="MEP_LICENSE_LOGIN" />
+
+        <Command Local="MEP_CHECK_UPDATE" Global="MEP_CHECK_UPDATE" />
+        <Command Local="ABOUT_MEP_DEV" Global="ABOUT_MEP_DEV" />
+      </Commands>
+    </ComponentEntry>
+  </Components>
+
+  <!-- AutoCAD 2027 (.NET 10.0) -->
+  <Components Description="AutoCAD 2027">
+    <RuntimeRequirements OS="Win64" Platform="AutoCAD*" SeriesMin="R26.0" SeriesMax="R26.9" />
+    <ComponentEntry AppName="HvacDuctPlugin"
+                    Version="8.3.0"
+                    ModuleName="./Contents/2027/HvacDuctPlugin.dll"
+                    AppDescription="Complete Automatic MEP &amp; Life Safety Engine (2027)"
+                    AppType=".Net"
+                    LoadOnAutoCADStartup="True">
+      <Commands GroupName="MEP_CAD_CMDS">
+        <Command Local="AUTO_DUCT_DESIGN" Global="AUTO_DUCT_DESIGN" />
+        <Command Local="DRAW_DUCT_CONT" Global="DRAW_DUCT_CONT" />
+        <Command Local="TAG_DUCT_CFM" Global="TAG_DUCT_CFM" />
+        <Command Local="ADD_DUCT_INSULATION" Global="ADD_DUCT_INSULATION" />
+        <Command Local="DRAW_DUCT_BRANCH" Global="DRAW_DUCT_BRANCH" />
+        <Command Local="INSERT_VCD" Global="INSERT_VCD" />
+        <Command Local="INSERT_FD" Global="INSERT_FD" />
+        <Command Local="INSERT_FSD" Global="INSERT_FSD" />
+        <Command Local="INSERT_SIDE_GRILLE" Global="INSERT_SIDE_GRILLE" />
+        <Command Local="INSERT_CEILING_DIFF" Global="INSERT_CEILING_DIFF" />
+        <Command Local="INSERT_SEF" Global="INSERT_SEF" />
+        <Command Local="INSERT_AHU" Global="INSERT_AHU" />
+        <Command Local="DRAW_PIPE_STEEL" Global="DRAW_PIPE_STEEL" />
+        <Command Local="DRAW_PIPE_PVC" Global="DRAW_PIPE_PVC" />
+        <Command Local="DRAW_PIPE_PPR" Global="DRAW_PIPE_PPR" />
+        <Command Local="DRAW_PIPE_HDPE" Global="DRAW_PIPE_HDPE" />
+        <Command Local="DRAW_PIPE_BRANCH" Global="DRAW_PIPE_BRANCH" />
+        <Command Local="INSERT_PIPE_VALVE" Global="INSERT_PIPE_VALVE" />
+        <Command Local="INSERT_PIPE_RISER" Global="INSERT_PIPE_RISER" />
+        <Command Local="INSERT_DRAIN_ACC" Global="INSERT_DRAIN_ACC" />
+        <Command Local="INSERT_WATER_ACC" Global="INSERT_WATER_ACC" />
+        <Command Local="AUTO_FIRE_PLAN" Global="AUTO_FIRE_PLAN" />
+        <Command Local="AUTO_SPRINKLER_LAYOUT" Global="AUTO_SPRINKLER_LAYOUT" />
+        <Command Local="INSERT_SPRINKLER" Global="INSERT_SPRINKLER" />
+        <Command Local="DRAW_PIPE_FIRE" Global="DRAW_PIPE_FIRE" />
+        <Command Local="INSERT_FIRE_VALVE" Global="INSERT_FIRE_VALVE" />
+        <Command Local="INSERT_ZCV" Global="INSERT_ZCV" />
+        <Command Local="INSERT_FIRE_PUMP" Global="INSERT_FIRE_PUMP" />
+        <Command Local="INSERT_FIRE_EQ" Global="INSERT_FIRE_EQ" />
+        <Command Local="DRAW_PIPE_GAS" Global="DRAW_PIPE_GAS" />
+        <Command Local="INSERT_GAS_CYL" Global="INSERT_GAS_CYL" />
+        <Command Local="INSERT_GAS_NOZZLE" Global="INSERT_GAS_NOZZLE" />
+        <Command Local="INSERT_GAS_PANEL" Global="INSERT_GAS_PANEL" />
+        <Command Local="FIRE_PUMP_CALC" Global="FIRE_PUMP_CALC" />
+        <Command Local="AUTO_FIRE_ALARM" Global="AUTO_FIRE_ALARM" />
+        <Command Local="INSERT_FA_DETECTOR" Global="INSERT_FA_DETECTOR" />
+        <Command Local="DRAW_FA_CABLE" Global="DRAW_FA_CABLE" />
+        <Command Local="INSERT_FACP" Global="INSERT_FACP" />
+        <Command Local="INSERT_FA_MODULE" Global="INSERT_FA_MODULE" />
+        <Command Local="INSERT_FA_NOTIF" Global="INSERT_FA_NOTIF" />
+        <Command Local="AUTO_CO_LAYOUT" Global="AUTO_CO_LAYOUT" />
+        <Command Local="INSERT_CO_PANEL" Global="INSERT_CO_PANEL" />
+        <Command Local="INSERT_CO_DEVICE" Global="INSERT_CO_DEVICE" />
+        <Command Local="DRAW_CO_CABLE" Global="DRAW_CO_CABLE" />
+        <Command Local="AUTO_LIFE_SAFETY_PLAN" Global="AUTO_LIFE_SAFETY_PLAN" />
+        <Command Local="LS_FIRE_WALL" Global="LS_FIRE_WALL" />
+        <Command Local="LS_PROTECTION_CHECK" Global="LS_PROTECTION_CHECK" />
+        <Command Local="LS_OCCUPANT_LOAD" Global="LS_OCCUPANT_LOAD" />
+        <Command Local="LS_TRAVEL_DISTANCE" Global="LS_TRAVEL_DISTANCE" />
+        <Command Local="LS_COMMON_PATH" Global="LS_COMMON_PATH" />
+        <Command Local="LS_EGRESS_SYMBOL" Global="LS_EGRESS_SYMBOL" />
+        <Command Local="INSERT_LEGEND_HVAC" Global="INSERT_LEGEND_HVAC" />
+        <Command Local="INSERT_LEGEND_PIPING" Global="INSERT_LEGEND_PIPING" />
+        <Command Local="INSERT_LEGEND_FIRE" Global="INSERT_LEGEND_FIRE" />
+        <Command Local="INSERT_LEGEND_FA" Global="INSERT_LEGEND_FA" />
+        <Command Local="INSERT_LEGEND_CO" Global="INSERT_LEGEND_CO" />
+        <Command Local="INSERT_LEGEND_LS" Global="INSERT_LEGEND_LS" />
+        <Command Local="INSERT_LEGEND_ALL" Global="INSERT_LEGEND_ALL" />
+        <Command Local="MEP_LICENSE_LOGIN" Global="MEP_LICENSE_LOGIN" />
+
+        <Command Local="MEP_CHECK_UPDATE" Global="MEP_CHECK_UPDATE" />
+        <Command Local="ABOUT_MEP_DEV" Global="ABOUT_MEP_DEV" />
+      </Commands>
+    </ComponentEntry>
+  </Components>
+
+</ApplicationPackage>
