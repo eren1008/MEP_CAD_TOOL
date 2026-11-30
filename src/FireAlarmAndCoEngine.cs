@@ -588,63 +588,176 @@ namespace HvacDuctPlugin
     }
 
     /// <summary>
-    /// محرك ترتيب مسار اللوب (Serpentine Snake Order) من دائرة البداية عبر كل الحساسات إلى دائرة النهاية
+    /// محرك تحسين وترتيب مسار اللوب (Nearest-Neighbor + 2-Opt Shortest Orthogonal Routing)
+    /// يضمن مساراً منتظماً وموفراً للكابلات من دائرة البداية عبر كل الغرف والحساسات حتى دائرة النهاية
     /// </summary>
     public static class LoopRouteOptimizer
     {
+        public static double ManhattanMm(Point2d a, Point2d b) =>
+            Math.Abs(a.X - b.X) + Math.Abs(a.Y - b.Y);
+
         public static List<Point2d> BuildSnakePath(
             SprinklerGridCalculation calc,
             Point3d startPt,
             Point3d endPt)
         {
-            var ordered = new List<Point2d>();
-            if (calc.RowGroups == null || calc.RowGroups.Count == 0)
-                return ordered;
+            if (calc == null || calc.Points == null || calc.Points.Count == 0)
+                return new List<Point2d>();
+            return OptimizeMultiRoomDetectorOrder(startPt, calc.Points, endPt);
+        }
 
-            var rows = calc.RowGroups
-                .Select(g => g.OrderBy(p => p.X).ToList())
-                .Where(g => g.Count > 0)
-                .OrderBy(g => g[0].Y)
-                .ToList();
+        /// <summary>
+        /// يرتب جميع الحساسات عبر خوارزمية Nearest-Neighbor متبوعة بتحسين 2-Opt لإيجاد أقصر وأكثر مسار موفر للكابلات
+        /// </summary>
+        public static List<Point2d> OptimizeMultiRoomDetectorOrder(
+            Point3d startPt,
+            List<Point2d> detectors,
+            Point3d endPt)
+        {
+            if (detectors == null || detectors.Count == 0)
+                return new List<Point2d>();
+            if (detectors.Count == 1)
+                return new List<Point2d> { detectors[0] };
 
-            if (rows.Count == 0) return ordered;
+            Point2d s2 = new Point2d(startPt.X, startPt.Y);
+            Point2d e2 = new Point2d(endPt.X, endPt.Y);
 
-            // نختار الصف الأقرب لنقطة البداية (أسفل أم أعلى)
-            double distBottom = Math.Abs(startPt.Y - rows[0][0].Y);
-            double distTop = Math.Abs(startPt.Y - rows[rows.Count - 1][0].Y);
-            if (distTop < distBottom)
-                rows.Reverse();
+            int n = detectors.Count;
+            var remaining = new HashSet<int>();
+            for (int i = 0; i < n; i++) remaining.Add(i);
 
-            // على أول صف نختار الاتجاه الأقرب لنقطة البداية (يسار لليمين أم يمين لليسار)
-            var firstRow = rows[0];
-            double distLeft = Math.Abs(startPt.X - firstRow[0].X);
-            double distRight = Math.Abs(startPt.X - firstRow[firstRow.Count - 1].X);
-            bool leftToRight = distLeft <= distRight;
+            var order = new List<int>(n);
+            Point2d cur = s2;
 
-            foreach (var row in rows)
+            while (remaining.Count > 0)
             {
-                if (leftToRight)
-                    ordered.AddRange(row);
-                else
-                    ordered.AddRange(row.AsEnumerable().Reverse());
-
-                leftToRight = !leftToRight;
+                int bestIdx = -1;
+                double bestD = double.MaxValue;
+                foreach (int idx in remaining)
+                {
+                    double d = ManhattanMm(cur, detectors[idx]);
+                    if (d < bestD)
+                    {
+                        bestD = d;
+                        bestIdx = idx;
+                    }
+                }
+                order.Add(bestIdx);
+                remaining.Remove(bestIdx);
+                cur = detectors[bestIdx];
             }
 
-            return ordered;
+            double PathCost(List<int> ord)
+            {
+                double total = ManhattanMm(s2, detectors[ord[0]]);
+                for (int k = 0; k < ord.Count - 1; k++)
+                    total += ManhattanMm(detectors[ord[k]], detectors[ord[k + 1]]);
+                total += ManhattanMm(detectors[ord[ord.Count - 1]], e2);
+                return total;
+            }
+
+            // تحسين 2-Opt لإزالة أي تقاطعات أو التفافات غير ضرورية
+            if (n >= 3 && n <= 160)
+            {
+                bool improved = true;
+                int guard = 0;
+                while (improved && guard++ < 40)
+                {
+                    improved = false;
+                    double bestCost = PathCost(order);
+                    for (int i = 0; i < n - 1; i++)
+                    {
+                        for (int j = i + 1; j < n; j++)
+                        {
+                            var cand = new List<int>(n);
+                            for (int a = 0; a < i; a++) cand.Add(order[a]);
+                            for (int b = j; b >= i; b--) cand.Add(order[b]);
+                            for (int c = j + 1; c < n; c++) cand.Add(order[c]);
+
+                            double cc = PathCost(cand);
+                            if (cc + 5.0 < bestCost)
+                            {
+                                order = cand;
+                                bestCost = cc;
+                                improved = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            var result = new List<Point2d>(n);
+            foreach (int idx in order)
+                result.Add(detectors[idx]);
+            return result;
+        }
+
+        /// <summary>
+        /// يحسب أفضل نقطتي بداية ونهاية تلقائياً على حافة المساحة الإجمالية لتوفير طول كابل اللوب
+        /// </summary>
+        public static void ComputeOptimalStartAndEnd(
+            List<Point2d> floorPoly,
+            List<Point2d> detectors,
+            out Point3d bestStart,
+            out Point3d bestEnd)
+        {
+            SprinklerPolygonCalculator.GetBounds(floorPoly, out double minX, out double minY, out double maxX, out double maxY);
+            Point2d anchor;
+            if (detectors != null && detectors.Count > 0)
+            {
+                // نختار أقرب حساس إلى محيط المخطط
+                anchor = detectors.OrderBy(d => SprinklerPolygonCalculator.DistanceToEdgesMm(d, floorPoly)).First();
+            }
+            else
+            {
+                anchor = new Point2d(minX + 600.0, (minY + maxY) * 0.5);
+            }
+
+            // إسقاط عمودي على أقرب ضلع من حدود المخطط وإزاحته للداخل بمسافة 350مم
+            Point2d edgePt = FindClosestBoundaryPoint(anchor, floorPoly);
+            Vector2d inward = (anchor - edgePt);
+            if (inward.Length > 50.0)
+                edgePt = edgePt + inward.GetNormal() * Math.Min(350.0, inward.Length * 0.4);
+
+            // نضع دائرة Start ودائرة End جنباً إلى جنب بانتظام بمسافة 600مم
+            Vector2d tangent = inward.Length > 5.0
+                ? new Vector2d(-inward.GetNormal().Y, inward.GetNormal().X)
+                : new Vector2d(1.0, 0.0);
+
+            bestStart = new Point3d(edgePt.X, edgePt.Y, 0.0);
+            Point2d endCand = edgePt + tangent * 650.0;
+            if (!SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(endCand, floorPoly))
+                endCand = edgePt - tangent * 650.0;
+            bestEnd = new Point3d(endCand.X, endCand.Y, 0.0);
+        }
+
+        private static Point2d FindClosestBoundaryPoint(Point2d p, List<Point2d> poly)
+        {
+            Point2d best = poly[0];
+            double bestD = double.MaxValue;
+            for (int i = 0; i < poly.Count; i++)
+            {
+                Point2d a = poly[i];
+                Point2d b = poly[(i + 1) % poly.Count];
+                double dx = b.X - a.X, dy = b.Y - a.Y, lsq = dx * dx + dy * dy;
+                double t = lsq < 1e-9 ? 0.0 : Math.Max(0.0, Math.Min(1.0, ((p.X - a.X) * dx + (p.Y - a.Y) * dy) / lsq));
+                Point2d c = new Point2d(a.X + t * dx, a.Y + t * dy);
+                double d = p.GetDistanceTo(c);
+                if (d < bestD) { bestD = d; best = c; }
+            }
+            return best;
         }
 
         public static double EstimateCableLengthMeters(Point3d startPt, List<Point2d> orderedPts, Point3d endPt)
         {
             if (orderedPts == null || orderedPts.Count == 0)
-                return startPt.DistanceTo(endPt) / 1000.0;
+                return (Math.Abs(startPt.X - endPt.X) + Math.Abs(startPt.Y - endPt.Y)) / 1000.0;
 
             double totalMm = 0.0;
             Point3d prev = startPt;
             foreach (Point2d p in orderedPts)
             {
                 Point3d cur = new Point3d(p.X, p.Y, 0.0);
-                // مسافة مسار متعامد (Manhattan) أقرب للواقع التنفيذي على الأسقف
                 totalMm += Math.Abs(cur.X - prev.X) + Math.Abs(cur.Y - prev.Y);
                 prev = cur;
             }
@@ -653,7 +766,7 @@ namespace HvacDuctPlugin
         }
 
         /// <summary>
-        /// يرسم مسار كابل اللوب متعامداً ونظيفاً من Start Circle → الحساسات بالتسلسل → End Circle مع أسهم اتجاه
+        /// يرسم مسار كابل اللوب المتعامد المنتظم مع محاذاة الخطوط وتنظيف الكسرات الصغيرة (< 120مم)
         /// </summary>
         public static double DrawAddressableLoopCable(
             Transaction tr,
@@ -667,38 +780,78 @@ namespace HvacDuctPlugin
             int loopNo,
             short arrowColor)
         {
-            var vertices = new List<Point2d> { new Point2d(startPt.X, startPt.Y) };
-
-            void AddOrthogonalStep(Point2d from, Point2d to, bool horizontalFirst)
+            // محاذاة إحداثيات الحساسات المتقاربة أفقياً أو رأسياً (< 120مم) ليكون الكابل مستقيماً تماماً
+            var alignedDets = new List<Point2d>();
+            foreach (Point2d d in orderedDetectors)
             {
-                if (Math.Abs(to.X - from.X) > 25.0 && Math.Abs(to.Y - from.Y) > 25.0)
+                double x = d.X;
+                double y = d.Y;
+                if (alignedDets.Count > 0)
                 {
-                    Point2d elbow = horizontalFirst ? new Point2d(to.X, from.Y) : new Point2d(from.X, to.Y);
-                    vertices.Add(elbow);
+                    Point2d prev = alignedDets[alignedDets.Count - 1];
+                    if (Math.Abs(x - prev.X) < 120.0) x = prev.X;
+                    if (Math.Abs(y - prev.Y) < 120.0) y = prev.Y;
                 }
-                vertices.Add(to);
+                alignedDets.Add(new Point2d(x, y));
             }
 
-            if (orderedDetectors.Count > 0)
-            {
-                Point2d prev = vertices[0];
-                // الدخول من دائرة البداية إلى أول حساس
-                AddOrthogonalStep(prev, orderedDetectors[0], horizontalFirst: false);
-                prev = orderedDetectors[0];
+            var rawVertices = new List<Point2d> { new Point2d(startPt.X, startPt.Y) };
 
-                for (int i = 1; i < orderedDetectors.Count; i++)
+            void AddCleanOrthogonalStep(Point2d from, Point2d to, bool preferHorzFirst)
+            {
+                double dx = Math.Abs(to.X - from.X);
+                double dy = Math.Abs(to.Y - from.Y);
+                if (dx > 80.0 && dy > 80.0)
                 {
-                    Point2d next = orderedDetectors[i];
-                    AddOrthogonalStep(prev, next, horizontalFirst: true);
+                    Point2d elbow = preferHorzFirst ? new Point2d(to.X, from.Y) : new Point2d(from.X, to.Y);
+                    rawVertices.Add(elbow);
+                }
+                rawVertices.Add(to);
+            }
+
+            if (alignedDets.Count > 0)
+            {
+                Point2d prev = rawVertices[0];
+                bool startHorz = Math.Abs(alignedDets[0].X - prev.X) >= Math.Abs(alignedDets[0].Y - prev.Y);
+                AddCleanOrthogonalStep(prev, alignedDets[0], startHorz);
+                prev = alignedDets[0];
+
+                for (int i = 1; i < alignedDets.Count; i++)
+                {
+                    Point2d next = alignedDets[i];
+                    bool horz = Math.Abs(next.X - prev.X) >= Math.Abs(next.Y - prev.Y);
+                    AddCleanOrthogonalStep(prev, next, horz);
                     prev = next;
                 }
 
-                // الخروج من آخر حساس إلى دائرة النهاية
-                AddOrthogonalStep(prev, new Point2d(endPt.X, endPt.Y), horizontalFirst: true);
+                Point2d end2 = new Point2d(endPt.X, endPt.Y);
+                bool endHorz = Math.Abs(end2.X - prev.X) >= Math.Abs(end2.Y - prev.Y);
+                AddCleanOrthogonalStep(prev, end2, endHorz);
             }
             else
             {
-                AddOrthogonalStep(vertices[0], new Point2d(endPt.X, endPt.Y), horizontalFirst: true);
+                AddCleanOrthogonalStep(rawVertices[0], new Point2d(endPt.X, endPt.Y), true);
+            }
+
+            // دمج النقاط المتكررة أو الواقعة على استقامة واحدة
+            var vertices = new List<Point2d> { rawVertices[0] };
+            for (int i = 1; i < rawVertices.Count; i++)
+            {
+                Point2d p = rawVertices[i];
+                if (p.GetDistanceTo(vertices[vertices.Count - 1]) < 15.0) continue;
+                if (vertices.Count >= 2)
+                {
+                    Point2d a = vertices[vertices.Count - 2];
+                    Point2d b = vertices[vertices.Count - 1];
+                    bool colX = Math.Abs(a.X - b.X) < 10.0 && Math.Abs(b.X - p.X) < 10.0;
+                    bool colY = Math.Abs(a.Y - b.Y) < 10.0 && Math.Abs(b.Y - p.Y) < 10.0;
+                    if (colX || colY)
+                    {
+                        vertices[vertices.Count - 1] = p;
+                        continue;
+                    }
+                }
+                vertices.Add(p);
             }
 
             var pl = new DbPolyline(vertices.Count);
@@ -719,13 +872,12 @@ namespace HvacDuctPlugin
                 systemCode == "CO" ? "CO_CABLE" : "FA_CABLE",
                 loopNo, 0, $"{systemCode}-LOOP-{loopNo}", totalLenM);
 
-            // رسم أسهم اتجاه صغيرة على القطع الطويلة من الكابل
             for (int i = 0; i < vertices.Count - 1; i++)
             {
                 Point2d a = vertices[i];
                 Point2d b = vertices[i + 1];
                 double segLen = a.GetDistanceTo(b);
-                if (segLen < 700.0) continue;
+                if (segLen < 850.0) continue;
 
                 Point3d mid = new Point3d((a.X + b.X) * 0.5, (a.Y + b.Y) * 0.5, 0.0);
                 Vector3d dir = new Vector3d(b.X - a.X, b.Y - a.Y, 0.0).GetNormal();
@@ -1485,12 +1637,245 @@ namespace HvacDuctPlugin
             (double.TryParse(t?.Trim().Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out double v) && v > 0) ? v : fb;
     }
 
+    public class FireAlarmRoomPlan
+    {
+        public int RoomNumber { get; set; }
+        public List<Point2d> Polygon { get; set; } = new List<Point2d>();
+        public double AreaM2 { get; set; }
+        public List<Point2d> Detectors { get; set; } = new List<Point2d>();
+    }
+
+    /// <summary>
+    /// نافذة إعدادات التوزيع الأوتوماتيكي لإنذار الحريق على مستوى المخطط والغرف المتعددة (10 غرف فأكثر)
+    /// </summary>
+    public class MultiRoomFireAlarmDialog : Window
+    {
+        private readonly double _totalFloorAreaM2;
+        private readonly ComboBox _cmbActivity;
+        private readonly ComboBox _cmbDetType;
+        private readonly TextBox _txtRoomCount;
+        private readonly TextBox _txtMaxSx;
+        private readonly TextBox _txtMaxSy;
+        private readonly TextBox _txtLoopNo;
+        private readonly TextBox _txtStartAddr;
+        private readonly CheckBox _chkAutoStartEnd;
+        private readonly CheckBox _chkDrawCable;
+        private readonly CheckBox _chkCoverage;
+        private readonly CheckBox _chkSummary;
+
+        private bool _updating;
+
+        public FireDetectorType SelectedDetectorType { get; private set; }
+        public string ActivityLabel { get; private set; } = "Offices / Rooms";
+        public int TargetRoomCount { get; private set; } = 10;
+        public double MaxSxM { get; private set; } = 7.50;
+        public double MaxSyM { get; private set; } = 7.50;
+        public int LoopNumber { get; private set; } = 1;
+        public int StartAddress { get; private set; } = 1;
+        public bool AutoPlaceStartEnd { get; private set; } = true;
+        public bool DrawLoopCable { get; private set; } = true;
+        public bool ShowCoverageCircles { get; private set; } = false;
+        public bool InsertSummaryBox { get; private set; } = true;
+
+        public MultiRoomFireAlarmDialog(double floorAreaM2, int defLoop, int defStartAddr)
+        {
+            _totalFloorAreaM2 = floorAreaM2;
+
+            Title = "Auto Fire Alarm Addressable — Multi-Room Loop Designer (NFPA 72)";
+            Width = 570;
+            SizeToContent = SizeToContent.Height;
+            MinWidth = 520;
+            WindowStartupLocation = WindowStartupLocation.CenterScreen;
+            ResizeMode = ResizeMode.NoResize;
+            Background = new WpfSolidColorBrush(WpfColor.FromRgb(26, 30, 36));
+            Foreground = WpfBrushes.White;
+
+            var dock = new DockPanel { LastChildFill = true };
+
+            var btnBorder = new Border
+            {
+                Background = new WpfSolidColorBrush(WpfColor.FromRgb(20, 24, 30)),
+                BorderBrush = new WpfSolidColorBrush(WpfColor.FromRgb(65, 75, 90)),
+                BorderThickness = new Thickness(0, 1, 0, 0),
+                Padding = new Thickness(16, 10, 16, 10)
+            };
+            DockPanel.SetDock(btnBorder, Dock.Bottom);
+
+            var btnRow = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Right
+            };
+
+            var btnStart = new Button
+            {
+                Content = "Next — Pick Rooms (تحديد الغرف ورسم اللوب)",
+                Width = 285,
+                Height = 38,
+                Margin = new Thickness(0, 0, 10, 0),
+                Background = new WpfSolidColorBrush(WpfColor.FromRgb(205, 45, 45)),
+                Foreground = WpfBrushes.White,
+                FontSize = 13.5,
+                FontWeight = FontWeights.Bold,
+                BorderThickness = new Thickness(0),
+                IsDefault = true
+            };
+            btnStart.Click += OnConfirmClick;
+
+            var btnCancel = new Button
+            {
+                Content = "Cancel",
+                Width = 85,
+                Height = 38,
+                Background = new WpfSolidColorBrush(WpfColor.FromRgb(75, 82, 94)),
+                Foreground = WpfBrushes.White,
+                BorderThickness = new Thickness(0),
+                IsCancel = true
+            };
+            btnCancel.Click += (s, e) => { DialogResult = false; Close(); };
+
+            btnRow.Children.Add(btnStart);
+            btnRow.Children.Add(btnCancel);
+            btnBorder.Child = btnRow;
+            dock.Children.Add(btnBorder);
+
+            var root = new StackPanel { Margin = new Thickness(16, 14, 16, 12) };
+            root.Children.Add(new TextBlock
+            {
+                Text = "Multi-Room Addressable Fire Alarm Loop Designer",
+                FontSize = 16,
+                FontWeight = FontWeights.Bold,
+                Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(255, 110, 110)),
+                Margin = new Thickness(0, 0, 0, 3)
+            });
+            root.Children.Add(new TextBlock
+            {
+                Text = $"Overall Space Area: {_totalFloorAreaM2:0.0} m²  —  Select rooms one by one; 1 centered detector is placed if room fits Sx×Sy, or a full grid if larger.",
+                FontSize = 12,
+                Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(185, 215, 245)),
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 10)
+            });
+
+            var grid = new Grid { Margin = new Thickness(0, 0, 0, 8) };
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(245) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            int r = 0;
+            _txtRoomCount = MakeBox("10");
+            _txtRoomCount.Background = new WpfSolidColorBrush(WpfColor.FromRgb(32, 54, 76));
+            _txtRoomCount.BorderBrush = new WpfSolidColorBrush(WpfColor.FromRgb(65, 185, 255));
+            _txtRoomCount.FontWeight = FontWeights.Bold;
+            AddRow(grid, r++, "Number of Rooms to Pick (عدد الغرف):", _txtRoomCount);
+
+            _cmbActivity = new ComboBox { Height = 26 };
+            _cmbActivity.Items.Add("Offices / Rooms / Corridors (Smoke — 7.5m × 7.5m)");
+            _cmbActivity.Items.Add("Open Hall / High Ceiling (Smoke — 6.5m × 6.5m)");
+            _cmbActivity.Items.Add("Kitchen / Mechanical / Elec. (Heat — 6.0m × 6.0m)");
+            _cmbActivity.Items.Add("Parking / Storage (Multi — 7.0m × 7.0m)");
+            _cmbActivity.SelectedIndex = 0;
+            _cmbActivity.SelectionChanged += OnActivityChanged;
+            AddRow(grid, r++, "Occupancy / Activity (النشاط):", _cmbActivity);
+
+            _cmbDetType = new ComboBox { Height = 26 };
+            _cmbDetType.Items.Add("SD — Optical Smoke Detector (حساس دخان)");
+            _cmbDetType.Items.Add("HD — Heat Detector ROR/Fixed (حساس حرارة)");
+            _cmbDetType.Items.Add("MD — Multi-Sensor Smoke+Heat (حساس مزدوج)");
+            _cmbDetType.SelectedIndex = 0;
+            AddRow(grid, r++, "Detector Type (نوع الحساس):", _cmbDetType);
+
+            _txtMaxSx = MakeBox("7.50");
+            AddRow(grid, r++, "Max Coverage Spacing Sx (m):", _txtMaxSx);
+
+            _txtMaxSy = MakeBox("7.50");
+            AddRow(grid, r++, "Max Coverage Spacing Sy (m):", _txtMaxSy);
+
+            _txtLoopNo = MakeBox(defLoop.ToString(CultureInfo.InvariantCulture));
+            AddRow(grid, r++, "Addressable Loop # (رقم اللوب):", _txtLoopNo);
+
+            _txtStartAddr = MakeBox(defStartAddr.ToString(CultureInfo.InvariantCulture));
+            AddRow(grid, r++, "Starting Device Address (أول عنوان):", _txtStartAddr);
+
+            root.Children.Add(grid);
+
+            _chkAutoStartEnd = MakeChk("Auto-Place START & END Loop Circles at Most Economical Edge (تحديد البداية والنهاية تلقائياً بأفضل مسار موفر)", true);
+            _chkDrawCable = MakeChk("Draw Clean Orthogonal Loop Cable Connecting All Rooms (رسم مسار اللوب المنتظم)", true);
+            _chkCoverage = MakeChk("Show Detector Coverage Circles", false);
+            _chkSummary = MakeChk("Insert Multi-Room Fire Alarm Schedule next to Plan", true);
+
+            root.Children.Add(_chkAutoStartEnd);
+            root.Children.Add(_chkDrawCable);
+            root.Children.Add(_chkCoverage);
+            root.Children.Add(_chkSummary);
+
+            dock.Children.Add(root);
+            Content = dock;
+        }
+
+        private void AddRow(Grid g, int r, string lbl, UIElement c)
+        {
+            g.RowDefinitions.Add(new RowDefinition { Height = new GridLength(32) });
+            var tb = new TextBlock { Text = lbl, VerticalAlignment = VerticalAlignment.Center, FontSize = 12, Foreground = WpfBrushes.White };
+            Grid.SetRow(tb, r); Grid.SetColumn(tb, 0);
+            Grid.SetRow(c, r); Grid.SetColumn(c, 1);
+            g.Children.Add(tb); g.Children.Add(c);
+        }
+
+        private TextBox MakeBox(string val) => new TextBox
+        {
+            Text = val, Height = 25, VerticalContentAlignment = VerticalAlignment.Center, Padding = new Thickness(6, 0, 6, 0),
+            Background = new WpfSolidColorBrush(WpfColor.FromRgb(42, 48, 58)), Foreground = WpfBrushes.White,
+            BorderBrush = new WpfSolidColorBrush(WpfColor.FromRgb(85, 95, 110))
+        };
+
+        private CheckBox MakeChk(string txt, bool chk) => new CheckBox
+        {
+            Content = txt, IsChecked = chk, Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(220, 228, 238)),
+            FontSize = 12, Margin = new Thickness(0, 3, 0, 3)
+        };
+
+        private void OnActivityChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (_updating) return;
+            _updating = true;
+            try
+            {
+                switch (_cmbActivity.SelectedIndex)
+                {
+                    case 0: ActivityLabel = "Offices / Rooms"; _cmbDetType.SelectedIndex = 0; _txtMaxSx.Text = "7.50"; _txtMaxSy.Text = "7.50"; break;
+                    case 1: ActivityLabel = "Open Hall"; _cmbDetType.SelectedIndex = 0; _txtMaxSx.Text = "6.50"; _txtMaxSy.Text = "6.50"; break;
+                    case 2: ActivityLabel = "Kitchen / Mech."; _cmbDetType.SelectedIndex = 1; _txtMaxSx.Text = "6.00"; _txtMaxSy.Text = "6.00"; break;
+                    default: ActivityLabel = "Parking / Storage"; _cmbDetType.SelectedIndex = 2; _txtMaxSx.Text = "7.00"; _txtMaxSy.Text = "7.00"; break;
+                }
+            }
+            finally { _updating = false; }
+        }
+
+        private void OnConfirmClick(object sender, RoutedEventArgs e)
+        {
+            TargetRoomCount = Math.Max(1, Math.Min(100, (int)Math.Round(ParseDbl(_txtRoomCount.Text, 10))));
+            SelectedDetectorType = (FireDetectorType)Math.Max(0, _cmbDetType.SelectedIndex);
+            MaxSxM = ParseDbl(_txtMaxSx.Text, 7.50);
+            MaxSyM = ParseDbl(_txtMaxSy.Text, 7.50);
+            LoopNumber = (int)Math.Max(1, Math.Round(ParseDbl(_txtLoopNo.Text, 1)));
+            StartAddress = (int)Math.Max(1, Math.Round(ParseDbl(_txtStartAddr.Text, 1)));
+            AutoPlaceStartEnd = _chkAutoStartEnd.IsChecked == true;
+            DrawLoopCable = _chkDrawCable.IsChecked == true;
+            ShowCoverageCircles = _chkCoverage.IsChecked == true;
+            InsertSummaryBox = _chkSummary.IsChecked == true;
+            DialogResult = true;
+            Close();
+        }
+
+        private static double ParseDbl(string t, double fb) =>
+            (double.TryParse(t?.Trim().Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out double v) && v > 0) ? v : fb;
+    }
+
     // =========================================================================
     // جميع أوامر تابة Fire Alarm System & CO Gas Detection
     // =========================================================================
     public class FireAlarmAndCoCommands
     {
-        // حفظ آخر رقم عنوان لكل لوب تلقائياً لتسهيل العمل غرفة غرفة
         private static readonly Dictionary<int, int> FaNextAddrByLoop = new Dictionary<int, int>();
         private static readonly Dictionary<int, int> CoNextAddrByLoop = new Dictionary<int, int>();
         private static int _lastFaLoop = 1;
@@ -1514,22 +1899,15 @@ namespace HvacDuctPlugin
         private static CoDeviceType _coDevType = CoDeviceType.CO;
         private static double _coDevRot = 0.0;
 
-        private static int GetNextAddr(Dictionary<int, int> map, int loop)
-        {
-            return map.TryGetValue(loop, out int n) ? n : 1;
-        }
-
-        private static void SetNextAddr(Dictionary<int, int> map, int loop, int nextVal)
-        {
-            map[loop] = nextVal;
-        }
+        private static int GetNextAddr(Dictionary<int, int> map, int loop) => map.TryGetValue(loop, out int n) ? n : 1;
+        private static void SetNextAddr(Dictionary<int, int> map, int loop, int nextVal) => map[loop] = nextVal;
 
         // =====================================================================
-        // 1. AUTO_FIRE_ALARM: توزيع حساسات إنذار الحريق ومسار اللوب تلقائياً (غرفة غرفة)
+        // 1. AUTO_FIRE_ALARM: تحديد المساحة الإجمالية -> تحديد عدد الغرف -> التقاط Room 1..N -> توزيع ذكي ومسار موفر
         // =====================================================================
         [CommandMethod("AUTO_FIRE_ALARM")]
         public void RunAutoFireAlarmLayout()
-        {
+        {
             if (!LicenseGuard.EnsureAuthorized()) return;
             Document doc = AcadApp.DocumentManager.MdiActiveDocument;
             Database db = doc.Database;
@@ -1537,81 +1915,139 @@ namespace HvacDuctPlugin
 
             FireAlarmGeometryBuilder.EnsureLayersExist(db);
 
-            // 1. اختيار Polyline للغرفة أو المنطقة
-            var peo = new PromptEntityOptions("\nSelect closed Polyline boundary for Fire Alarm room/zone: ");
-            peo.SetRejectMessage("\nPlease select a Polyline (PLINE / RECTANG).");
-            peo.AddAllowedClass(typeof(DbPolyline), exactMatch: true);
-            PromptEntityResult per = ed.GetEntity(peo);
-            if (per.Status != PromptStatus.OK) return;
+            // 1. أولاً: تحديد Polyline للمساحة الإجمالية للمكان
+            var peoFloor = new PromptEntityOptions("\nStep 1 — Select overall Floor / Zone Polyline (المساحة الإجمالية للمكان): ");
+            peoFloor.SetRejectMessage("\nPlease select a closed Polyline (PLINE / RECTANG).");
+            peoFloor.AddAllowedClass(typeof(DbPolyline), exactMatch: true);
+            PromptEntityResult perFloor = ed.GetEntity(peoFloor);
+            if (perFloor.Status != PromptStatus.OK) return;
 
-            List<Point2d> polyPts;
+            List<Point2d> floorPoly;
             using (Transaction tr = db.TransactionManager.StartTransaction())
             {
-                DbPolyline pl = (DbPolyline)tr.GetObject(per.ObjectId, OpenMode.ForRead);
+                DbPolyline pl = (DbPolyline)tr.GetObject(perFloor.ObjectId, OpenMode.ForRead);
                 if (pl.NumberOfVertices < 3)
                 {
                     ed.WriteMessage("\nPolyline must have at least 3 vertices.");
                     return;
                 }
-                polyPts = SprinklerPolygonCalculator.ExtractPolygonPoints(pl);
+                floorPoly = SprinklerPolygonCalculator.ExtractPolygonPoints(pl);
                 tr.Commit();
             }
 
-            if (SprinklerPolygonCalculator.ComputeAreaM2(polyPts) < 0.5)
+            double floorAreaM2 = SprinklerPolygonCalculator.ComputeAreaM2(floorPoly);
+            if (floorAreaM2 < 0.5)
             {
                 ed.WriteMessage("\nSelected polyline area is too small (< 0.5 m²).");
                 return;
             }
 
-            // 2. اختيار مكان دائرة البداية (Start Circle) مع معاينة الدائرة الحية
-            var startJig = new FreeBlockPlacementJig(
-                () => FireAlarmGeometryBuilder.BuildStartEndCircleLocal(true, "START", 2, isPreview: true),
-                "\nPick Loop START Circle location (مكان دائرة بداية اللوب): ",
-                0.0);
-            if (ed.Drag(startJig).Status != PromptStatus.OK) return;
-            Point3d startPt = startJig.InsertPoint;
-
-            // 3. اختيار مكان دائرة النهاية (End Circle) مع معاينة الدائرة الحية
-            var endJig = new FreeBlockPlacementJig(
-                () => FireAlarmGeometryBuilder.BuildStartEndCircleLocal(false, "END", 2, isPreview: true),
-                "\nPick Loop END Circle location (مكان دائرة نهاية اللوب): ",
-                0.0);
-            if (ed.Drag(endJig).Status != PromptStatus.OK) return;
-            Point3d endPt = endJig.InsertPoint;
-
-            // 4. فتح نافذة الإعدادات والحسابات الحية
+            // 2. فتح نافذة تحديد عدد الغرف ونوع الحساسات والمسافات
             int defAddr = GetNextAddr(FaNextAddrByLoop, _lastFaLoop);
-            var dlg = new AutoFireAlarmDialog(polyPts, startPt, endPt, _lastFaLoop, defAddr);
-            if (AcadApp.ShowModalWindow(dlg) != true || dlg.LatestCalc == null || dlg.LatestOrderedPts == null || dlg.LatestOrderedPts.Count == 0)
-                return;
+            var dlg = new MultiRoomFireAlarmDialog(floorAreaM2, _lastFaLoop, defAddr);
+            if (AcadApp.ShowModalWindow(dlg) != true) return;
 
             _lastFaLoop = dlg.LoopNumber;
-            CommitAutoFireAlarm(db, polyPts, startPt, endPt, dlg);
+            var rooms = new List<FireAlarmRoomPlan>();
+            var allDetectors = new List<Point2d>();
 
-            int nextAfter = dlg.StartAddress + dlg.LatestOrderedPts.Count;
+            // 3. التقاط الغرف واحدة تلو الأخرى (Room 1, Room 2, ..., Room N)
+            for (int r = 1; r <= dlg.TargetRoomCount; r++)
+            {
+                var peoRoom = new PromptEntityOptions(
+                    $"\nPick Polyline for Room #{r} of {dlg.TargetRoomCount} (or Esc/Enter if done early): ");
+                peoRoom.SetRejectMessage("\nPlease select a closed Polyline for the room.");
+                peoRoom.AddAllowedClass(typeof(DbPolyline), exactMatch: true);
+
+                PromptEntityResult perRoom = ed.GetEntity(peoRoom);
+                if (perRoom.Status != PromptStatus.OK)
+                    break;
+
+                List<Point2d> roomPoly;
+                using (Transaction tr = db.TransactionManager.StartTransaction())
+                {
+                    DbPolyline rpl = (DbPolyline)tr.GetObject(perRoom.ObjectId, OpenMode.ForRead);
+                    if (rpl.NumberOfVertices < 3) continue;
+                    roomPoly = SprinklerPolygonCalculator.ExtractPolygonPoints(rpl);
+                    tr.Commit();
+                }
+
+                // توزيع الحساسات داخل الغرفة: حساس واحد بالمنتصف إذا كانت الغرفة <= Sx × Sy، أو شبكة منتظمة إذا كانت أكبر
+                var calc = SprinklerPolygonCalculator.ComputeGridAutoOffset(roomPoly, dlg.MaxSxM, dlg.MaxSyM);
+                if (calc.Points.Count == 0) continue;
+
+                rooms.Add(new FireAlarmRoomPlan
+                {
+                    RoomNumber = r,
+                    Polygon = roomPoly,
+                    AreaM2 = calc.RoomAreaM2,
+                    Detectors = new List<Point2d>(calc.Points)
+                });
+                allDetectors.AddRange(calc.Points);
+
+                ed.WriteMessage($"\n  -> Room #{r} ({calc.RoomAreaM2:0.0} m²): Placed {calc.Points.Count} {dlg.SelectedDetectorType} detector(s).");
+            }
+
+            // إذا لم يختر المستخدم غرفاً فرعية (ضغط Enter فوراً)، نوزع على المساحة الإجمالية نفسها
+            if (rooms.Count == 0)
+            {
+                var fallbackCalc = SprinklerPolygonCalculator.ComputeGridAutoOffset(floorPoly, dlg.MaxSxM, dlg.MaxSyM);
+                rooms.Add(new FireAlarmRoomPlan
+                {
+                    RoomNumber = 1,
+                    Polygon = floorPoly,
+                    AreaM2 = floorAreaM2,
+                    Detectors = new List<Point2d>(fallbackCalc.Points)
+                });
+                allDetectors.AddRange(fallbackCalc.Points);
+            }
+
+            // 4. تحديد دائرتي Start & End (إما تلقائياً بأفضل مسار موفر أو يدوياً)
+            Point3d startPt, endPt;
+            if (dlg.AutoPlaceStartEnd)
+            {
+                LoopRouteOptimizer.ComputeOptimalStartAndEnd(floorPoly, allDetectors, out startPt, out endPt);
+            }
+            else
+            {
+                var startJig = new FreeBlockPlacementJig(
+                    () => FireAlarmGeometryBuilder.BuildStartEndCircleLocal(true, "START", 2, isPreview: true),
+                    "\nPick Loop START Circle location (مكان دائرة بداية اللوب): ", 0.0);
+                if (ed.Drag(startJig).Status != PromptStatus.OK) return;
+                startPt = startJig.InsertPoint;
+
+                var endJig = new FreeBlockPlacementJig(
+                    () => FireAlarmGeometryBuilder.BuildStartEndCircleLocal(false, "END", 2, isPreview: true),
+                    "\nPick Loop END Circle location (مكان دائرة نهاية اللوب): ", 0.0);
+                if (ed.Drag(endJig).Status != PromptStatus.OK) return;
+                endPt = endJig.InsertPoint;
+            }
+
+            // 5. ترتيب الحساسات بأقصر مسار موفر (Nearest-Neighbor + 2-Opt) ورسم الشبكة
+            var orderedDetectors = LoopRouteOptimizer.OptimizeMultiRoomDetectorOrder(startPt, allDetectors, endPt);
+            CommitMultiRoomFireAlarm(db, floorPoly, rooms, orderedDetectors, startPt, endPt, dlg);
+
+            int nextAfter = dlg.StartAddress + orderedDetectors.Count;
             SetNextAddr(FaNextAddrByLoop, dlg.LoopNumber, nextAfter);
 
             ed.WriteMessage(
-                $"\n[Auto Fire Alarm] Placed {dlg.LatestOrderedPts.Count} {dlg.SelectedDetectorType} detectors " +
+                $"\n[Auto Fire Alarm] Complete! {rooms.Count} Room(s), {orderedDetectors.Count} {dlg.SelectedDetectorType} detectors " +
                 $"(L{dlg.LoopNumber}-{dlg.SelectedDetectorType}-{dlg.StartAddress:00} to {nextAfter - 1:00}).");
         }
 
-        private void CommitAutoFireAlarm(
+        private void CommitMultiRoomFireAlarm(
             Database db,
-            List<Point2d> polyPts,
+            List<Point2d> floorPoly,
+            List<FireAlarmRoomPlan> rooms,
+            List<Point2d> orderedDetectors,
             Point3d startPt,
             Point3d endPt,
-            AutoFireAlarmDialog dlg)
+            MultiRoomFireAlarmDialog dlg)
         {
-            var calc = dlg.LatestCalc;
-            var ordered = dlg.LatestOrderedPts;
             var detType = dlg.SelectedDetectorType;
             int loopNo = dlg.LoopNumber;
             int addr = dlg.StartAddress;
-
-            double covRadiusMm = dlg.ShowCoverageCircles
-                ? Math.Sqrt(Math.Max(1.0, calc.CoveragePerSprinklerM2) / Math.PI) * 1000.0
-                : 0.0;
+            double covRadiusMm = dlg.ShowCoverageCircles ? Math.Min(dlg.MaxSxM, dlg.MaxSyM) * 500.0 : 0.0;
 
             string detBlkName = $"FA_DET_{detType}_{covRadiusMm:0}";
             string startBlkName = $"FA_LOOP_START_L{loopNo}";
@@ -1621,7 +2057,6 @@ namespace HvacDuctPlugin
             {
                 BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
 
-                // 1. إدراج دائرتي البداية والنهاية
                 ObjectId startId = DuctTerminalsCommands.GetOrCreateBlock(
                     tr, db, startBlkName,
                     () => FireAlarmGeometryBuilder.BuildStartEndCircleLocal(true, $"START L{loopNo}", 2, isPreview: false));
@@ -1631,18 +2066,16 @@ namespace HvacDuctPlugin
 
                 var startRef = new BlockReference(startPt, startId) { Layer = FireAlarmGeometryBuilder.FaMarkerLayer };
                 var endRef = new BlockReference(endPt, endId) { Layer = FireAlarmGeometryBuilder.FaMarkerLayer };
-                space.AppendEntity(startRef);
-                tr.AddNewlyCreatedDBObject(startRef, true);
-                space.AppendEntity(endRef);
-                tr.AddNewlyCreatedDBObject(endRef, true);
+                space.AppendEntity(startRef); tr.AddNewlyCreatedDBObject(startRef, true);
+                space.AppendEntity(endRef); tr.AddNewlyCreatedDBObject(endRef, true);
 
-                // 2. إدراج الحساسات بالتسلسل مع تكويد اللوب والرقم على كل حساس
                 ObjectId detId = DuctTerminalsCommands.GetOrCreateBlock(
                     tr, db, detBlkName,
                     () => FireAlarmGeometryBuilder.BuildFireDetectorLocal(detType, covRadiusMm, isPreview: false));
 
+                double avgCovM2 = dlg.MaxSxM * dlg.MaxSyM;
                 int curAddr = addr;
-                foreach (Point2d p in ordered)
+                foreach (Point2d p in orderedDetectors)
                 {
                     Point3d pt = new Point3d(p.X, p.Y, 0.0);
                     string codeTag = $"L{loopNo}-{detType}-{curAddr:00}";
@@ -1653,7 +2086,7 @@ namespace HvacDuctPlugin
 
                     FireAlarmXDataHelper.Attach(
                         tr, db, blkRef, "FA", "DETECTOR", detType.ToString(),
-                        loopNo, curAddr, codeTag, calc.CoveragePerSprinklerM2);
+                        loopNo, curAddr, codeTag, avgCovM2);
 
                     var tag = new MText
                     {
@@ -1669,26 +2102,24 @@ namespace HvacDuctPlugin
                     curAddr++;
                 }
 
-                // 3. رسم مسار كابل اللوب من Start → الحساسات → End
                 double cableLenM = 0.0;
                 if (dlg.DrawLoopCable)
                 {
                     cableLenM = LoopRouteOptimizer.DrawAddressableLoopCable(
-                        tr, db, space, startPt, ordered, endPt,
+                        tr, db, space, startPt, orderedDetectors, endPt,
                         FireAlarmGeometryBuilder.FaCableLayer, "FA", loopNo, 6);
                 }
 
-                // 4. بطاقة ملخص الغرفة
                 if (dlg.InsertSummaryBox)
                 {
-                    SprinklerPolygonCalculator.GetBounds(polyPts, out double minX, out double minY, out double maxX, out double maxY);
+                    SprinklerPolygonCalculator.GetBounds(floorPoly, out double minX, out double minY, out double maxX, out double maxY);
+                    double totalRoomsArea = rooms.Sum(rm => rm.AreaM2);
                     string summary =
-                        $"FIRE ALARM ZONE SUMMARY ({dlg.ActivityLabel})\\P" +
-                        $"Area: {calc.RoomAreaM2:0.0} m² ({calc.BoxWidthM:0.0}m x {calc.BoxHeightM:0.0}m)\\P" +
-                        $"Loop: L{loopNo} | Devices: {ordered.Count} Nos ({detType})\\P" +
+                        $"MULTI-ROOM FIRE ALARM LOOP SUMMARY ({dlg.ActivityLabel})\\P" +
+                        $"Rooms Covered: {rooms.Count} Rooms (Total {totalRoomsArea:0.0} m²)\\P" +
+                        $"Loop: L{loopNo} | Devices: {orderedDetectors.Count} Nos ({detType})\\P" +
                         $"Addresses: L{loopNo}-{detType}-{addr:00} to L{loopNo}-{detType}-{curAddr - 1:00}\\P" +
-                        $"Spacing: {calc.ActualSxM:0.00}m x {calc.ActualSyM:0.00}m ({calc.CoveragePerSprinklerM2:0.0} m²/det)\\P" +
-                        $"Loop Cable: {cableLenM:0.0} m";
+                        $"Optimized Loop Cable: {cableLenM:0.0} m";
 
                     var mt = new MText
                     {
@@ -1711,7 +2142,8 @@ namespace HvacDuctPlugin
         // =====================================================================
         [CommandMethod("AUTO_CO_LAYOUT")]
         public void RunAutoCoSystemLayout()
-        {
+        {
+
             if (!LicenseGuard.EnsureAuthorized()) return;
             Document doc = AcadApp.DocumentManager.MdiActiveDocument;
             Database db = doc.Database;
@@ -1886,7 +2318,8 @@ namespace HvacDuctPlugin
         // =====================================================================
         [CommandMethod("INSERT_FA_DETECTOR")]
         public void InsertManualFireDetector()
-        {
+        {
+
             if (!LicenseGuard.EnsureAuthorized()) return;
             Document doc = AcadApp.DocumentManager.MdiActiveDocument;
             Database db = doc.Database;
@@ -1929,7 +2362,8 @@ namespace HvacDuctPlugin
 
         [CommandMethod("INSERT_FACP")]
         public void InsertFacpPanel()
-        {
+        {
+
             if (!LicenseGuard.EnsureAuthorized()) return;
             Document doc = AcadApp.DocumentManager.MdiActiveDocument;
             Database db = doc.Database;
@@ -1967,7 +2401,8 @@ namespace HvacDuctPlugin
 
         [CommandMethod("INSERT_FA_MODULE")]
         public void InsertFireModule()
-        {
+        {
+
             if (!LicenseGuard.EnsureAuthorized()) return;
             Document doc = AcadApp.DocumentManager.MdiActiveDocument;
             Database db = doc.Database;
@@ -2012,7 +2447,8 @@ namespace HvacDuctPlugin
 
         [CommandMethod("INSERT_FA_NOTIF")]
         public void InsertFireNotification()
-        {
+        {
+
             if (!LicenseGuard.EnsureAuthorized()) return;
             Document doc = AcadApp.DocumentManager.MdiActiveDocument;
             Database db = doc.Database;
@@ -2063,7 +2499,8 @@ namespace HvacDuctPlugin
         // =====================================================================
         [CommandMethod("INSERT_CO_PANEL")]
         public void InsertCoPanel()
-        {
+        {
+
             if (!LicenseGuard.EnsureAuthorized()) return;
             Document doc = AcadApp.DocumentManager.MdiActiveDocument;
             Database db = doc.Database;
@@ -2098,7 +2535,8 @@ namespace HvacDuctPlugin
 
         [CommandMethod("INSERT_CO_DEVICE")]
         public void InsertCoDevice()
-        {
+        {
+
             if (!LicenseGuard.EnsureAuthorized()) return;
             Document doc = AcadApp.DocumentManager.MdiActiveDocument;
             Database db = doc.Database;

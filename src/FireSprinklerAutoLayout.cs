@@ -153,12 +153,87 @@ namespace HvacDuctPlugin
             return Math.Sqrt(ex * ex + ey * ey);
         }
 
+        /// <summary>
+        /// حساب شبكة الرشاشات من مسافتي Sx و Sy فقط مع حساب مسافة الجدار تلقائياً (<= Sx/2 و Sy/2) وضمان أعداد صحيحة بدون كسور
+        /// </summary>
+        public static SprinklerGridCalculation ComputeGridAutoOffset(
+            List<Point2d> poly,
+            double maxSpacingXM,
+            double maxSpacingYM)
+        {
+            GetBounds(poly, out double minX, out double minY, out double maxX, out double maxY);
+
+            double widthMm = Math.Max(200.0, maxX - minX);
+            double heightMm = Math.Max(200.0, maxY - minY);
+            double areaM2 = ComputeAreaM2(poly);
+
+            double maxSxMm = Math.Max(1000.0, maxSpacingXM * 1000.0);
+            double maxSyMm = Math.Max(1000.0, maxSpacingYM * 1000.0);
+
+            int nx = Math.Max(1, (int)Math.Ceiling(widthMm / maxSxMm));
+            int ny = Math.Max(1, (int)Math.Ceiling(heightMm / maxSyMm));
+
+            double actualSxMm = widthMm / nx;
+            double actualSyMm = heightMm / ny;
+            double autoOffXMm = Math.Max(100.0, actualSxMm * 0.5);
+            double autoOffYMm = Math.Max(100.0, actualSyMm * 0.5);
+
+            var calc = new SprinklerGridCalculation
+            {
+                RoomAreaM2 = areaM2,
+                BoxWidthM = widthMm / 1000.0,
+                BoxHeightM = heightMm / 1000.0,
+                WallOffsetCm = Math.Min(autoOffXMm, autoOffYMm) / 10.0,
+                Cols = nx,
+                Rows = ny,
+                ActualSxM = actualSxMm / 1000.0,
+                ActualSyM = actualSyMm / 1000.0
+            };
+
+            for (int r = 0; r < ny; r++)
+            {
+                double y = minY + autoOffYMm + (r * actualSyMm);
+                var rowPts = new List<Point2d>();
+
+                for (int c = 0; c < nx; c++)
+                {
+                    double x = minX + autoOffXMm + (c * actualSxMm);
+                    var pt = new Point2d(x, y);
+
+                    if (IsPointInsideOrNearBoundary(pt, poly))
+                    {
+                        calc.Points.Add(pt);
+                        rowPts.Add(pt);
+                    }
+                }
+
+                if (rowPts.Count > 0)
+                    calc.RowGroups.Add(rowPts);
+            }
+
+            if (calc.Points.Count == 0 && poly.Count > 0)
+            {
+                Point2d center = new Point2d((minX + maxX) * 0.5, (minY + maxY) * 0.5);
+                if (!IsPointInsideOrNearBoundary(center, poly))
+                    center = new Point2d(poly.Average(p => p.X), poly.Average(p => p.Y));
+                calc.Points.Add(center);
+                calc.RowGroups.Add(new List<Point2d> { center });
+                calc.Cols = 1;
+                calc.Rows = 1;
+            }
+
+            return calc;
+        }
+
         public static SprinklerGridCalculation ComputeGrid(
             List<Point2d> poly,
             double wallOffsetCm,
             double maxSpacingXM,
             double maxSpacingYM)
         {
+            if (wallOffsetCm <= 0.0)
+                return ComputeGridAutoOffset(poly, maxSpacingXM, maxSpacingYM);
+
             GetBounds(poly, out double minX, out double minY, out double maxX, out double maxY);
 
             double widthMm = Math.Max(1.0, maxX - minX);
@@ -216,7 +291,6 @@ namespace HvacDuctPlugin
                 ActualSyM = actualSyMm / 1000.0
             };
 
-            // تسامح 95% من مسافة الخلوص لاختبار الأشكال غير المنتظمة (L-Shape مثلاً)
             double minEdgeAllowance = offsetMm * 0.85;
 
             for (int r = 0; r < ny; r++)
@@ -266,7 +340,6 @@ namespace HvacDuctPlugin
     {
         private readonly List<Point2d> _poly;
         private readonly ComboBox _cmbHazard;
-        private readonly TextBox _txtOffsetCm;
         private readonly TextBox _txtMaxSx;
         private readonly TextBox _txtMaxSy;
         private readonly TextBox _txtTargetArea;
@@ -399,9 +472,6 @@ namespace HvacDuctPlugin
             _cmbHazard.SelectionChanged += OnHazardChanged;
             AddFormRow(grid, row++, "Hazard Class (درجة الخطورة):", _cmbHazard);
 
-            _txtOffsetCm = MakeInputBox("40");
-            AddFormRow(grid, row++, "Wall Offset from Polyline (cm):", _txtOffsetCm);
-
             var targetRowPanel = new DockPanel();
             var btnFit = new Button
             {
@@ -485,7 +555,6 @@ namespace HvacDuctPlugin
             dockRoot.Children.Add(scroll);
             Content = dockRoot;
 
-            _txtOffsetCm.TextChanged += (s, e) => RecalculateLive();
             _txtMaxSx.TextChanged += (s, e) => RecalculateLive();
             _txtMaxSy.TextChanged += (s, e) => RecalculateLive();
 
@@ -613,15 +682,14 @@ namespace HvacDuctPlugin
         {
             if (_updating) return;
 
-            double offsetCm = ParseDouble(_txtOffsetCm.Text, 40.0);
             double maxSx = ParseDouble(_txtMaxSx.Text, 3.35);
             double maxSy = ParseDouble(_txtMaxSy.Text, 3.30);
 
-            LatestCalculation = SprinklerPolygonCalculator.ComputeGrid(_poly, offsetCm, maxSx, maxSy);
+            LatestCalculation = SprinklerPolygonCalculator.ComputeGridAutoOffset(_poly, maxSx, maxSy);
             var c = LatestCalculation;
 
             _lblArea.Text = $"Selected Polyline Area: {c.RoomAreaM2:0.00} m²   |   Bounding Size: {c.BoxWidthM:0.00} m × {c.BoxHeightM:0.00} m";
-            _lblCount.Text = $"Wall Offset: {offsetCm:0.#} cm  →  Total Sprinklers: {c.TotalCount} Nos  ({c.Cols} Cols × {c.Rows} Rows)";
+            _lblCount.Text = $"Total Sprinklers: {c.TotalCount} Nos (Integer: {c.Cols} Cols × {c.Rows} Rows)  |  Auto Wall Offset: {c.WallOffsetCm:0} cm";
             _lblSpacing.Text = $"Exact Spacing: Sx = {c.ActualSxM:0.00} m  ×  Sy = {c.ActualSyM:0.00} m";
             _lblCoverage.Text = $"Coverage per Sprinkler: {c.CoveragePerSprinklerM2:0.00} m²/spk   (Grid Cell: {c.CellAreaM2:0.00} m²)";
 
@@ -652,9 +720,9 @@ namespace HvacDuctPlugin
 
         private void OnGenerateClick(object sender, RoutedEventArgs e)
         {
-            SelectedOptions.WallOffsetCm = ParseDouble(_txtOffsetCm.Text, 40.0);
             SelectedOptions.MaxSpacingXM = ParseDouble(_txtMaxSx.Text, 3.35);
             SelectedOptions.MaxSpacingYM = ParseDouble(_txtMaxSy.Text, 3.30);
+            SelectedOptions.WallOffsetCm = LatestCalculation != null ? LatestCalculation.WallOffsetCm : (Math.Min(SelectedOptions.MaxSpacingXM, SelectedOptions.MaxSpacingYM) * 50.0);
             SelectedOptions.PipeElevationMm = ParseDouble(_txtPipeElv.Text, 3100.0);
             SelectedOptions.SpkType = (SprinklerType)_cmbSpkType.SelectedIndex;
             SelectedOptions.ShowCoverageCircles = _chkCoverage.IsChecked == true;
@@ -682,7 +750,8 @@ namespace HvacDuctPlugin
     {
         [CommandMethod("AUTO_SPRINKLER_LAYOUT")]
         public void RunAutoSprinklerLayout()
-        {
+        {
+
             if (!LicenseGuard.EnsureAuthorized()) return;
             Document doc = AcadApp.DocumentManager.MdiActiveDocument;
             Database db = doc.Database;

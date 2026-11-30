@@ -7,7 +7,7 @@
     public static class LicenseConfig
     {
         // رقم الإصدار الحالي للإضافة (يرتفع تلقائياً من السحابة عبر GitHub Actions عند كل تحديث)
-        public const string CurrentVersion = "8.3.0";
+        public const string CurrentVersion = "8.4.0";
 
         // رابط ملف التحديثات الأونلاين (version.json على GitHub Releases)
         // ملاحظة: عند البناء عبر GitHub Actions يتم ملء هذا الرابط تلقائياً برقم مستودعك!

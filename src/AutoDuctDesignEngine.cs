@@ -427,6 +427,8 @@ namespace HvacDuctPlugin
             double cfmPerGrille,
             double ductHeightMm,
             AutoDuctSystemMode mode,
+            double manualGrilleWMm,
+            double manualGrilleHMm,
             out double grilleW,
             out double grilleH,
             out double faceVelMs)
@@ -436,12 +438,14 @@ namespace HvacDuctPlugin
             double qM3s = Math.Max(0.02, cfmPerGrille * 0.000471947);
             double grossAreaM2 = qM3s / (targetVel * freeAreaRatio);
 
-            // مقاس طبيعي مرن حسب كمية الهواء الخارجة من كل جريلة بدون تقييد قسري على 1200مم
             double maxH = Math.Max(150.0, Math.Min(ductHeightMm - 50.0, 600.0));
-            grilleH = Math.Min(maxH, Math.Max(150.0, Math.Ceiling((Math.Sqrt(grossAreaM2 * 0.5) * 1000.0) / 50.0) * 50.0));
-            grilleW = Math.Max(200.0, Math.Ceiling(((grossAreaM2 / (grilleH / 1000.0)) * 1000.0) / 50.0) * 50.0);
+            double autoH = Math.Min(maxH, Math.Max(150.0, Math.Ceiling((Math.Sqrt(grossAreaM2 * 0.5) * 1000.0) / 50.0) * 50.0));
+            grilleH = manualGrilleHMm >= 50.0 ? manualGrilleHMm : autoH;
 
-            double actualGrossM2 = (grilleW / 1000.0) * (grilleH / 1000.0);
+            double autoW = Math.Max(200.0, Math.Ceiling(((grossAreaM2 / (grilleH / 1000.0)) * 1000.0) / 50.0) * 50.0);
+            grilleW = manualGrilleWMm >= 50.0 ? manualGrilleWMm : autoW;
+
+            double actualGrossM2 = Math.Max(1e-5, (grilleW / 1000.0) * (grilleH / 1000.0));
             faceVelMs = qM3s / (actualGrossM2 * freeAreaRatio);
         }
 
@@ -472,7 +476,9 @@ namespace HvacDuctPlugin
             double maxDuctHeightMm,
             double maxAspectRatio,
             double wallOffsetMm,
-            double safetyPercent)
+            double safetyPercent,
+            double manualGrilleWMm = 0.0,
+            double manualGrilleHMm = 0.0)
         {
             SprinklerPolygonCalculator.GetBounds(spacePoly, out double minX, out double minY, out double maxX, out double maxY);
             double boxWM = (maxX - minX) / 1000.0;
@@ -673,7 +679,7 @@ namespace HvacDuctPlugin
             double subEsp = straightLossPa + elbowLoss + transLoss + accLoss;
             double totalEsp = subEsp * (1.0 + Math.Max(0.0, safetyPercent) / 100.0);
 
-            SizeGrille(actualCfmPerGrille, mainH, mode, out double gw, out double gh, out double gVel);
+            SizeGrille(actualCfmPerGrille, mainH, mode, manualGrilleWMm, manualGrilleHMm, out double gw, out double gh, out double gVel);
 
             int placedGrilles = segments.Count(s => s.HasGrilleAtEnd);
             if (placedGrilles == 0) placedGrilles = grilleCount;
@@ -752,6 +758,8 @@ namespace HvacDuctPlugin
         public GrilleSizingMode GrilleMode { get; set; } = GrilleSizingMode.ManualCount;
         public int ManualGrilleCount { get; set; } = 10;
         public double TargetCfmPerGrille { get; set; } = 1000.0;
+        public double ManualGrilleWidthMm { get; set; } = 0.0;
+        public double ManualGrilleHeightMm { get; set; } = 0.0;
         public double MaxVelMs { get; set; } = 10.0;
         public double MaxDuctWidthMm { get; set; } = 1600.0;
         public double MaxDuctHeightMm { get; set; } = 400.0;
@@ -791,6 +799,8 @@ namespace HvacDuctPlugin
         private readonly TextBox _txtAch;
         private readonly TextBox _txtManualCfm;
         private readonly TextBox _txtCfmPerGrille;
+        private readonly TextBox _txtCustomGrilleW;
+        private readonly TextBox _txtCustomGrilleH;
         private readonly TextBox _txtMaxVel;
         private readonly TextBox _txtMaxDuctW;
         private readonly TextBox _txtMaxDuctH;
@@ -1054,9 +1064,15 @@ namespace HvacDuctPlugin
             _txtBop = MakeBox(cfg.BopMm.ToString("0", CultureInfo.InvariantCulture));
             AddDoubleRow(pGrid, 4, "Wall Offset Inside (mm):", _txtWallOffset, "Duct Elevation BOP (mm):", _txtBop);
 
+            _txtCustomGrilleW = MakeEditableHighlightBox(cfg.ManualGrilleWidthMm.ToString("0", CultureInfo.InvariantCulture));
+            _txtCustomGrilleW.Height = 24;
+            _txtCustomGrilleH = MakeEditableHighlightBox(cfg.ManualGrilleHeightMm.ToString("0", CultureInfo.InvariantCulture));
+            _txtCustomGrilleH.Height = 24;
+            AddDoubleRow(pGrid, 5, "Grille Width (mm, 0=Auto):", _txtCustomGrilleW, "Grille Height (mm, 0=Auto):", _txtCustomGrilleH);
+
             _txtSafety = MakeBox(cfg.SafetyPercent.ToString("0", CultureInfo.InvariantCulture));
-            var dummyNote = MakeBadge("مقاس الجريلة يُحسب تلقائياً حسب العدد المختار", WpfColor.FromRgb(140, 225, 180));
-            AddDoubleRow(pGrid, 5, "ESP Safety Margin (%):", _txtSafety, "Grille Sizing:", dummyNote);
+            var dummyNote = MakeBadge("اكتب مقاس الجريلة أو 0 للحساب التلقائي", WpfColor.FromRgb(140, 225, 180));
+            AddDoubleRow(pGrid, 6, "ESP Safety Margin (%):", _txtSafety, "Grille Size Note:", dummyNote);
 
             var chkBar = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 6, 0, 0) };
             _chkPlaceFan = MakeChk("Place Fan/AHU at Start", cfg.PlaceFanAtStart);
@@ -1101,7 +1117,7 @@ namespace HvacDuctPlugin
                 foreach (var f in _fans) f.CustomGrilleCount = 0;
                 RecalculateAndRenderCards();
             };
-            foreach (var tb in new[] { _txtFan1AreaInput, _txtHeightM, _txtAch, _txtManualCfm, _txtCfmPerGrille, _txtMaxVel, _txtMaxDuctW, _txtMaxDuctH, _txtWallOffset, _txtBop, _txtSafety })
+            foreach (var tb in new[] { _txtFan1AreaInput, _txtHeightM, _txtAch, _txtManualCfm, _txtCfmPerGrille, _txtCustomGrilleW, _txtCustomGrilleH, _txtMaxVel, _txtMaxDuctW, _txtMaxDuctH, _txtWallOffset, _txtBop, _txtSafety })
                 tb.TextChanged += (s, e) => RecalculateAndRenderCards();
 
             SyncFanListCount(cfg.FanCount);
@@ -1349,6 +1365,8 @@ namespace HvacDuctPlugin
             double maxH = ParsePos(_txtMaxDuctH.Text, 400.0);
             double wallOff = ParseNonNeg(_txtWallOffset.Text, 850.0);
             double safety = ParseNonNeg(_txtSafety.Text, 15.0);
+            double customGW = ParseNonNeg(_txtCustomGrilleW.Text, 0.0);
+            double customGH = ParseNonNeg(_txtCustomGrilleH.Text, 0.0);
 
             LatestFanResults = new List<AutoDuctDesignResult>();
             _fanCardsPanel.Children.Clear();
@@ -1362,7 +1380,7 @@ namespace HvacDuctPlugin
                 var fan = _fans[i];
                 var res = AutoDuctHydraulicEngine.ComputeSingleFanDesign(
                     _poly, fan, _totalSpaceAreaM2, mode, pMode,
-                    heightM, ach, manualCfm, gMode, manualGrilles, grilleCfm, maxVel, maxW, maxH, 4.0, wallOff, safety);
+                    heightM, ach, manualCfm, gMode, manualGrilles, grilleCfm, maxVel, maxW, maxH, 4.0, wallOff, safety, customGW, customGH);
 
                 LatestFanResults.Add(res);
                 grandCfm += res.RunCfm;
@@ -1487,7 +1505,7 @@ namespace HvacDuctPlugin
                 // السطر المبسط المطلوب بالضبط: السعة الكلية + سعة كل جريلة + إجمالي عدد الجريلات ومقاسها
                 infoStack.Children.Add(new TextBlock
                 {
-                    Text = $"Total Capacity: {res.RunCfm:0} CFM ({res.RunLs:0} L/s)  |  Per Grille: {res.CfmPerGrille:0} CFM  →  Total Grilles: {res.GrilleCount} Nos ({res.GrilleType} {res.GrilleWidthMm:0}×{res.GrilleHeightMm:0} mm)",
+                    Text = $"Total Capacity: {res.RunCfm:0} CFM ({res.RunLs:0} L/s)  |  Per Grille: {res.CfmPerGrille:0} CFM  →  {res.GrilleCount} Nos ({res.GrilleType} {res.GrilleWidthMm:0}×{res.GrilleHeightMm:0} mm | V={res.GrilleFaceVelMs:0.0} m/s)",
                     FontSize = 12,
                     Foreground = WpfBrushes.White,
                     TextWrapping = TextWrapping.Wrap,
@@ -1536,6 +1554,8 @@ namespace HvacDuctPlugin
             _cfg.GrilleMode = (GrilleSizingMode)Math.Max(0, _cmbGrilleMode.SelectedIndex);
             _cfg.ManualGrilleCount = Math.Max(1, (int)Math.Round(ParsePos(_txtManualGrilleCount.Text, 10.0)));
             _cfg.TargetCfmPerGrille = ParsePos(_txtCfmPerGrille.Text, 1000.0);
+            _cfg.ManualGrilleWidthMm = ParseNonNeg(_txtCustomGrilleW.Text, 0.0);
+            _cfg.ManualGrilleHeightMm = ParseNonNeg(_txtCustomGrilleH.Text, 0.0);
             _cfg.MaxVelMs = ParsePos(_txtMaxVel.Text, 10.0);
             _cfg.MaxDuctWidthMm = ParsePos(_txtMaxDuctW.Text, 1600.0);
             _cfg.MaxDuctHeightMm = ParsePos(_txtMaxDuctH.Text, 400.0);
@@ -1679,7 +1699,7 @@ namespace HvacDuctPlugin
                     polyPts, f, totalAreaM2, cfg.SystemMode, cfg.PathMode,
                     cfg.CeilingHeightM, cfg.Ach, cfg.ManualTotalCfm, cfg.GrilleMode, cfg.ManualGrilleCount, cfg.TargetCfmPerGrille,
                     cfg.MaxVelMs, cfg.MaxDuctWidthMm, cfg.MaxDuctHeightMm, cfg.MaxAspectRatio,
-                    cfg.WallOffsetMm, cfg.SafetyPercent));
+                    cfg.WallOffsetMm, cfg.SafetyPercent, cfg.ManualGrilleWidthMm, cfg.ManualGrilleHeightMm));
             }
             return list;
         }

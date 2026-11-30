@@ -1137,7 +1137,7 @@ namespace HvacDuctPlugin
     }
 
     // =========================================================================
-    // 4. نماذج أبواب السلالم + محرك تحديد أسوأ مسار هروب تلقائياً + نافذة اختيار الأبواب
+    // 4. نماذج الغرف والممرات وأبواب السلالم + محرك حساب Travel Distance و Common Path و Dead-End
     // =========================================================================
     public class EscapeStairInfo
     {
@@ -1148,6 +1148,26 @@ namespace HvacDuctPlugin
         public bool HasDoor { get; set; }
         public Point3d DoorPoint { get; set; }
         public List<ObjectId> DoorMarkerIds { get; } = new List<ObjectId>();
+    }
+
+    public class EgressRoomDoorInfo
+    {
+        public int Index { get; set; }
+        public string Name { get; set; }
+        public List<Point2d> Poly { get; set; } = new List<Point2d>();
+        public Point3d Center { get; set; }
+        public bool HasDoor { get; set; }
+        public Point3d DoorPoint { get; set; }
+        public List<ObjectId> MarkerIds { get; } = new List<ObjectId>();
+    }
+
+    public class EgressCorridorZone
+    {
+        public int Index { get; set; }
+        public string Name { get; set; }
+        public List<Point2d> Poly { get; set; } = new List<Point2d>();
+        public Point3d Center { get; set; }
+        public List<ObjectId> MarkerIds { get; } = new List<ObjectId>();
     }
 
     public class SolvedTravelRoute
@@ -1163,9 +1183,24 @@ namespace HvacDuctPlugin
 
     public class WorstCaseTravelSolution
     {
+        public string OriginRoomName { get; set; } = "FLOOR";
         public Point3d WorstPoint { get; set; }
+        public Point3d RoomDoorPoint { get; set; }
+        public bool HasRoomLeg { get; set; }
+        public double RoomLegM { get; set; }
         public List<SolvedTravelRoute> Routes { get; set; } = new List<SolvedTravelRoute>();
         public double NearestExitM => Routes.Count > 0 ? Routes[0].TotalLengthM : 0.0;
+
+        // Common Path of Travel (أطول مسار مشترك قبل التفرع لمخرجين)
+        public string CommonPathRoomName { get; set; } = "";
+        public List<Point3d> CommonPathPoints { get; set; } = new List<Point3d>();
+        public double MaxCommonPathM { get; set; }
+
+        // Dead-End Corridor (أطول ممر مغلق في الطرقة)
+        public string DeadEndZoneName { get; set; } = "";
+        public List<Point3d> DeadEndPoints { get; set; } = new List<Point3d>();
+        public double MaxDeadEndM { get; set; }
+
         public double FloorDiagonalM { get; set; }
         public double MinStairDoorSeparationM { get; set; }
     }
@@ -1173,31 +1208,39 @@ namespace HvacDuctPlugin
     public enum TravelDialogAction
     {
         Cancel = 0,
-        PickAllDoorsThenAutoDraw = 1,
-        PickSingleDoor = 2,
-        DrawWorstCaseNow = 3
+        PickRoomsAndDoors = 1,
+        PickCorridors = 2,
+        PickStairsAndDoors = 3,
+        ComputeAndDrawAll = 4
     }
 
     /// <summary>
-    /// أداة DrawJig لعرض دائرة باب السلم الحية وتقييدها داخل أو على حدود Polyline السلم
+    /// أداة DrawJig لعرض دائرة الباب الحية وتقييدها على/داخل Polyline السلم أو الغرفة
     /// </summary>
     public class StairDoorCircleJig : DrawJig
     {
-        private readonly EscapeStairInfo _stair;
+        private readonly string _targetLabel;
+        private readonly List<Point2d> _poly;
         private Point3d _doorPt;
 
         public Point3d DoorPoint => _doorPt;
 
         public StairDoorCircleJig(EscapeStairInfo stair)
+            : this(stair.Name, stair.Poly, stair.HasDoor ? stair.DoorPoint : stair.Center)
         {
-            _stair = stair;
-            _doorPt = stair.HasDoor ? stair.DoorPoint : stair.Center;
+        }
+
+        public StairDoorCircleJig(string targetLabel, List<Point2d> poly, Point3d initialPt)
+        {
+            _targetLabel = targetLabel;
+            _poly = poly;
+            _doorPt = initialPt;
         }
 
         protected override SamplerStatus Sampler(JigPrompts prompts)
         {
             var opts = new JigPromptPointOptions(
-                $"\nClick inside or on {_stair.Name} polyline to place Exit Door Circle (حدد مكان باب {_stair.Name} بنقرة): ");
+                $"\nClick door location on/inside {_targetLabel} polyline (حدد مكان الباب بنقرة): ");
             opts.UserInputControls = UserInputControls.Accept3dCoordinates
                                    | UserInputControls.NullResponseAccepted;
 
@@ -1206,7 +1249,7 @@ namespace HvacDuctPlugin
                 return SamplerStatus.Cancel;
 
             Point3d raw = new Point3d(ppr.Value.X, ppr.Value.Y, 0.0);
-            Point3d clamped = ClampInsideOrOnStair(raw, _stair.Poly);
+            Point3d clamped = ClampInsideOrOnPoly(raw, _poly);
 
             if (clamped.DistanceTo(_doorPt) < 1e-3)
                 return SamplerStatus.NoChange;
@@ -1217,18 +1260,16 @@ namespace HvacDuctPlugin
 
         protected override bool WorldDraw(WorldDraw draw)
         {
-            // إبراز حدود السلم المستهدف باللون الأصفر لتوضيح السلم الحالي أثناء التحديد
-            int n = _stair.Poly.Count;
+            int n = _poly.Count;
             for (int i = 0; i < n; i++)
             {
-                Point2d a = _stair.Poly[i];
-                Point2d b = _stair.Poly[(i + 1) % n];
+                Point2d a = _poly[i];
+                Point2d b = _poly[(i + 1) % n];
                 using (var edge = new Line(new Point3d(a.X, a.Y, 0), new Point3d(b.X, b.Y, 0)) { ColorIndex = 2 })
                     draw.Geometry.Draw(edge);
             }
 
-            // رسم دائرة الباب الحية (دائرة مزدوجة + علامة + في المركز)
-            double r = 210.0;
+            double r = 200.0;
             using (var c1 = new Circle(_doorPt, Vector3d.ZAxis, r) { ColorIndex = 3 })
             using (var c2 = new Circle(_doorPt, Vector3d.ZAxis, r * 0.72) { ColorIndex = 3 })
             using (var h = new Line(_doorPt - new Vector3d(r * 1.25, 0, 0), _doorPt + new Vector3d(r * 1.25, 0, 0)) { ColorIndex = 2 })
@@ -1243,17 +1284,18 @@ namespace HvacDuctPlugin
             return true;
         }
 
-        public static Point3d ClampInsideOrOnStair(Point3d rawPt, List<Point2d> stairPoly)
+        public static Point3d ClampInsideOrOnPoly(Point3d rawPt, List<Point2d> poly)
         {
-            if (stairPoly == null || stairPoly.Count < 3) return rawPt;
-            if (SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(new Point2d(rawPt.X, rawPt.Y), stairPoly))
+            if (poly == null || poly.Count < 3) return rawPt;
+            if (SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(new Point2d(rawPt.X, rawPt.Y), poly))
                 return rawPt;
-            return WorstCaseTravelSolver.NearestPointOnPolygon(rawPt, stairPoly);
+            return WorstCaseTravelSolver.NearestPointOnPolygon(rawPt, poly);
         }
     }
 
     /// <summary>
-    /// محرك حساب وتحديد أسوأ نقطة هروب (Worst-Case Remote Point) وأقصر مسارات X-Y إلى أبواب السلالم داخل المساحة الحية
+    /// محرك تحليل المسارات المتعامدة على شبكة الغرف + الممرات (Corridors) + السلالم
+    /// يحسب: (1) أسوأ مسافة هروب Travel Distance، (2) المسار المشترك Common Path، (3) الممر المغلق Dead-End
     /// </summary>
     public static class WorstCaseTravelSolver
     {
@@ -1330,7 +1372,7 @@ namespace HvacDuctPlugin
         }
 
         private static bool SegmentStaysInside(
-            Point3d p1, Point3d p2, List<Point2d> livePoly, List<List<Point2d>> otherStairs, int samples = 14)
+            Point3d p1, Point3d p2, List<Point2d> poly, List<List<Point2d>> blockedPolys, int samples = 14)
         {
             for (int k = 1; k < samples; k++)
             {
@@ -1339,18 +1381,21 @@ namespace HvacDuctPlugin
                 double y = p1.Y + (p2.Y - p1.Y) * t;
                 Point2d pt = new Point2d(x, y);
 
-                if (!SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(pt, livePoly))
+                if (!SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(pt, poly))
                 {
-                    double dEdge = SprinklerPolygonCalculator.DistanceToEdgesMm(pt, livePoly);
+                    double dEdge = SprinklerPolygonCalculator.DistanceToEdgesMm(pt, poly);
                     if (dEdge > 45.0) return false;
                 }
 
-                foreach (var st in otherStairs)
+                if (blockedPolys != null)
                 {
-                    if (SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(pt, st))
+                    foreach (var bp in blockedPolys)
                     {
-                        double ds = SprinklerPolygonCalculator.DistanceToEdgesMm(pt, st);
-                        if (ds > 45.0) return false;
+                        if (SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(pt, bp))
+                        {
+                            double ds = SprinklerPolygonCalculator.DistanceToEdgesMm(pt, bp);
+                            if (ds > 45.0) return false;
+                        }
                     }
                 }
             }
@@ -1382,21 +1427,77 @@ namespace HvacDuctPlugin
             return simp;
         }
 
-        public static WorstCaseTravelSolution SolveAutomaticWorstCase(
-            List<Point2d> livePoly,
+        /// <summary>
+        /// يجد أبعد نقطة داخل غرفة معينة عن بابها ويرسم المسار المتعامد داخل الغرفة إلى الباب
+        /// </summary>
+        public static List<Point3d> BuildWorstPathInsideRoom(
+            List<Point2d> roomPoly, Point3d roomCenter, Point3d doorPt, double wallOffsetMm, out double legLengthM)
+        {
+            SprinklerPolygonCalculator.GetBounds(roomPoly, out double minX, out double minY, out double maxX, out double maxY);
+            double safeOff = Math.Max(150.0, Math.Min(wallOffsetMm, Math.Min(maxX - minX, maxY - minY) * 0.25));
+
+            var candidates = new List<Point3d> { roomCenter };
+            for (int i = 0; i < roomPoly.Count; i++)
+            {
+                Point2d v = roomPoly[i];
+                for (int deg = 0; deg < 360; deg += 45)
+                {
+                    double rad = deg * Math.PI / 180.0;
+                    Point2d cand2 = new Point2d(v.X + Math.Cos(rad) * safeOff * 1.42, v.Y + Math.Sin(rad) * safeOff * 1.42);
+                    if (SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(cand2, roomPoly))
+                        candidates.Add(new Point3d(cand2.X, cand2.Y, 0.0));
+                }
+            }
+
+            Point3d bestCorner = candidates[0];
+            double bestDist = -1.0;
+            foreach (Point3d c in candidates)
+            {
+                double md = Math.Abs(c.X - doorPt.X) + Math.Abs(c.Y - doorPt.Y);
+                if (md > bestDist)
+                {
+                    bestDist = md;
+                    bestCorner = c;
+                }
+            }
+
+            Point3d elH = new Point3d(doorPt.X, bestCorner.Y, 0.0);
+            Point3d elV = new Point3d(bestCorner.X, doorPt.Y, 0.0);
+            bool okH = SegmentStaysInside(bestCorner, elH, roomPoly, null) && SegmentStaysInside(elH, doorPt, roomPoly, null);
+            Point3d elbow = okH ? elH : elV;
+
+            var pts = SimplifyOrthogonalPath(new List<Point3d> { bestCorner, elbow, doorPt });
+            double lenMm = 0.0;
+            for (int i = 0; i < pts.Count - 1; i++)
+                lenMm += Math.Abs(pts[i + 1].X - pts[i].X) + Math.Abs(pts[i + 1].Y - pts[i].Y);
+
+            legLengthM = lenMm / 1000.0;
+            return pts;
+        }
+
+        /// <summary>
+        /// الحل الشامل للمخطط المعماري: يربط جميع الغرف بأبوابها + الممرات (Corridors) + السلالم بأبوابها
+        /// ويستخرج أسوأ مسار Travel Distance + أطول Common Path + أطول Dead-End Corridor
+        /// </summary>
+        public static WorstCaseTravelSolution SolveCorridorAndRoomsNetwork(
+            List<Point2d> floorPoly,
+            List<EgressRoomDoorInfo> rooms,
+            List<EgressCorridorZone> corridors,
             List<EscapeStairInfo> stairs,
             double wallOffsetMm)
         {
-            var sol = new WorstCaseTravelSolution();
-            if (livePoly == null || livePoly.Count < 3 || stairs == null || stairs.Count == 0)
-                return sol;
+            // إذا لم يُحدد المستخدم ممرات (Corridors)، نستخدم المحرك على كامل المساحة الحية
+            if (corridors == null || corridors.Count == 0)
+            {
+                return SolveOpenFloorWorstCase(floorPoly, rooms, stairs, wallOffsetMm);
+            }
 
-            SprinklerPolygonCalculator.GetBounds(livePoly, out double minX, out double minY, out double maxX, out double maxY);
-            double w = Math.Max(200.0, maxX - minX);
-            double h = Math.Max(200.0, maxY - minY);
+            var sol = new WorstCaseTravelSolution();
+            SprinklerPolygonCalculator.GetBounds(floorPoly, out double minX, out double minY, out double maxX, out double maxY);
+            double w = Math.Max(300.0, maxX - minX);
+            double h = Math.Max(300.0, maxY - minY);
             sol.FloorDiagonalM = Math.Sqrt(w * w + h * h) / 1000.0;
 
-            // المسافة بين أبواب السلالم لفحص شرط نصف/ثلث القطر (SBC 201 Sec. 1007.1.1)
             if (stairs.Count >= 2)
             {
                 double minSep = double.MaxValue;
@@ -1413,15 +1514,16 @@ namespace HvacDuctPlugin
                 sol.MinStairDoorSeparationM = minSep < 1e20 ? minSep : 0.0;
             }
 
-            // شبكة بحث متعامدة داخل المساحة الحية (~46 خلية على الضلع الأطول)
-            double step = Math.Max(250.0, Math.Max(w, h) / 46.0);
-            int nx = Math.Max(6, Math.Min(60, (int)Math.Ceiling(w / step)));
-            int ny = Math.Max(6, Math.Min(60, (int)Math.Ceiling(h / step)));
+            // 1. بناء شبكة المشي المتعامدة التي تغطي جميع الطرَق والممرات المختارة
+            double step = Math.Max(220.0, Math.Max(w, h) / 56.0);
+            int nx = Math.Max(8, Math.Min(72, (int)Math.Ceiling(w / step)));
+            int ny = Math.Max(8, Math.Min(72, (int)Math.Ceiling(h / step)));
             double dx = w / nx;
             double dy = h / ny;
 
             var walkable = new bool[ny, nx];
             var centers = new Point3d[ny, nx];
+            var corrPolys = corridors.Select(c => c.Poly).ToList();
 
             for (int r = 0; r < ny; r++)
             {
@@ -1432,52 +1534,29 @@ namespace HvacDuctPlugin
                     centers[r, c] = new Point3d(cx, cy, 0.0);
                     Point2d p2 = new Point2d(cx, cy);
 
-                    if (!SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(p2, livePoly))
-                        continue;
-
-                    bool strictlyInStair = false;
-                    foreach (var st in stairs)
+                    bool inAnyCorridor = false;
+                    foreach (var cp in corrPolys)
                     {
-                        if (SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(p2, st.Poly))
+                        if (SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(p2, cp))
                         {
-                            if (SprinklerPolygonCalculator.DistanceToEdgesMm(p2, st.Poly) > 55.0)
-                            {
-                                strictlyInStair = true;
-                                break;
-                            }
+                            inAnyCorridor = true;
+                            break;
                         }
                     }
+                    if (!inAnyCorridor) continue;
+
+                    // استبعاد داخل أقفاص السلالم
+                    bool strictlyInStair = stairs.Any(st =>
+                        SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(p2, st.Poly) &&
+                        SprinklerPolygonCalculator.DistanceToEdgesMm(p2, st.Poly) > 55.0);
 
                     if (!strictlyInStair)
                         walkable[r, c] = true;
                 }
             }
 
-            // تشغيل Dijkstra المتعامد من كل باب سلم على حدة
-            int kCount = stairs.Count;
-            var distMaps = new double[kCount][,];
-            var parentRowMaps = new int[kCount][,];
-            var parentColMaps = new int[kCount][,];
-            var doorPts = new Point3d[kCount];
-
-            for (int i = 0; i < kCount; i++)
+            (int R, int C) NearestWalkableCell(Point3d targetPt)
             {
-                Point3d dpt = stairs[i].HasDoor ? stairs[i].DoorPoint : stairs[i].Center;
-                doorPts[i] = dpt;
-
-                var dist = new double[ny, nx];
-                var pR = new int[ny, nx];
-                var pC = new int[ny, nx];
-                for (int r = 0; r < ny; r++)
-                {
-                    for (int c = 0; c < nx; c++)
-                    {
-                        dist[r, c] = double.MaxValue;
-                        pR[r, c] = -1;
-                        pC[r, c] = -1;
-                    }
-                }
-
                 int bestR = -1, bestC = -1;
                 double bestD = double.MaxValue;
                 for (int r = 0; r < ny; r++)
@@ -1485,16 +1564,39 @@ namespace HvacDuctPlugin
                     for (int c = 0; c < nx; c++)
                     {
                         if (!walkable[r, c]) continue;
-                        double md = Math.Abs(centers[r, c].X - dpt.X) + Math.Abs(centers[r, c].Y - dpt.Y);
-                        if (md < bestD) { bestD = md; bestR = r; bestC = c; }
+                        double d = Math.Abs(centers[r, c].X - targetPt.X) + Math.Abs(centers[r, c].Y - targetPt.Y);
+                        if (d < bestD) { bestD = d; bestR = r; bestC = c; }
                     }
                 }
+                return (bestR, bestC);
+            }
 
-                if (bestR >= 0)
+            // 2. تشغيل Dijkstra المتعامد على شبكة الطرقة من كل باب سلم
+            int kCount = stairs.Count;
+            var distMaps = new double[kCount][,];
+            var parentRowMaps = new int[kCount][,];
+            var parentColMaps = new int[kCount][,];
+            var stairDoors = new Point3d[kCount];
+
+            for (int i = 0; i < kCount; i++)
+            {
+                Point3d dpt = stairs[i].HasDoor ? stairs[i].DoorPoint : stairs[i].Center;
+                stairDoors[i] = dpt;
+
+                var dist = new double[ny, nx];
+                var pR = new int[ny, nx];
+                var pC = new int[ny, nx];
+                for (int r = 0; r < ny; r++)
+                    for (int c = 0; c < nx; c++)
+                    { dist[r, c] = double.MaxValue; pR[r, c] = -1; pC[r, c] = -1; }
+
+                var startCell = NearestWalkableCell(dpt);
+                if (startCell.R >= 0)
                 {
+                    double initCost = Math.Abs(centers[startCell.R, startCell.C].X - dpt.X) + Math.Abs(centers[startCell.R, startCell.C].Y - dpt.Y);
                     var heap = new MinHeap();
-                    dist[bestR, bestC] = bestD;
-                    heap.Push(bestD, bestR, bestC);
+                    dist[startCell.R, startCell.C] = initCost;
+                    heap.Push(initCost, startCell.R, startCell.C);
 
                     int[] drs = { -1, 1, 0, 0 };
                     int[] dcs = { 0, 0, -1, 1 };
@@ -1504,11 +1606,9 @@ namespace HvacDuctPlugin
                     {
                         var cur = heap.Pop();
                         if (cur.Dist > dist[cur.Row, cur.Col] + 1e-4) continue;
-
                         for (int m = 0; m < 4; m++)
                         {
-                            int nr = cur.Row + drs[m];
-                            int nc = cur.Col + dcs[m];
+                            int nr = cur.Row + drs[m], nc = cur.Col + dcs[m];
                             if (nr < 0 || nr >= ny || nc < 0 || nc >= nx || !walkable[nr, nc]) continue;
                             double nd = cur.Dist + costs[m];
                             if (nd < dist[nr, nc])
@@ -1527,300 +1627,316 @@ namespace HvacDuctPlugin
                 parentColMaps[i] = pC;
             }
 
-            // جمع النقاط المرشحة لأسوأ نقطة هروب (مراكز الشبكة + أركان المساحة الحية مزاحة للداخل بمسافة wallOffsetMm)
-            var candidates = new List<(Point3d Pt, int R, int C)>();
-            double safeEdge = Math.Max(150.0, wallOffsetMm);
+            List<Point3d> ReconstructCorridorPath(int stairIdx, Point3d fromDoorPt, int startR, int startC)
+            {
+                Point3d dpt = stairDoors[stairIdx];
+                var pts = new List<Point3d> { fromDoorPt };
+                int cr = startR, cc = startC;
+                int guard = nx * ny + 10;
+                while (cr >= 0 && cc >= 0 && guard-- > 0)
+                {
+                    Point3d gp = centers[cr, cc];
+                    Point3d prev = pts[pts.Count - 1];
+                    if (Math.Abs(gp.X - prev.X) > 5.0 && Math.Abs(gp.Y - prev.Y) > 5.0)
+                        pts.Add(new Point3d(gp.X, prev.Y, 0.0));
+                    pts.Add(gp);
+                    int nr = parentRowMaps[stairIdx][cr, cc];
+                    int nc = parentColMaps[stairIdx][cr, cc];
+                    cr = nr;
+                    cc = nc;
+                }
+                Point3d lastP = pts[pts.Count - 1];
+                if (Math.Abs(dpt.X - lastP.X) > 5.0 && Math.Abs(dpt.Y - lastP.Y) > 5.0)
+                    pts.Add(new Point3d(dpt.X, lastP.Y, 0.0));
+                pts.Add(dpt);
+                return SimplifyOrthogonalPath(pts);
+            }
 
+            // حساب المسار المشترك والنهاية المغلقة من أي خلية في الطرقة
+            (double DeadEndM, List<Point3d> SharedPts) TraceSharedDeadEndFromCell(Point3d originDoor, int r0, int c0)
+            {
+                // إيجاد السلم الأقرب لهذه الخلية
+                int nearestIdx = 0;
+                double bestD = double.MaxValue;
+                for (int i = 0; i < kCount; i++)
+                {
+                    if (distMaps[i][r0, c0] < bestD) { bestD = distMaps[i][r0, c0]; nearestIdx = i; }
+                }
+                if (bestD > 1e20) return (0.0, new List<Point3d>());
+
+                var sharedPts = new List<Point3d> { originDoor };
+                int cr = r0, cc = c0;
+                int guard = nx * ny + 10;
+
+                while (cr >= 0 && cc >= 0 && guard-- > 0)
+                {
+                    Point3d gp = centers[cr, cc];
+                    Point3d prev = sharedPts[sharedPts.Count - 1];
+                    if (Math.Abs(gp.X - prev.X) > 5.0 && Math.Abs(gp.Y - prev.Y) > 5.0)
+                        sharedPts.Add(new Point3d(gp.X, prev.Y, 0.0));
+                    sharedPts.Add(gp);
+
+                    int nr = parentRowMaps[nearestIdx][cr, cc];
+                    int nc = parentColMaps[nearestIdx][cr, cc];
+                    if (nr < 0 || nc < 0) break;
+
+                    // إذا كانت هذه الخطوة تقرّب الشخص من ALL السلالم الأخرى أيضاً، فهو ما زال داخل نهاية مغلقة Dead-End!
+                    bool stillDeadEnd = kCount >= 2;
+                    for (int other = 0; other < kCount; other++)
+                    {
+                        if (other == nearestIdx) continue;
+                        if (distMaps[other][nr, nc] >= distMaps[other][cr, cc] - 2.0)
+                        {
+                            stillDeadEnd = false;
+                            break;
+                        }
+                    }
+
+                    if (!stillDeadEnd) break;
+                    cr = nr;
+                    cc = nc;
+                }
+
+                var simp = SimplifyOrthogonalPath(sharedPts);
+                double lenMm = 0.0;
+                for (int i = 0; i < simp.Count - 1; i++)
+                    lenMm += Math.Abs(simp[i + 1].X - simp[i].X) + Math.Abs(simp[i + 1].Y - simp[i].Y);
+
+                return (lenMm / 1000.0, simp);
+            }
+
+            // 3. تقييم كل الغرف وأبوابها لإيجاد: (أ) أسوأ Travel Distance، (ب) أطول Common Path
+            double worstPrimaryTravel = -1.0;
+            double bestCommonPath = -1.0;
+
+            if (rooms != null && rooms.Count > 0)
+            {
+                foreach (var rm in rooms)
+                {
+                    Point3d rDoor = rm.HasDoor ? rm.DoorPoint : NearestPointOnPolygon(rm.Center, rm.Poly);
+                    var roomPts = BuildWorstPathInsideRoom(rm.Poly, rm.Center, rDoor, wallOffsetMm, out double roomLegM);
+                    var cell = NearestWalkableCell(rDoor);
+                    if (cell.R < 0) continue;
+
+                    double doorSnapM = (Math.Abs(centers[cell.R, cell.C].X - rDoor.X) + Math.Abs(centers[cell.R, cell.C].Y - rDoor.Y)) / 1000.0;
+
+                    var roomRoutes = new List<SolvedTravelRoute>();
+                    for (int s = 0; s < kCount; s++)
+                    {
+                        if (distMaps[s][cell.R, cell.C] > 1e20) continue;
+                        var corrPts = ReconstructCorridorPath(s, rDoor, cell.R, cell.C);
+
+                        // دمج مسار الغرفة الداخلي + مسار الطرقة حتى باب السلم
+                        var fullPts = new List<Point3d>(roomPts);
+                        for (int k = 1; k < corrPts.Count; k++)
+                            fullPts.Add(corrPts[k]);
+                        fullPts = SimplifyOrthogonalPath(fullPts);
+
+                        double sumX = 0.0, sumY = 0.0;
+                        for (int k = 0; k < fullPts.Count - 1; k++)
+                        {
+                            sumX += Math.Abs(fullPts[k + 1].X - fullPts[k].X);
+                            sumY += Math.Abs(fullPts[k + 1].Y - fullPts[k].Y);
+                        }
+
+                        roomRoutes.Add(new SolvedTravelRoute
+                        {
+                            StairIndex = s,
+                            StairName = stairs[s].Name,
+                            DoorPoint = stairDoors[s],
+                            PathPoints = fullPts,
+                            TotalDxM = sumX / 1000.0,
+                            TotalDyM = sumY / 1000.0
+                        });
+                    }
+
+                    roomRoutes = roomRoutes.OrderBy(rt => rt.TotalLengthM).ToList();
+                    if (roomRoutes.Count > 0 && roomRoutes[0].TotalLengthM > worstPrimaryTravel)
+                    {
+                        worstPrimaryTravel = roomRoutes[0].TotalLengthM;
+                        sol.OriginRoomName = rm.Name;
+                        sol.WorstPoint = roomPts[0];
+                        sol.RoomDoorPoint = rDoor;
+                        sol.HasRoomLeg = true;
+                        sol.RoomLegM = roomLegM;
+                        sol.Routes = roomRoutes;
+                    }
+
+                    // فحص Common Path لهذه الغرفة (مسار الغرفة + الجزء المشترك في الطرقة)
+                    var deInfo = TraceSharedDeadEndFromCell(rDoor, cell.R, cell.C);
+                    double totalCommonM = roomLegM + deInfo.DeadEndM;
+                    if (totalCommonM > bestCommonPath)
+                    {
+                        bestCommonPath = totalCommonM;
+                        sol.CommonPathRoomName = rm.Name;
+                        sol.MaxCommonPathM = totalCommonM;
+                        var cpPts = new List<Point3d>(roomPts);
+                        for (int k = 1; k < deInfo.SharedPts.Count; k++) cpPts.Add(deInfo.SharedPts[k]);
+                        sol.CommonPathPoints = SimplifyOrthogonalPath(cpPts);
+                    }
+                }
+            }
+
+            // 4. فحص جميع خلايا الطرقة لاكتشاف أطول Dead-End Corridor (نهاية مغلقة في الطرقة نفسها)
+            double maxDeadEndM = 0.0;
             for (int r = 0; r < ny; r++)
             {
                 for (int c = 0; c < nx; c++)
                 {
                     if (!walkable[r, c]) continue;
-                    Point2d p2 = new Point2d(centers[r, c].X, centers[r, c].Y);
-                    if (SprinklerPolygonCalculator.DistanceToEdgesMm(p2, livePoly) >= safeEdge * 0.65)
-                        candidates.Add((centers[r, c], r, c));
+                    var deInfo = TraceSharedDeadEndFromCell(centers[r, c], r, c);
+                    if (deInfo.DeadEndM > maxDeadEndM)
+                    {
+                        maxDeadEndM = deInfo.DeadEndM;
+                        sol.MaxDeadEndM = deInfo.DeadEndM;
+                        sol.DeadEndPoints = deInfo.SharedPts;
+                        sol.DeadEndZoneName = "CORRIDOR";
+                    }
                 }
             }
 
-            // إضافة أركان المضلع المزاحة للداخل (بمسافة 30 سم وفق NFPA 101 Sec. 7.6.3)
-            for (int i = 0; i < livePoly.Count; i++)
+            // إذا لم تُدخل غرف (ممرات وسلالم فقط)، نستخدم أبعد نقطة في الطرقة كـ Worst-Case Travel Distance
+            if (sol.Routes.Count == 0)
             {
-                Point2d v = livePoly[i];
-                for (int deg = 0; deg < 360; deg += 45)
-                {
-                    double rad = deg * Math.PI / 180.0;
-                    double tx = v.X + Math.Cos(rad) * safeEdge * 1.42;
-                    double ty = v.Y + Math.Sin(rad) * safeEdge * 1.42;
-                    Point2d tp = new Point2d(tx, ty);
-                    if (!SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(tp, livePoly)) continue;
-
-                    bool inSt = stairs.Any(s => SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(tp, s.Poly));
-                    if (inSt) continue;
-
-                    int gc = Math.Max(0, Math.Min(nx - 1, (int)((tx - minX) / dx)));
-                    int gr = Math.Max(0, Math.Min(ny - 1, (int)((ty - minY) / dy)));
-                    if (walkable[gr, gc])
-                        candidates.Add((new Point3d(tx, ty, 0.0), gr, gc));
-                }
-            }
-
-            // حالة احتياطية لو المساحة ضيقة جداً
-            if (candidates.Count == 0)
-            {
+                int bestR = -1, bestC = -1;
+                double bestD = -1.0;
                 for (int r = 0; r < ny; r++)
+                {
                     for (int c = 0; c < nx; c++)
-                        if (walkable[r, c]) candidates.Add((centers[r, c], r, c));
-            }
-            if (candidates.Count == 0)
-            {
-                sol.WorstPoint = new Point3d((minX + maxX) * 0.5, (minY + maxY) * 0.5, 0.0);
-                sol.Routes = BuildRoutesFromPoint(livePoly, stairs, sol.WorstPoint);
-                return sol;
-            }
-
-            // البحث عن النقطة التي تُعظّم المسافة لأقرب باب سلم (أسوأ نقطة هروب فعلية)
-            Point3d bestWorstPt = candidates[0].Pt;
-            int bestRIdx = candidates[0].R;
-            int bestCIdx = candidates[0].C;
-            double bestPrimary = -1.0;
-            double bestSecondary = -1.0;
-
-            foreach (var cand in candidates)
-            {
-                var dList = new List<double>(kCount);
-                bool reachable = true;
-
-                for (int i = 0; i < kCount; i++)
-                {
-                    Point3d dpt = doorPts[i];
-                    var otherStairs = stairs.Where((s, idx) => idx != i).Select(s => s.Poly).ToList();
-                    Point3d elH = new Point3d(dpt.X, cand.Pt.Y, 0.0);
-                    Point3d elV = new Point3d(cand.Pt.X, dpt.Y, 0.0);
-
-                    bool okH = SegmentStaysInside(cand.Pt, elH, livePoly, otherStairs) && SegmentStaysInside(elH, dpt, livePoly, otherStairs);
-                    bool okV = SegmentStaysInside(cand.Pt, elV, livePoly, otherStairs) && SegmentStaysInside(elV, dpt, livePoly, otherStairs);
-
-                    double dVal;
-                    if (okH || okV)
                     {
-                        dVal = Math.Abs(cand.Pt.X - dpt.X) + Math.Abs(cand.Pt.Y - dpt.Y);
+                        if (!walkable[r, c]) continue;
+                        double nearD = double.MaxValue;
+                        for (int s = 0; s < kCount; s++)
+                            if (distMaps[s][r, c] < nearD) nearD = distMaps[s][r, c];
+                        if (nearD < 1e20 && nearD > bestD)
+                        { bestD = nearD; bestR = r; bestC = c; }
                     }
-                    else
+                }
+
+                if (bestR >= 0)
+                {
+                    sol.OriginRoomName = "CORRIDOR";
+                    sol.WorstPoint = centers[bestR, bestC];
+                    var routes = new List<SolvedTravelRoute>();
+                    for (int s = 0; s < kCount; s++)
                     {
-                        double gd = distMaps[i][cand.R, cand.C];
-                        if (gd > 1e20)
+                        if (distMaps[s][bestR, bestC] > 1e20) continue;
+                        var pts = ReconstructCorridorPath(s, sol.WorstPoint, bestR, bestC);
+                        double sx = 0.0, sy = 0.0;
+                        for (int k = 0; k < pts.Count - 1; k++)
+                        { sx += Math.Abs(pts[k + 1].X - pts[k].X); sy += Math.Abs(pts[k + 1].Y - pts[k].Y); }
+                        routes.Add(new SolvedTravelRoute
                         {
-                            reachable = false;
-                            break;
-                        }
-                        dVal = gd + Math.Abs(cand.Pt.X - centers[cand.R, cand.C].X) + Math.Abs(cand.Pt.Y - centers[cand.R, cand.C].Y);
+                            StairIndex = s,
+                            StairName = stairs[s].Name,
+                            DoorPoint = stairDoors[s],
+                            PathPoints = pts,
+                            TotalDxM = sx / 1000.0,
+                            TotalDyM = sy / 1000.0
+                        });
                     }
-                    dList.Add(dVal);
-                }
-
-                if (!reachable) continue;
-                dList.Sort();
-                double dNear = dList[0];
-                double dSec = dList.Count > 1 ? dList[1] : dNear;
-
-                if (dNear > bestPrimary + 1.0 || (Math.Abs(dNear - bestPrimary) <= 1.0 && dSec > bestSecondary))
-                {
-                    bestPrimary = dNear;
-                    bestSecondary = dSec;
-                    bestWorstPt = cand.Pt;
-                    bestRIdx = cand.R;
-                    bestCIdx = cand.C;
+                    sol.Routes = routes.OrderBy(rt => rt.TotalLengthM).ToList();
                 }
             }
 
-            sol.WorstPoint = bestWorstPt;
-
-            // إعادة بناء المسارات المتعامدة X-Y النظيفة من أسوأ نقطة إلى كل باب سلم
-            var routes = new List<SolvedTravelRoute>();
-            for (int i = 0; i < kCount; i++)
-            {
-                Point3d dpt = doorPts[i];
-                var otherStairs = stairs.Where((s, idx) => idx != i).Select(s => s.Poly).ToList();
-                Point3d elH = new Point3d(dpt.X, bestWorstPt.Y, 0.0);
-                Point3d elV = new Point3d(bestWorstPt.X, dpt.Y, 0.0);
-
-                bool okH = SegmentStaysInside(bestWorstPt, elH, livePoly, otherStairs) && SegmentStaysInside(elH, dpt, livePoly, otherStairs);
-                bool okV = SegmentStaysInside(bestWorstPt, elV, livePoly, otherStairs) && SegmentStaysInside(elV, dpt, livePoly, otherStairs);
-
-                List<Point3d> pts;
-                if (okH)
-                {
-                    pts = SimplifyOrthogonalPath(new List<Point3d> { bestWorstPt, elH, dpt });
-                }
-                else if (okV)
-                {
-                    pts = SimplifyOrthogonalPath(new List<Point3d> { bestWorstPt, elV, dpt });
-                }
-                else if (distMaps[i][bestRIdx, bestCIdx] < 1e20)
-                {
-                    pts = new List<Point3d> { bestWorstPt };
-                    int cr = bestRIdx, cc = bestCIdx;
-                    int guard = nx * ny + 5;
-                    while (cr >= 0 && cc >= 0 && guard-- > 0)
-                    {
-                        Point3d gp = centers[cr, cc];
-                        Point3d prev = pts[pts.Count - 1];
-                        if (Math.Abs(gp.X - prev.X) > 5.0 && Math.Abs(gp.Y - prev.Y) > 5.0)
-                            pts.Add(new Point3d(gp.X, prev.Y, 0.0));
-                        pts.Add(gp);
-                        int nr = parentRowMaps[i][cr, cc];
-                        int nc = parentColMaps[i][cr, cc];
-                        cr = nr;
-                        cc = nc;
-                    }
-                    Point3d lastP = pts[pts.Count - 1];
-                    if (Math.Abs(dpt.X - lastP.X) > 5.0 && Math.Abs(dpt.Y - lastP.Y) > 5.0)
-                        pts.Add(new Point3d(dpt.X, lastP.Y, 0.0));
-                    pts.Add(dpt);
-                    pts = SimplifyOrthogonalPath(pts);
-                }
-                else
-                {
-                    pts = SimplifyOrthogonalPath(new List<Point3d> { bestWorstPt, elH, dpt });
-                }
-
-                double sumX = 0.0, sumY = 0.0;
-                for (int k = 0; k < pts.Count - 1; k++)
-                {
-                    sumX += Math.Abs(pts[k + 1].X - pts[k].X);
-                    sumY += Math.Abs(pts[k + 1].Y - pts[k].Y);
-                }
-
-                routes.Add(new SolvedTravelRoute
-                {
-                    StairIndex = i,
-                    StairName = stairs[i].Name,
-                    DoorPoint = dpt,
-                    PathPoints = pts,
-                    TotalDxM = sumX / 1000.0,
-                    TotalDyM = sumY / 1000.0
-                });
-            }
-
-            sol.Routes = routes.OrderBy(r => r.TotalLengthM).ToList();
             return sol;
         }
 
-        public static List<SolvedTravelRoute> BuildRoutesFromPoint(
+        /// <summary>
+        /// حل احتياطي للمخططات المفتوحة بدون ممرات محددة
+        /// </summary>
+        public static WorstCaseTravelSolution SolveOpenFloorWorstCase(
             List<Point2d> livePoly,
+            List<EgressRoomDoorInfo> rooms,
             List<EscapeStairInfo> stairs,
-            Point3d personPt)
+            double wallOffsetMm)
         {
-            var routes = new List<SolvedTravelRoute>();
-            for (int i = 0; i < stairs.Count; i++)
+            var fakeCorr = new List<EgressCorridorZone>
             {
-                Point3d dpt = stairs[i].HasDoor ? stairs[i].DoorPoint : NearestPointOnPolygon(personPt, stairs[i].Poly);
-                var otherStairs = stairs.Where((s, idx) => idx != i).Select(s => s.Poly).ToList();
-                Point3d elH = new Point3d(dpt.X, personPt.Y, 0.0);
-                Point3d elV = new Point3d(personPt.X, dpt.Y, 0.0);
-
-                bool okH = SegmentStaysInside(personPt, elH, livePoly, otherStairs) && SegmentStaysInside(elH, dpt, livePoly, otherStairs);
-                Point3d elbow = okH ? elH : elV;
-                var pts = SimplifyOrthogonalPath(new List<Point3d> { personPt, elbow, dpt });
-
-                double sumX = 0.0, sumY = 0.0;
-                for (int k = 0; k < pts.Count - 1; k++)
-                {
-                    sumX += Math.Abs(pts[k + 1].X - pts[k].X);
-                    sumY += Math.Abs(pts[k + 1].Y - pts[k].Y);
-                }
-
-                routes.Add(new SolvedTravelRoute
-                {
-                    StairIndex = i,
-                    StairName = stairs[i].Name,
-                    DoorPoint = dpt,
-                    PathPoints = pts,
-                    TotalDxM = sumX / 1000.0,
-                    TotalDyM = sumY / 1000.0
-                });
-            }
-            return routes.OrderBy(r => r.TotalLengthM).ToList();
+                new EgressCorridorZone { Index = 1, Name = "OPEN-FLOOR", Poly = livePoly }
+            };
+            return SolveCorridorAndRoomsNetwork(livePoly, rooms, fakeCorr, stairs, wallOffsetMm);
         }
     }
 
     /// <summary>
-    /// نافذة اختيار أبواب السلالم (بدائرة ونقرة) وتحديد حدود الكود وحساب أسوأ مسار تلقائياً
+    /// نافذة معالج السلامة المعمارية المتكامل:
+    /// 1. الغرف وأبوابها [20-30 غرفة]  2. الممرات/الطرقة  3. السلالم وأبوابها  4. حساب ورسم Travel + Common Path + Dead-End
     /// </summary>
     public class TravelDistanceLimitsDialog : Window
     {
-        private readonly List<Point2d> _livePoly;
+        private readonly List<Point2d> _floorPoly;
+        private readonly List<EgressRoomDoorInfo> _rooms;
+        private readonly List<EgressCorridorZone> _corridors;
         private readonly List<EscapeStairInfo> _stairs;
+
         private readonly ComboBox _cmbOccupancy;
         private readonly CheckBox _chkSprk;
         private readonly TextBox _txtMaxTravel;
         private readonly TextBox _txtMaxCommon;
         private readonly TextBox _txtMaxDeadEnd;
-        private readonly TextBox _txtWallOffsetCm;
         private readonly CheckBox _chkShowAllStairs;
+        private readonly CheckBox _chkDrawCommonAndDeadEnd;
         private readonly CheckBox _chkInsertSummary;
-        private readonly CheckBox _chkAllowExtraManual;
-        private readonly TextBlock _lblWorstPreview;
+        private readonly TextBlock _lblLivePreview;
 
         public TravelDialogAction ChosenAction { get; private set; } = TravelDialogAction.Cancel;
-        public int SingleStairToPickIndex { get; private set; } = -1;
-
         public int SelectedOccupancyIndex { get; set; }
         public bool IsSprinklered { get; set; } = true;
         public double MaxTravelM { get; set; } = 91.0;
         public double MaxCommonPathM { get; set; } = 30.0;
         public double MaxDeadEndM { get; set; } = 15.0;
-        public double WallOffsetCm { get; set; } = 30.0;
         public bool ShowPathsToAllStairs { get; set; } = true;
+        public bool DrawCommonAndDeadEnd { get; set; } = true;
         public bool InsertSummaryBox { get; set; } = true;
-        public bool AllowExtraManualPoints { get; set; } = false;
         public WorstCaseTravelSolution PreviewSolution { get; private set; }
 
         public TravelDistanceLimitsDialog(
-            List<Point2d> livePoly,
+            List<Point2d> floorPoly,
+            List<EgressRoomDoorInfo> rooms,
+            List<EgressCorridorZone> corridors,
             List<EscapeStairInfo> stairs,
             int occIndex,
             bool isSprk,
             double maxTravel,
             double maxCommon,
             double maxDeadEnd,
-            double wallOffsetCm,
             bool showAllStairs,
-            bool insertSummary,
-            bool allowExtraManual)
+            bool drawCommonDe,
+            bool insertSummary)
         {
-            _livePoly = livePoly;
+            _floorPoly = floorPoly;
+            _rooms = rooms;
+            _corridors = corridors;
             _stairs = stairs;
             SelectedOccupancyIndex = occIndex;
             IsSprinklered = isSprk;
             MaxTravelM = maxTravel;
             MaxCommonPathM = maxCommon;
             MaxDeadEndM = maxDeadEnd;
-            WallOffsetCm = wallOffsetCm;
             ShowPathsToAllStairs = showAllStairs;
+            DrawCommonAndDeadEnd = drawCommonDe;
             InsertSummaryBox = insertSummary;
-            AllowExtraManualPoints = allowExtraManual;
 
-            bool allDoorsPicked = stairs.All(s => s.HasDoor);
-            double areaM2 = SprinklerPolygonCalculator.ComputeAreaM2(livePoly);
+            double areaM2 = SprinklerPolygonCalculator.ComputeAreaM2(floorPoly);
+            bool readyToSolve = stairs.Count >= 1 && stairs.All(s => s.HasDoor);
 
-            Title = "Travel Distance — Stair Doors & Auto Worst-Case Path (SBC 201 / NFPA 101)";
-            Width = 610;
+            Title = "Life Safety Egress Analyzer — Rooms, Corridors, Stairs & Doors (SBC 201 / NFPA 101)";
+            Width = 650;
             SizeToContent = SizeToContent.Height;
-            MinWidth = 550;
-            MaxHeight = Math.Max(640, SystemParameters.WorkArea.Height * 0.92);
+            MinWidth = 580;
+            MaxHeight = Math.Max(660, SystemParameters.WorkArea.Height * 0.92);
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
             ResizeMode = ResizeMode.CanResize;
-            Background = new WpfSolidColorBrush(WpfColor.FromRgb(24, 28, 34));
+            Background = new WpfSolidColorBrush(WpfColor.FromRgb(22, 26, 32));
             Foreground = WpfBrushes.White;
 
             var dock = new DockPanel { LastChildFill = true };
 
-            // شريط الأزرار السفلي المثبّت
             var btnBorder = new Border
             {
-                Background = new WpfSolidColorBrush(WpfColor.FromRgb(18, 22, 28)),
-                BorderBrush = new WpfSolidColorBrush(WpfColor.FromRgb(65, 75, 90)),
+                Background = new WpfSolidColorBrush(WpfColor.FromRgb(16, 20, 26)),
+                BorderBrush = new WpfSolidColorBrush(WpfColor.FromRgb(65, 75, 92)),
                 BorderThickness = new Thickness(0, 1, 0, 0),
                 Padding = new Thickness(16, 10, 16, 10)
             };
@@ -1832,75 +1948,28 @@ namespace HvacDuctPlugin
                 HorizontalAlignment = HorizontalAlignment.Right
             };
 
-            if (!allDoorsPicked)
+            var btnRun = new Button
             {
-                var btnPickAll = new Button
-                {
-                    Content = "Pick Stair Doors (تحديد الأبواب بدائرة) → Auto Draw",
-                    Width = 345,
-                    Height = 38,
-                    Margin = new Thickness(0, 0, 10, 0),
-                    Background = new WpfSolidColorBrush(WpfColor.FromRgb(35, 160, 95)),
-                    Foreground = WpfBrushes.White,
-                    FontSize = 13,
-                    FontWeight = FontWeights.Bold,
-                    BorderThickness = new Thickness(0),
-                    IsDefault = true
-                };
-                btnPickAll.Click += (s, e) =>
-                {
-                    SaveFields();
-                    ChosenAction = TravelDialogAction.PickAllDoorsThenAutoDraw;
-                    DialogResult = true;
-                    Close();
-                };
-                btnRow.Children.Add(btnPickAll);
-            }
-            else
+                Content = readyToSolve
+                    ? "Compute & Draw Travel, Common Path & Dead-End (حساب ورسم الكل)"
+                    : "Select Stairs & Doors First (حدد السلالم والأبواب أولاً)",
+                Width = 420,
+                Height = 38,
+                Margin = new Thickness(0, 0, 10, 0),
+                Background = new WpfSolidColorBrush(readyToSolve ? WpfColor.FromRgb(35, 160, 95) : WpfColor.FromRgb(42, 122, 205)),
+                Foreground = WpfBrushes.White,
+                FontSize = 13,
+                FontWeight = FontWeights.Bold,
+                BorderThickness = new Thickness(0),
+                IsDefault = true
+            };
+            btnRun.Click += (s, e) =>
             {
-                var btnDrawNow = new Button
-                {
-                    Content = "Draw Worst-Case Paths (رسم أسوأ مسار تلقائياً)",
-                    Width = 295,
-                    Height = 38,
-                    Margin = new Thickness(0, 0, 8, 0),
-                    Background = new WpfSolidColorBrush(WpfColor.FromRgb(35, 160, 95)),
-                    Foreground = WpfBrushes.White,
-                    FontSize = 13,
-                    FontWeight = FontWeights.Bold,
-                    BorderThickness = new Thickness(0),
-                    IsDefault = true
-                };
-                btnDrawNow.Click += (s, e) =>
-                {
-                    SaveFields();
-                    ChosenAction = TravelDialogAction.DrawWorstCaseNow;
-                    DialogResult = true;
-                    Close();
-                };
-
-                var btnRepick = new Button
-                {
-                    Content = "Re-Pick All Doors",
-                    Width = 125,
-                    Height = 38,
-                    Margin = new Thickness(0, 0, 8, 0),
-                    Background = new WpfSolidColorBrush(WpfColor.FromRgb(42, 120, 200)),
-                    Foreground = WpfBrushes.White,
-                    FontWeight = FontWeights.SemiBold,
-                    BorderThickness = new Thickness(0)
-                };
-                btnRepick.Click += (s, e) =>
-                {
-                    SaveFields();
-                    ChosenAction = TravelDialogAction.PickAllDoorsThenAutoDraw;
-                    DialogResult = true;
-                    Close();
-                };
-
-                btnRow.Children.Add(btnDrawNow);
-                btnRow.Children.Add(btnRepick);
-            }
+                SaveFields();
+                ChosenAction = readyToSolve ? TravelDialogAction.ComputeAndDrawAll : TravelDialogAction.PickStairsAndDoors;
+                DialogResult = true;
+                Close();
+            };
 
             var btnCancel = new Button
             {
@@ -1913,123 +1982,67 @@ namespace HvacDuctPlugin
                 IsCancel = true
             };
             btnCancel.Click += (s, e) => { ChosenAction = TravelDialogAction.Cancel; DialogResult = false; Close(); };
-            btnRow.Children.Add(btnCancel);
 
+            btnRow.Children.Add(btnRun);
+            btnRow.Children.Add(btnCancel);
             btnBorder.Child = btnRow;
             dock.Children.Add(btnBorder);
 
-            // محتوى النافذة القابل للتمرير
             var scroll = new ScrollViewer
             {
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
             };
 
-            var root = new StackPanel { Margin = new Thickness(16, 14, 16, 12) };
+            var root = new StackPanel { Margin = new Thickness(16, 12, 16, 12) };
             root.Children.Add(new TextBlock
             {
-                Text = $"Step 4: Select Escape Stair Doors & Auto Worst-Case Travel Distance",
-                FontSize = 15.5,
+                Text = "Architectural Egress Analyzer (Rooms + Corridors + Escape Stairs)",
+                FontSize = 16,
                 FontWeight = FontWeights.Bold,
                 Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(120, 240, 175)),
                 Margin = new Thickness(0, 0, 0, 3)
             });
-
             root.Children.Add(new TextBlock
             {
-                Text = $"Live Floor Area: {areaM2:0.0} m²   |   Registered Stairs: {stairs.Count}   |   Pick a circle inside/on each stair polyline for its Exit Door.",
+                Text = $"Overall Floor Polyline Area: {areaM2:0.0} m²  —  Select Rooms (with Doors), Corridors, and Stairs (with Doors) below:",
                 FontSize = 12,
                 Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(185, 215, 245)),
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 0, 0, 10)
             });
 
-            // 1. قسم أبواب السلالم (قائمة بكل سلم وزر تحديد الباب بدائرة)
-            var doorBox = new Border
-            {
-                Background = new WpfSolidColorBrush(WpfColor.FromRgb(31, 37, 46)),
-                BorderBrush = new WpfSolidColorBrush(WpfColor.FromRgb(70, 90, 115)),
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(6),
-                Padding = new Thickness(12, 8, 12, 10),
-                Margin = new Thickness(0, 0, 0, 10)
-            };
-            var doorStack = new StackPanel();
-            doorStack.Children.Add(new TextBlock
-            {
-                Text = "Escape Stair Exit Doors (أماكن أبواب السلالم — نقرة بدائرة داخل/على السلم)",
-                FontSize = 12.5,
-                FontWeight = FontWeights.Bold,
-                Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(255, 215, 110)),
-                Margin = new Thickness(0, 0, 0, 6)
-            });
+            // 1. بطاقات الخطوات الثلاث (الغرف + الطرقة + السلالم)
+            root.Children.Add(BuildStepCard(
+                stepTitle: $"Step 1: Rooms & Room Doors (الغرف وأبوابها المفتوحة على الطرقة) — [{rooms.Count} Room(s) Picked]",
+                detailText: rooms.Count > 0
+                    ? $"Registered {rooms.Count} rooms with doors ({string.Join(", ", rooms.Take(5).Select(r => r.Name))}{(rooms.Count > 5 ? "..." : "")})."
+                    : "Pick each room polyline (e.g., 10, 20, or 30 rooms) and click its door location opening onto the corridor.",
+                btnText: rooms.Count > 0 ? "Add / Re-Pick\nRooms & Doors" : "Pick Rooms\n& Doors",
+                btnColor: rooms.Count > 0 ? WpfColor.FromRgb(45, 125, 95) : WpfColor.FromRgb(42, 122, 205),
+                onClick: () => { SaveFields(); ChosenAction = TravelDialogAction.PickRoomsAndDoors; DialogResult = true; Close(); }));
 
-            var doorGrid = new Grid();
-            doorGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(105) });
-            doorGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            doorGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(135) });
+            root.Children.Add(BuildStepCard(
+                stepTitle: $"Step 2: Corridors / Hallways (الطرقة والممرات) — [{corridors.Count} Corridor(s) Picked]",
+                detailText: corridors.Count > 0
+                    ? $"Registered {corridors.Count} corridor polyline(s) ({corridors.Sum(c => SprinklerPolygonCalculator.ComputeAreaM2(c.Poly)):0.0} m²)."
+                    : "Pick polyline(s) of the corridor(s) connecting rooms to stairs (supports 1 or multiple connected corridors).",
+                btnText: corridors.Count > 0 ? "Add / Re-Pick\nCorridors" : "Pick Corridors\n(الطرقة)",
+                btnColor: corridors.Count > 0 ? WpfColor.FromRgb(45, 125, 95) : WpfColor.FromRgb(42, 122, 205),
+                onClick: () => { SaveFields(); ChosenAction = TravelDialogAction.PickCorridors; DialogResult = true; Close(); }));
 
-            for (int i = 0; i < stairs.Count; i++)
-            {
-                int idxCopy = i;
-                var st = stairs[i];
-                doorGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(32) });
+            root.Children.Add(BuildStepCard(
+                stepTitle: $"Step 3: Escape Stairs & Stair Doors (سلالم الهروب وأبوابها) — [{stairs.Count} Stair(s) Picked]",
+                detailText: stairs.Count > 0
+                    ? $"Registered {stairs.Count} stair(s): {string.Join(", ", stairs.Select(s => s.Name + (s.HasDoor ? " ✓" : " (No Door)")))}."
+                    : "Enter number of escape stairs (2, 3, 4...), pick each stair polyline, and click its exit door circle.",
+                btnText: stairs.Count > 0 ? "Re-Pick Stairs\n& Doors" : "Pick Stairs\n& Doors",
+                btnColor: readyToSolve ? WpfColor.FromRgb(45, 125, 95) : WpfColor.FromRgb(205, 65, 55),
+                onClick: () => { SaveFields(); ChosenAction = TravelDialogAction.PickStairsAndDoors; DialogResult = true; Close(); }));
 
-                var lblName = new TextBlock
-                {
-                    Text = st.Name,
-                    FontWeight = FontWeights.Bold,
-                    VerticalAlignment = VerticalAlignment.Center,
-                    Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(255, 225, 130))
-                };
-                Grid.SetRow(lblName, i); Grid.SetColumn(lblName, 0);
-
-                var lblStatus = new TextBlock
-                {
-                    Text = st.HasDoor
-                        ? $"Door Circle Picked ✓  (X={st.DoorPoint.X / 1000.0:0.0}m, Y={st.DoorPoint.Y / 1000.0:0.0}m)"
-                        : "Not Picked yet — اضغط لتحديد الباب بدائرة",
-                    VerticalAlignment = VerticalAlignment.Center,
-                    FontSize = 12,
-                    Foreground = st.HasDoor
-                        ? new WpfSolidColorBrush(WpfColor.FromRgb(120, 240, 165))
-                        : new WpfSolidColorBrush(WpfColor.FromRgb(255, 175, 95))
-                };
-                Grid.SetRow(lblStatus, i); Grid.SetColumn(lblStatus, 1);
-
-                var btnPickOne = new Button
-                {
-                    Content = st.HasDoor ? "Re-Pick Door" : "Pick Door (دائرة)",
-                    Height = 25,
-                    Width = 125,
-                    Background = new WpfSolidColorBrush(st.HasDoor ? WpfColor.FromRgb(55, 95, 140) : WpfColor.FromRgb(42, 128, 210)),
-                    Foreground = WpfBrushes.White,
-                    FontSize = 11.5,
-                    FontWeight = FontWeights.SemiBold,
-                    BorderThickness = new Thickness(0)
-                };
-                btnPickOne.Click += (s, e) =>
-                {
-                    SaveFields();
-                    SingleStairToPickIndex = idxCopy;
-                    ChosenAction = TravelDialogAction.PickSingleDoor;
-                    DialogResult = true;
-                    Close();
-                };
-                Grid.SetRow(btnPickOne, i); Grid.SetColumn(btnPickOne, 2);
-
-                doorGrid.Children.Add(lblName);
-                doorGrid.Children.Add(lblStatus);
-                doorGrid.Children.Add(btnPickOne);
-            }
-
-            doorStack.Children.Add(doorGrid);
-            doorBox.Child = doorStack;
-            root.Children.Add(doorBox);
-
-            // 2. قسم حدود الكود (SBC 201 / NFPA 101)
-            var grid = new Grid { Margin = new Thickness(0, 0, 0, 8) };
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(265) });
+            // 2. حدود الكود (SBC 201 / NFPA 101)
+            var grid = new Grid { Margin = new Thickness(0, 6, 0, 8) };
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(255) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
             int r = 0;
@@ -2047,44 +2060,41 @@ namespace HvacDuctPlugin
             AddRow(grid, r++, "Max Common Path Limit (m):", _txtMaxCommon);
 
             _txtMaxDeadEnd = MakeBox(maxDeadEnd.ToString("0", CultureInfo.InvariantCulture));
-            AddRow(grid, r++, "Max Dead-End Limit (m):", _txtMaxDeadEnd);
-
-            _txtWallOffsetCm = MakeBox(wallOffsetCm.ToString("0", CultureInfo.InvariantCulture));
-            AddRow(grid, r++, "Remote Point Wall Offset (cm — NFPA 30cm):", _txtWallOffsetCm);
+            AddRow(grid, r++, "Max Dead-End Corridor Limit (m):", _txtMaxDeadEnd);
 
             root.Children.Add(grid);
 
-            _chkSprk = MakeChk("Sprinklered Building (مغطى بالرشاشات — 1/3 Diagonal Separation)", isSprk);
+            _chkSprk = MakeChk("Sprinklered Building (مغطى بالرشاشات — 1/3 Diagonal Stair Separation)", isSprk);
             _chkSprk.Checked += (s, e) => ApplyPreset();
             _chkSprk.Unchecked += (s, e) => ApplyPreset();
 
-            _chkShowAllStairs = MakeChk($"Auto-Draw Worst-Case X-Y Paths to ALL {stairs.Count} Stair Doors", showAllStairs);
-            _chkInsertSummary = MakeChk("Insert Worst-Case Travel Summary Box next to Floor Plan", insertSummary);
-            _chkAllowExtraManual = MakeChk("Also allow picking extra manual person points after auto worst-case", allowExtraManual);
+            _chkShowAllStairs = MakeChk("Draw Worst-Case Travel Paths to ALL Escape Stairs", showAllStairs);
+            _chkDrawCommonAndDeadEnd = MakeChk("Auto-Detect & Draw Worst Common Path + Dead-End Corridor", drawCommonDe);
+            _chkInsertSummary = MakeChk("Insert Comprehensive Egress Compliance Table next to Plan", insertSummary);
 
             root.Children.Add(_chkSprk);
             root.Children.Add(_chkShowAllStairs);
+            root.Children.Add(_chkDrawCommonAndDeadEnd);
             root.Children.Add(_chkInsertSummary);
-            root.Children.Add(_chkAllowExtraManual);
 
-            // 3. بطاقة المعاينة الحية لأسوأ مسار
+            // 3. المعاينة الحية للنتائج
             var resBox = new Border
             {
                 Background = new WpfSolidColorBrush(WpfColor.FromRgb(32, 39, 49)),
-                BorderBrush = new WpfSolidColorBrush(allDoorsPicked ? WpfColor.FromRgb(55, 165, 105) : WpfColor.FromRgb(75, 90, 110)),
+                BorderBrush = new WpfSolidColorBrush(readyToSolve ? WpfColor.FromRgb(55, 165, 105) : WpfColor.FromRgb(75, 90, 110)),
                 BorderThickness = new Thickness(1.2),
                 CornerRadius = new CornerRadius(6),
                 Padding = new Thickness(12, 9, 12, 9),
                 Margin = new Thickness(0, 8, 0, 2)
             };
-            _lblWorstPreview = new TextBlock
+            _lblLivePreview = new TextBlock
             {
                 FontSize = 12,
                 Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(215, 232, 245)),
                 TextWrapping = TextWrapping.Wrap,
                 LineHeight = 19
             };
-            resBox.Child = _lblWorstPreview;
+            resBox.Child = _lblLivePreview;
             root.Children.Add(resBox);
 
             scroll.Content = root;
@@ -2092,8 +2102,59 @@ namespace HvacDuctPlugin
             Content = dock;
 
             _txtMaxTravel.TextChanged += (s, e) => RefreshPreview();
-            _txtWallOffsetCm.TextChanged += (s, e) => RefreshPreview();
+            _txtMaxCommon.TextChanged += (s, e) => RefreshPreview();
+            _txtMaxDeadEnd.TextChanged += (s, e) => RefreshPreview();
             RefreshPreview();
+        }
+
+        private Border BuildStepCard(string stepTitle, string detailText, string btnText, WpfColor btnColor, Action onClick)
+        {
+            var card = new Border
+            {
+                Background = new WpfSolidColorBrush(WpfColor.FromRgb(31, 37, 46)),
+                BorderBrush = new WpfSolidColorBrush(WpfColor.FromRgb(65, 80, 100)),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(11, 8, 11, 8),
+                Margin = new Thickness(0, 0, 0, 7)
+            };
+            var dp = new DockPanel { LastChildFill = true };
+            var btn = new Button
+            {
+                Content = btnText,
+                Width = 115,
+                Height = 42,
+                Margin = new Thickness(10, 0, 0, 0),
+                Background = new WpfSolidColorBrush(btnColor),
+                Foreground = WpfBrushes.White,
+                FontSize = 11.5,
+                FontWeight = FontWeights.Bold,
+                BorderThickness = new Thickness(0)
+            };
+            btn.Click += (s, e) => onClick();
+            DockPanel.SetDock(btn, Dock.Right);
+            dp.Children.Add(btn);
+
+            var sp = new StackPanel();
+            sp.Children.Add(new TextBlock
+            {
+                Text = stepTitle,
+                FontSize = 12.2,
+                FontWeight = FontWeights.Bold,
+                Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(255, 215, 110)),
+                TextWrapping = TextWrapping.Wrap
+            });
+            sp.Children.Add(new TextBlock
+            {
+                Text = detailText,
+                FontSize = 11.5,
+                Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(205, 220, 238)),
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 2, 0, 0)
+            });
+            dp.Children.Add(sp);
+            card.Child = dp;
+            return card;
         }
 
         private void AddRow(Grid g, int r, string lbl, UIElement c)
@@ -2135,49 +2196,50 @@ namespace HvacDuctPlugin
             MaxTravelM = ParseDbl(_txtMaxTravel.Text, 91.0);
             MaxCommonPathM = ParseDbl(_txtMaxCommon.Text, 30.0);
             MaxDeadEndM = ParseDbl(_txtMaxDeadEnd.Text, 15.0);
-            WallOffsetCm = ParseDbl(_txtWallOffsetCm.Text, 30.0);
             ShowPathsToAllStairs = _chkShowAllStairs.IsChecked == true;
+            DrawCommonAndDeadEnd = _chkDrawCommonAndDeadEnd.IsChecked == true;
             InsertSummaryBox = _chkInsertSummary.IsChecked == true;
-            AllowExtraManualPoints = _chkAllowExtraManual.IsChecked == true;
         }
 
         private void RefreshPreview()
         {
-            if (!_stairs.All(s => s.HasDoor))
+            if (_stairs.Count == 0 || !_stairs.All(s => s.HasDoor))
             {
-                _lblWorstPreview.Text =
-                    "Auto Worst-Case Preview:\n" +
-                    "Click 'Pick Stair Doors' below to place a door circle inside/on each stair polyline. " +
-                    "Once all stair doors are placed, the system automatically locates the true Worst-Case Remote Point " +
-                    "and draws X-Y Travel Distance paths to every stair door.";
+                _lblLivePreview.Text =
+                    "Complete Steps 1, 2 & 3 above (Rooms + Doors, Corridors, Stairs + Doors) to compute:\n" +
+                    "• Worst-Case Exit Travel Distance (Room Interior + Corridor Path to Stairs)\n" +
+                    "• Maximum Common Path of Travel & Maximum Dead-End Corridor";
                 return;
             }
 
             double maxT = ParseDbl(_txtMaxTravel.Text, 91.0);
-            double offMm = ParseDbl(_txtWallOffsetCm.Text, 30.0) * 10.0;
-            PreviewSolution = WorstCaseTravelSolver.SolveAutomaticWorstCase(_livePoly, _stairs, offMm);
+            double maxCp = ParseDbl(_txtMaxCommon.Text, 30.0);
+            double maxDe = ParseDbl(_txtMaxDeadEnd.Text, 15.0);
+
+            PreviewSolution = WorstCaseTravelSolver.SolveCorridorAndRoomsNetwork(_floorPoly, _rooms, _corridors, _stairs, 300.0);
+            var s = PreviewSolution;
 
             var sb = new StringBuilder();
-            sb.AppendLine("Auto Worst-Case Travel Distance Result (أسوأ نقطة هروب محسوبة تلقائياً):");
-            for (int i = 0; i < PreviewSolution.Routes.Count; i++)
+            bool trOk = s.NearestExitM <= maxT + 0.05;
+            sb.AppendLine($"• Worst-Case Travel Distance (from {s.OriginRoomName}): {s.NearestExitM:0.00} m  [Limit {maxT:0}m — {(trOk ? "OK" : "EXCEEDS!")}]");
+            for (int i = 0; i < s.Routes.Count; i++)
             {
-                var rt = PreviewSolution.Routes[i];
-                bool ok = rt.TotalLengthM <= maxT + 0.05;
-                string rank = i == 0 ? "1st (Nearest)" : $"#{i + 1}";
-                sb.AppendLine($"• {rank} → {rt.StairName}:  X={rt.TotalDxM:0.00}m + Y={rt.TotalDyM:0.00}m = {rt.TotalLengthM:0.00} m  [{(ok ? "OK" : $"EXCEEDS {maxT:0}m!")}]");
+                var rt = s.Routes[i];
+                sb.AppendLine($"    → {rt.StairName}: X={rt.TotalDxM:0.0}m + Y={rt.TotalDyM:0.0}m = {rt.TotalLengthM:0.00} m");
+            }
+            if (s.MaxCommonPathM > 0.05)
+            {
+                bool cpOk = s.MaxCommonPathM <= maxCp + 0.05;
+                sb.AppendLine($"• Max Common Path ({s.CommonPathRoomName}): {s.MaxCommonPathM:0.00} m  [Limit {maxCp:0}m — {(cpOk ? "OK" : "EXCEEDS!")}]");
+            }
+            if (s.MaxDeadEndM > 0.05)
+            {
+                bool deOk = s.MaxDeadEndM <= maxDe + 0.05;
+                sb.AppendLine($"• Max Dead-End Corridor: {s.MaxDeadEndM:0.00} m  [Limit {maxDe:0}m — {(deOk ? "OK" : "EXCEEDS!")}]");
             }
 
-            if (_stairs.Count >= 2 && PreviewSolution.FloorDiagonalM > 0.5)
-            {
-                double reqSep = (_chkSprk.IsChecked == true) ? (PreviewSolution.FloorDiagonalM / 3.0) : (PreviewSolution.FloorDiagonalM / 2.0);
-                string frac = (_chkSprk.IsChecked == true) ? "1/3 D" : "1/2 D";
-                bool sepOk = PreviewSolution.MinStairDoorSeparationM >= reqSep - 0.05;
-                sb.Append($"• Stair Separation ({frac} = {reqSep:0.0}m): Actual = {PreviewSolution.MinStairDoorSeparationM:0.0}m [{(sepOk ? "OK" : "CHECK!")}]");
-            }
-
-            _lblWorstPreview.Text = sb.ToString().TrimEnd();
-            bool primaryOk = PreviewSolution.NearestExitM <= maxT + 0.05;
-            _lblWorstPreview.Foreground = new WpfSolidColorBrush(primaryOk ? WpfColor.FromRgb(125, 240, 175) : WpfColor.FromRgb(255, 130, 110));
+            _lblLivePreview.Text = sb.ToString().TrimEnd();
+            _lblLivePreview.Foreground = new WpfSolidColorBrush(trOk ? WpfColor.FromRgb(125, 240, 175) : WpfColor.FromRgb(255, 135, 115));
         }
 
         private static double ParseDbl(string t, double fb) =>
@@ -2199,7 +2261,8 @@ namespace HvacDuctPlugin
         // ---------------------------------------------------------------------
         [CommandMethod("LS_FIRE_WALL")]
         public void DrawOrTagFireBarrierWall()
-        {
+        {
+
             if (!LicenseGuard.EnsureAuthorized()) return;
             Document doc = AcadApp.DocumentManager.MdiActiveDocument;
             Database db = doc.Database;
@@ -2411,7 +2474,8 @@ namespace HvacDuctPlugin
         // ---------------------------------------------------------------------
         [CommandMethod("LS_PROTECTION_CHECK")]
         public void OpenLifeSafetyAdvisor()
-        {
+        {
+
             if (!LicenseGuard.EnsureAuthorized()) return;
             Document doc = AcadApp.DocumentManager.MdiActiveDocument;
             Database db = doc.Database;
@@ -2492,7 +2556,8 @@ namespace HvacDuctPlugin
         // ---------------------------------------------------------------------
         [CommandMethod("LS_OCCUPANT_LOAD")]
         public void CalculateAndTagOccupantLoad()
-        {
+        {
+
             if (!LicenseGuard.EnsureAuthorized()) return;
             Document doc = AcadApp.DocumentManager.MdiActiveDocument;
             Database db = doc.Database;
@@ -2603,11 +2668,11 @@ namespace HvacDuctPlugin
         }
 
         // ---------------------------------------------------------------------
-        // Command 4: حساب Travel Distance (تحديد السلالم -> نافذة الأبواب بدائرة ونقرة -> تحديد ورسم أسوأ مسار تلقائياً)
+        // Command 4: حساب Travel Distance + Common Path + Dead-End (المساحة الإجمالية -> الغرف بأبوابها -> الطرقة -> السلالم بأبوابها)
         // ---------------------------------------------------------------------
         [CommandMethod("LS_TRAVEL_DISTANCE")]
         public void CalculateTravelDistanceToStairs()
-        {
+        {
             if (!LicenseGuard.EnsureAuthorized()) return;
             Document doc = AcadApp.DocumentManager.MdiActiveDocument;
             Database db = doc.Database;
@@ -2615,87 +2680,43 @@ namespace HvacDuctPlugin
 
             LifeSafetyCatalog.EnsureLayersExist(db);
 
-            // 1. طلب المساحة الحية للمكان (Live Floor Polyline)
-            var peoSpace = new PromptEntityOptions("\nSelect Live Floor / Space Polyline containing escape stairs: ");
-            peoSpace.SetRejectMessage("\nPlease select a closed Polyline representing the live space.");
-            peoSpace.AddAllowedClass(typeof(DbPolyline), exactMatch: true);
+            // 1. اختيار Polyline المساحة الإجمالية للدور
+            var peoFloor = new PromptEntityOptions("\nStep 1 — Select overall Floor Polyline (المساحة الإجمالية للمكان): ");
+            peoFloor.SetRejectMessage("\nPlease select a closed Polyline representing the overall floor.");
+            peoFloor.AddAllowedClass(typeof(DbPolyline), exactMatch: true);
 
-            PromptEntityResult perSpace = ed.GetEntity(peoSpace);
-            if (perSpace.Status != PromptStatus.OK) return;
+            PromptEntityResult perFloor = ed.GetEntity(peoFloor);
+            if (perFloor.Status != PromptStatus.OK) return;
 
-            List<Point2d> livePoly;
+            List<Point2d> floorPoly;
             using (Transaction tr = db.TransactionManager.StartTransaction())
             {
-                DbPolyline pl = (DbPolyline)tr.GetObject(perSpace.ObjectId, OpenMode.ForRead);
+                DbPolyline pl = (DbPolyline)tr.GetObject(perFloor.ObjectId, OpenMode.ForRead);
                 if (pl.NumberOfVertices < 3)
                 {
-                    ed.WriteMessage("\nLive space polyline must have at least 3 vertices.");
+                    ed.WriteMessage("\nFloor polyline must have at least 3 vertices.");
                     return;
                 }
-                livePoly = SprinklerPolygonCalculator.ExtractPolygonPoints(pl);
+                floorPoly = SprinklerPolygonCalculator.ExtractPolygonPoints(pl);
                 tr.Commit();
             }
 
-            // 2. طلب عدد سلالم الهروب (مثلاً 2 أو 3 أو 4)
-            var pio = new PromptIntegerOptions("\nEnter number of escape stairs (عدد سلالم الهروب: 2, 3, 4...): ")
-            {
-                DefaultValue = 2,
-                UseDefaultValue = true,
-                LowerLimit = 1,
-                UpperLimit = 12
-            };
-            PromptIntegerResult pir = ed.GetInteger(pio);
-            if (pir.Status != PromptStatus.OK) return;
-            int stairCount = pir.Value;
-
-            // 3. اختيار Polyline لكل سلم هروب
+            var rooms = new List<EgressRoomDoorInfo>();
+            var corridors = new List<EgressCorridorZone>();
             var stairs = new List<EscapeStairInfo>();
-            for (int s = 1; s <= stairCount; s++)
-            {
-                var peoStair = new PromptEntityOptions($"\nSelect Polyline for Escape Stair #{s} of {stairCount}: ");
-                peoStair.SetRejectMessage("\nPlease select a Polyline for the stair enclosure.");
-                peoStair.AddAllowedClass(typeof(DbPolyline), exactMatch: true);
 
-                PromptEntityResult perStair = ed.GetEntity(peoStair);
-                if (perStair.Status != PromptStatus.OK) return;
-
-                using (Transaction tr = db.TransactionManager.StartTransaction())
-                {
-                    DbPolyline sPl = (DbPolyline)tr.GetObject(perStair.ObjectId, OpenMode.ForWrite);
-                    var sPts = SprinklerPolygonCalculator.ExtractPolygonPoints(sPl);
-                    SprinklerPolygonCalculator.GetBounds(sPts, out double sx1, out double sy1, out double sx2, out double sy2);
-                    Point3d sCenter = new Point3d((sx1 + sx2) * 0.5, (sy1 + sy2) * 0.5, 0.0);
-
-                    string stairTag = $"STAIR-{s:00}";
-                    stairs.Add(new EscapeStairInfo
-                    {
-                        Index = s,
-                        Name = stairTag,
-                        Poly = sPts,
-                        Center = sCenter,
-                        HasDoor = false
-                    });
-
-                    BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
-                    LifeSafetyCatalog.AttachXData(
-                        tr, db, sPl, "STAIR", "EXIT_STAIR", stairTag,
-                        SprinklerPolygonCalculator.ComputeAreaM2(sPts), s);
-
-                    AddTxt(tr, space, stairTag, sCenter, 130.0, AttachmentPoint.MiddleCenter, 2);
-                    tr.Commit();
-                }
-            }
-
-            // 4. إظهار نافذة اختيار أماكن أبواب السلالم وحدود الكود وحساب أسوأ مسار تلقائياً
             int occIdx = 0;
             bool isSprk = true;
-            double maxTravel = 91.0, maxCommon = 30.0, maxDeadEnd = 15.0, wallOffCm = 30.0;
-            bool showAll = true, insertSum = true, allowManual = false;
+            double maxTravel = 91.0, maxCommon = 30.0, maxDeadEnd = 15.0;
+            bool showAllStairs = true, drawCommonDe = true, insertSummary = true;
 
             while (true)
             {
                 var dlg = new TravelDistanceLimitsDialog(
-                    livePoly, stairs, occIdx, isSprk, maxTravel, maxCommon, maxDeadEnd, wallOffCm, showAll, insertSum, allowManual);
+                    floorPoly, rooms, corridors, stairs,
+                    occIdx, isSprk, maxTravel, maxCommon, maxDeadEnd,
+                    showAllStairs, drawCommonDe, insertSummary);
+
                 bool? ok = AcadApp.ShowModalWindow(dlg);
                 if (ok != true || dlg.ChosenAction == TravelDialogAction.Cancel)
                     return;
@@ -2705,52 +2726,237 @@ namespace HvacDuctPlugin
                 maxTravel = dlg.MaxTravelM;
                 maxCommon = dlg.MaxCommonPathM;
                 maxDeadEnd = dlg.MaxDeadEndM;
-                wallOffCm = dlg.WallOffsetCm;
-                showAll = dlg.ShowPathsToAllStairs;
-                insertSum = dlg.InsertSummaryBox;
-                allowManual = dlg.AllowExtraManualPoints;
+                showAllStairs = dlg.ShowPathsToAllStairs;
+                drawCommonDe = dlg.DrawCommonAndDeadEnd;
+                insertSummary = dlg.InsertSummaryBox;
 
-                if (dlg.ChosenAction == TravelDialogAction.PickSingleDoor && dlg.SingleStairToPickIndex >= 0)
+                if (dlg.ChosenAction == TravelDialogAction.PickRoomsAndDoors)
                 {
-                    PickSingleStairDoorWithCircle(db, ed, stairs[dlg.SingleStairToPickIndex]);
-                    continue; // العودة للنافذة لعرض حالة الباب والمعاينة الحية
+                    PickRoomsAndDoorsSequence(db, ed, rooms);
+                    continue;
                 }
 
-                if (dlg.ChosenAction == TravelDialogAction.PickAllDoorsThenAutoDraw)
+                if (dlg.ChosenAction == TravelDialogAction.PickCorridors)
                 {
-                    bool allOk = true;
-                    foreach (var st in stairs)
+                    PickCorridorsSequence(db, ed, corridors);
+                    continue;
+                }
+
+                if (dlg.ChosenAction == TravelDialogAction.PickStairsAndDoors)
+                {
+                    PickStairsAndDoorsSequence(db, ed, stairs);
+                    continue;
+                }
+
+                if (dlg.ChosenAction == TravelDialogAction.ComputeAndDrawAll)
+                {
+                    var sol = dlg.PreviewSolution ?? WorstCaseTravelSolver.SolveCorridorAndRoomsNetwork(floorPoly, rooms, corridors, stairs, 300.0);
+                    DrawCompleteEgressSolution(db, floorPoly, stairs, sol, maxTravel, maxCommon, maxDeadEnd, isSprk, showAllStairs, drawCommonDe, insertSummary);
+                    ed.WriteMessage(
+                        $"\n[Life Safety Egress] Worst Travel ({sol.OriginRoomName}) = {sol.NearestExitM:0.00} m | " +
+                        $"Common Path = {sol.MaxCommonPathM:0.00} m | Dead-End = {sol.MaxDeadEndM:0.00} m.");
+                    return;
+                }
+            }
+        }
+
+        private void PickRoomsAndDoorsSequence(Database db, Editor ed, List<EgressRoomDoorInfo> rooms)
+        {
+            var pio = new PromptIntegerOptions("\nHow many rooms to add now? (أدخل عدد الغرف مثل 10 أو 20 أو 30): ")
+            {
+                DefaultValue = 10,
+                UseDefaultValue = true,
+                LowerLimit = 1,
+                UpperLimit = 150
+            };
+            PromptIntegerResult pir = ed.GetInteger(pio);
+            if (pir.Status != PromptStatus.OK) return;
+
+            int toAdd = pir.Value;
+            for (int k = 1; k <= toAdd; k++)
+            {
+                int roomNum = rooms.Count + 1;
+                string roomTag = $"ROOM-{roomNum:00}";
+
+                var peoRoom = new PromptEntityOptions(
+                    $"\nSelect Polyline for {roomTag} ({k} of {toAdd}) [or Esc/Enter when finished]: ");
+                peoRoom.SetRejectMessage("\nPlease select a closed Polyline for the room.");
+                peoRoom.AddAllowedClass(typeof(DbPolyline), exactMatch: true);
+
+                PromptEntityResult perRoom = ed.GetEntity(peoRoom);
+                if (perRoom.Status != PromptStatus.OK) break;
+
+                List<Point2d> rPts;
+                Point3d rCenter;
+                using (Transaction tr = db.TransactionManager.StartTransaction())
+                {
+                    DbPolyline rPl = (DbPolyline)tr.GetObject(perRoom.ObjectId, OpenMode.ForRead);
+                    if (rPl.NumberOfVertices < 3) continue;
+                    rPts = SprinklerPolygonCalculator.ExtractPolygonPoints(rPl);
+                    SprinklerPolygonCalculator.GetBounds(rPts, out double x1, out double y1, out double x2, out double y2);
+                    rCenter = new Point3d((x1 + x2) * 0.5, (y1 + y2) * 0.5, 0.0);
+                    tr.Commit();
+                }
+
+                var doorJig = new StairDoorCircleJig($"{roomTag} Door (الباب المفتوح على الطرقة)", rPts, rCenter);
+                if (ed.Drag(doorJig).Status != PromptStatus.OK) break;
+
+                Point3d doorPt = doorJig.DoorPoint;
+                var info = new EgressRoomDoorInfo
+                {
+                    Index = roomNum,
+                    Name = roomTag,
+                    Poly = rPts,
+                    Center = rCenter,
+                    HasDoor = true,
+                    DoorPoint = doorPt
+                };
+
+                using (Transaction tr = db.TransactionManager.StartTransaction())
+                {
+                    BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
+                    var c1 = new Circle(doorPt, Vector3d.ZAxis, 150.0) { Layer = LifeSafetyCatalog.SymbolLayer, ColorIndex = 4 };
+                    var lbl = new MText
                     {
-                        if (!PickSingleStairDoorWithCircle(db, ed, st))
-                        {
-                            allOk = false;
-                            break;
-                        }
-                    }
-                    if (!allOk) continue;
-
-                    // فور اختيار آخر باب: حساب ورسم أسوأ مسار تلقائياً حتى كل سلم!
-                    var autoSol = WorstCaseTravelSolver.SolveAutomaticWorstCase(livePoly, stairs, wallOffCm * 10.0);
-                    DrawWorstCaseSolutionInCad(db, livePoly, stairs, autoSol, maxTravel, isSprk, showAll, insertSum);
-                    ed.WriteMessage(
-                        $"\n[Auto Worst-Case Travel] Nearest Exit ({autoSol.Routes[0].StairName}) = {autoSol.NearestExitM:0.00} m (Limit {maxTravel:0} m).");
-
-                    if (allowManual)
-                        RunExtraManualPointsLoop(db, ed, livePoly, stairs, maxTravel, showAll);
-                    return;
+                        Layer = LifeSafetyCatalog.TagLayer,
+                        Location = doorPt + new Vector3d(0, 185.0, 0),
+                        TextHeight = 82.0,
+                        Attachment = AttachmentPoint.BottomCenter,
+                        ColorIndex = 4,
+                        Contents = $"D-{roomNum:00}"
+                    };
+                    space.AppendEntity(c1); tr.AddNewlyCreatedDBObject(c1, true);
+                    space.AppendEntity(lbl); tr.AddNewlyCreatedDBObject(lbl, true);
+                    info.MarkerIds.Add(c1.ObjectId);
+                    info.MarkerIds.Add(lbl.ObjectId);
+                    tr.Commit();
                 }
 
-                if (dlg.ChosenAction == TravelDialogAction.DrawWorstCaseNow)
+                rooms.Add(info);
+                ed.WriteMessage($"\n  -> {roomTag} + Door D-{roomNum:00} registered.");
+            }
+        }
+
+        private void PickCorridorsSequence(Database db, Editor ed, List<EgressCorridorZone> corridors)
+        {
+            while (true)
+            {
+                int cNum = corridors.Count + 1;
+                string cTag = $"CORR-{cNum:00}";
+
+                var peoCorr = new PromptEntityOptions(
+                    $"\nSelect Polyline for Corridor #{cNum} (الطرقة / الممر) [or Esc/Enter when finished]: ");
+                peoCorr.SetRejectMessage("\nPlease select a closed Polyline for the corridor.");
+                peoCorr.AddAllowedClass(typeof(DbPolyline), exactMatch: true);
+
+                PromptEntityResult perCorr = ed.GetEntity(peoCorr);
+                if (perCorr.Status != PromptStatus.OK) break;
+
+                using (Transaction tr = db.TransactionManager.StartTransaction())
                 {
-                    var autoSol = dlg.PreviewSolution ?? WorstCaseTravelSolver.SolveAutomaticWorstCase(livePoly, stairs, wallOffCm * 10.0);
-                    DrawWorstCaseSolutionInCad(db, livePoly, stairs, autoSol, maxTravel, isSprk, showAll, insertSum);
-                    ed.WriteMessage(
-                        $"\n[Auto Worst-Case Travel] Nearest Exit ({autoSol.Routes[0].StairName}) = {autoSol.NearestExitM:0.00} m (Limit {maxTravel:0} m).");
+                    DbPolyline cPl = (DbPolyline)tr.GetObject(perCorr.ObjectId, OpenMode.ForRead);
+                    if (cPl.NumberOfVertices < 3) continue;
+                    var cPts = SprinklerPolygonCalculator.ExtractPolygonPoints(cPl);
+                    SprinklerPolygonCalculator.GetBounds(cPts, out double x1, out double y1, out double x2, out double y2);
+                    Point3d cCenter = new Point3d((x1 + x2) * 0.5, (y1 + y2) * 0.5, 0.0);
 
-                    if (allowManual)
-                        RunExtraManualPointsLoop(db, ed, livePoly, stairs, maxTravel, showAll);
-                    return;
+                    BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
+                    var lbl = new MText
+                    {
+                        Layer = LifeSafetyCatalog.TagLayer,
+                        Location = cCenter,
+                        TextHeight = 110.0,
+                        Attachment = AttachmentPoint.MiddleCenter,
+                        ColorIndex = 4,
+                        Contents = cTag
+                    };
+                    space.AppendEntity(lbl);
+                    tr.AddNewlyCreatedDBObject(lbl, true);
+
+                    var cz = new EgressCorridorZone
+                    {
+                        Index = cNum,
+                        Name = cTag,
+                        Poly = cPts,
+                        Center = cCenter
+                    };
+                    cz.MarkerIds.Add(lbl.ObjectId);
+                    corridors.Add(cz);
+                    tr.Commit();
                 }
+
+                ed.WriteMessage($"\n  -> {cTag} registered.");
+            }
+        }
+
+        private void PickStairsAndDoorsSequence(Database db, Editor ed, List<EscapeStairInfo> stairs)
+        {
+            var pio = new PromptIntegerOptions("\nEnter number of escape stairs (عدد سلالم الهروب: 2, 3, 4...): ")
+            {
+                DefaultValue = stairs.Count > 0 ? stairs.Count : 2,
+                UseDefaultValue = true,
+                LowerLimit = 1,
+                UpperLimit = 12
+            };
+            PromptIntegerResult pir = ed.GetInteger(pio);
+            if (pir.Status != PromptStatus.OK) return;
+            int stairCount = pir.Value;
+
+            // مسح العلامات المؤقتة القديمة للسلالم قبل إعادة التحديد
+            using (Transaction tr = db.TransactionManager.StartTransaction())
+            {
+                foreach (var oldSt in stairs)
+                {
+                    foreach (ObjectId oid in oldSt.DoorMarkerIds)
+                    {
+                        if (!oid.IsNull && !oid.IsErased)
+                            (tr.GetObject(oid, OpenMode.ForWrite) as Entity)?.Erase();
+                    }
+                }
+                tr.Commit();
+            }
+            stairs.Clear();
+
+            for (int s = 1; s <= stairCount; s++)
+            {
+                var peoStair = new PromptEntityOptions($"\nSelect Polyline for Escape Stair #{s} of {stairCount}: ");
+                peoStair.SetRejectMessage("\nPlease select a Polyline for the stair enclosure.");
+                peoStair.AddAllowedClass(typeof(DbPolyline), exactMatch: true);
+
+                PromptEntityResult perStair = ed.GetEntity(peoStair);
+                if (perStair.Status != PromptStatus.OK) return;
+
+                List<Point2d> sPts;
+                Point3d sCenter;
+                string stairTag = $"STAIR-{s:00}";
+
+                using (Transaction tr = db.TransactionManager.StartTransaction())
+                {
+                    DbPolyline sPl = (DbPolyline)tr.GetObject(perStair.ObjectId, OpenMode.ForWrite);
+                    sPts = SprinklerPolygonCalculator.ExtractPolygonPoints(sPl);
+                    SprinklerPolygonCalculator.GetBounds(sPts, out double sx1, out double sy1, out double sx2, out double sy2);
+                    sCenter = new Point3d((sx1 + sx2) * 0.5, (sy1 + sy2) * 0.5, 0.0);
+
+                    BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
+                    LifeSafetyCatalog.AttachXData(
+                        tr, db, sPl, "STAIR", "EXIT_STAIR", stairTag,
+                        SprinklerPolygonCalculator.ComputeAreaM2(sPts), s);
+
+                    AddTxt(tr, space, stairTag, sCenter, 130.0, AttachmentPoint.MiddleCenter, 2);
+                    tr.Commit();
+                }
+
+                var stInfo = new EscapeStairInfo
+                {
+                    Index = s,
+                    Name = stairTag,
+                    Poly = sPts,
+                    Center = sCenter
+                };
+                stairs.Add(stInfo);
+
+                // تحديد مكان باب السلم بدائرة ونقرة مباشرة بعد اختيار بولي لاين السلم
+                PickSingleStairDoorWithCircle(db, ed, stInfo);
             }
         }
 
@@ -2767,14 +2973,10 @@ namespace HvacDuctPlugin
 
             using (Transaction tr = db.TransactionManager.StartTransaction())
             {
-                // مسح دائرة الباب القديمة لهذا السلم إن أعيد تحديده
                 foreach (ObjectId oldId in stair.DoorMarkerIds)
                 {
                     if (!oldId.IsNull && !oldId.IsErased)
-                    {
-                        var oldEnt = tr.GetObject(oldId, OpenMode.ForWrite) as Entity;
-                        oldEnt?.Erase();
-                    }
+                        (tr.GetObject(oldId, OpenMode.ForWrite) as Entity)?.Erase();
                 }
                 stair.DoorMarkerIds.Clear();
 
@@ -2807,51 +3009,21 @@ namespace HvacDuctPlugin
                 tr.Commit();
             }
 
-            ed.WriteMessage($"\n[{stair.Name}] Exit Door Circle placed at ({doorPt.X / 1000.0:0.00}m, {doorPt.Y / 1000.0:0.00}m).");
             return true;
         }
 
-        private void RunExtraManualPointsLoop(
-            Database db, Editor ed, List<Point2d> livePoly, List<EscapeStairInfo> stairs, double maxTravelM, bool showAll)
-        {
-            while (true)
-            {
-                var ppo = new PromptPointOptions("\nPick extra person location to measure X-Y Travel Distance (or Esc to finish): ");
-                PromptPointResult ppr = ed.GetPoint(ppo);
-                if (ppr.Status != PromptStatus.OK) break;
-
-                Point3d pt = new Point3d(ppr.Value.X, ppr.Value.Y, 0.0);
-                var routes = WorstCaseTravelSolver.BuildRoutesFromPoint(livePoly, stairs, pt);
-                var manualSol = new WorstCaseTravelSolution { WorstPoint = pt, Routes = routes };
-                DrawTravelRoutesOnDrawing(db, manualSol, $"P-{_personCounter++:00}", maxTravelM, showAll);
-            }
-        }
-
-        private void DrawWorstCaseSolutionInCad(
+        private void DrawCompleteEgressSolution(
             Database db,
-            List<Point2d> livePoly,
+            List<Point2d> floorPoly,
             List<EscapeStairInfo> stairs,
             WorstCaseTravelSolution sol,
             double maxTravelM,
+            double maxCommonM,
+            double maxDeadEndM,
             bool isSprk,
             bool showAllStairs,
+            bool drawCommonAndDeadEnd,
             bool insertSummaryBox)
-        {
-            DrawTravelRoutesOnDrawing(db, sol, "WORST-PT", maxTravelM, showAllStairs);
-
-            if (insertSummaryBox)
-            {
-                SprinklerPolygonCalculator.GetBounds(livePoly, out double minX, out double minY, out double maxX, out double maxY);
-                InsertWorstCaseSummaryTable(db, new Point3d(maxX + 600.0, maxY, 0.0), sol, maxTravelM, isSprk, stairs.Count);
-            }
-        }
-
-        private void DrawTravelRoutesOnDrawing(
-            Database db,
-            WorstCaseTravelSolution sol,
-            string originTag,
-            double maxTravelM,
-            bool showAllStairs)
         {
             var routesToDraw = showAllStairs ? sol.Routes : sol.Routes.Take(1).ToList();
             Point3d originPt = sol.WorstPoint;
@@ -2860,21 +3032,20 @@ namespace HvacDuctPlugin
             {
                 BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
 
-                // رمز نقطة الشخص (أسوأ نقطة هروب)
-                double pr = originTag == "WORST-PT" ? 210.0 : 160.0;
+                // 1. رمز أسوأ نقطة هروب في الغرفة/المكان
+                double pr = 210.0;
                 var pCircle = new Circle(originPt, Vector3d.ZAxis, pr) { Layer = LifeSafetyCatalog.SymbolLayer, ColorIndex = 2 };
                 var pInner = new Circle(originPt, Vector3d.ZAxis, pr * 0.45) { Layer = LifeSafetyCatalog.SymbolLayer, ColorIndex = 1 };
-                space.AppendEntity(pCircle);
-                tr.AddNewlyCreatedDBObject(pCircle, true);
-                space.AppendEntity(pInner);
-                tr.AddNewlyCreatedDBObject(pInner, true);
+                space.AppendEntity(pCircle); tr.AddNewlyCreatedDBObject(pCircle, true);
+                space.AppendEntity(pInner); tr.AddNewlyCreatedDBObject(pInner, true);
 
                 AddTxt(
                     tr, space,
-                    originTag == "WORST-PT" ? "WORST-CASE POINT" : originTag,
+                    $"WORST-CASE ({sol.OriginRoomName})",
                     originPt + new Vector3d(0, -(pr + 65.0), 0),
                     110.0, AttachmentPoint.TopCenter, 2);
 
+                // 2. رسم مسارات Travel Distance المتعامدة حتى أبواب السلالم
                 for (int idx = 0; idx < routesToDraw.Count; idx++)
                 {
                     var rt = routesToDraw[idx];
@@ -2886,7 +3057,7 @@ namespace HvacDuctPlugin
 
                     var pl = new DbPolyline(rt.PathPoints.Count);
                     for (int k = 0; k < rt.PathPoints.Count; k++)
-                        pl.AddVertexAt(k, new Point2d(rt.PathPoints[k].X, rt.PathPoints[k].Y), 0.0, idx == 0 ? 40.0 : 28.0, idx == 0 ? 40.0 : 28.0);
+                        pl.AddVertexAt(k, new Point2d(rt.PathPoints[k].X, rt.PathPoints[k].Y), 0.0, idx == 0 ? 42.0 : 28.0, idx == 0 ? 42.0 : 28.0);
                     pl.Layer = layer;
                     pl.ColorIndex = color;
                     space.AppendEntity(pl);
@@ -2894,7 +3065,7 @@ namespace HvacDuctPlugin
 
                     LifeSafetyCatalog.AttachXData(
                         tr, db, pl, "TRAVEL_PATH", idx == 0 ? "PRIMARY" : "SECONDARY",
-                        $"{originTag} -> {rt.StairName}", rt.TotalLengthM, maxTravelM);
+                        $"{sol.OriginRoomName} -> {rt.StairName}", rt.TotalLengthM, maxTravelM);
 
                     string statusTxt = pass ? "OK" : $"EXCEEDS {maxTravelM:0}m!";
                     string rankLabel = idx == 0 ? "1st (NEAREST)" : idx == 1 ? "2nd" : $"#{idx + 1}";
@@ -2908,7 +3079,7 @@ namespace HvacDuctPlugin
                         if (segM < 0.05) continue;
 
                         bool isHorz = Math.Abs(b.X - a.X) >= Math.Abs(b.Y - a.Y);
-                        string axisLbl = isHorz ? $"X = {segM:0.00} m" : $"Y = {segM:0.00} m";
+                        string axisLbl = isHorz ? $"X={segM:0.0}m" : $"Y={segM:0.0}m";
 
                         if (s == segCount - 1)
                         {
@@ -2916,26 +3087,83 @@ namespace HvacDuctPlugin
                             PlaceLabelAlongSegment(tr, space, a, b, fullLbl, 105.0, color, idx % 2 == 1);
                             DrawEndpointArrow(tr, space, a, b, layer, color);
                         }
-                        else if (segM >= 0.8)
+                        else if (segM >= 1.2)
                         {
-                            PlaceLabelAlongSegment(tr, space, a, b, axisLbl, 92.0, color, idx % 2 == 1);
+                            PlaceLabelAlongSegment(tr, space, a, b, axisLbl, 90.0, color, idx % 2 == 1);
                         }
+                    }
+                }
+
+                // 3. رسم أطول مسار مشترك Common Path وأطول ممر مغلق Dead-End Corridor
+                if (drawCommonAndDeadEnd)
+                {
+                    if (sol.MaxCommonPathM > 0.2 && sol.CommonPathPoints.Count >= 2)
+                    {
+                        bool cpPass = sol.MaxCommonPathM <= maxCommonM + 0.05;
+                        short cpCol = cpPass ? (short)4 : (short)1;
+                        var cpPl = new DbPolyline(sol.CommonPathPoints.Count);
+                        for (int k = 0; k < sol.CommonPathPoints.Count; k++)
+                            cpPl.AddVertexAt(k, new Point2d(sol.CommonPathPoints[k].X, sol.CommonPathPoints[k].Y), 0.0, 26.0, 26.0);
+                        cpPl.Layer = cpPass ? LifeSafetyCatalog.TravelPassLayer : LifeSafetyCatalog.TravelFailLayer;
+                        cpPl.ColorIndex = cpCol;
+                        space.AppendEntity(cpPl);
+                        tr.AddNewlyCreatedDBObject(cpPl, true);
+
+                        LifeSafetyCatalog.AttachXData(
+                            tr, db, cpPl, "COMMON_PATH", "COMMON PATH",
+                            $"CP ({sol.CommonPathRoomName}): {sol.MaxCommonPathM:0.00}m", sol.MaxCommonPathM, maxCommonM);
+
+                        Point3d cpEnd = sol.CommonPathPoints[sol.CommonPathPoints.Count - 1];
+                        AddTxt(
+                            tr, space,
+                            $"COMMON PATH ({sol.CommonPathRoomName}): {sol.MaxCommonPathM:0.00} m [{(cpPass ? "OK" : $"EXCEEDS {maxCommonM:0}m!")}]",
+                            cpEnd + new Vector3d(0, 220.0, 0), 100.0, AttachmentPoint.BottomCenter, cpCol);
+                    }
+
+                    if (sol.MaxDeadEndM > 0.2 && sol.DeadEndPoints.Count >= 2)
+                    {
+                        bool dePass = sol.MaxDeadEndM <= maxDeadEndM + 0.05;
+                        short deCol = dePass ? (short)6 : (short)1;
+                        var dePl = new DbPolyline(sol.DeadEndPoints.Count);
+                        for (int k = 0; k < sol.DeadEndPoints.Count; k++)
+                            dePl.AddVertexAt(k, new Point2d(sol.DeadEndPoints[k].X, sol.DeadEndPoints[k].Y), 0.0, 32.0, 32.0);
+                        dePl.Layer = dePass ? LifeSafetyCatalog.TravelPassLayer : LifeSafetyCatalog.TravelFailLayer;
+                        dePl.ColorIndex = deCol;
+                        space.AppendEntity(dePl);
+                        tr.AddNewlyCreatedDBObject(dePl, true);
+
+                        LifeSafetyCatalog.AttachXData(
+                            tr, db, dePl, "DEAD_END", "DEAD-END",
+                            $"DE: {sol.MaxDeadEndM:0.00}m", sol.MaxDeadEndM, maxDeadEndM);
+
+                        Point3d deStart = sol.DeadEndPoints[0];
+                        AddTxt(
+                            tr, space,
+                            $"DEAD-END CORRIDOR: {sol.MaxDeadEndM:0.00} m [{(dePass ? "OK" : $"EXCEEDS {maxDeadEndM:0}m!")}]",
+                            deStart + new Vector3d(0, -220.0, 0), 100.0, AttachmentPoint.TopCenter, deCol);
                     }
                 }
 
                 tr.Commit();
             }
+
+            if (insertSummaryBox)
+            {
+                SprinklerPolygonCalculator.GetBounds(floorPoly, out double minX, out double minY, out double maxX, out double maxY);
+                InsertComprehensiveEgressTable(db, new Point3d(maxX + 600.0, maxY, 0.0), sol, maxTravelM, maxCommonM, maxDeadEndM, isSprk, stairs.Count);
+            }
         }
 
-        private void InsertWorstCaseSummaryTable(
-            Database db, Point3d topLeft, WorstCaseTravelSolution sol, double maxTravelM, bool isSprk, int stairCount)
+        private void InsertComprehensiveEgressTable(
+            Database db, Point3d topLeft, WorstCaseTravelSolution sol,
+            double maxTravelM, double maxCommonM, double maxDeadEndM, bool isSprk, int stairCount)
         {
-            double w1 = 2900.0, w2 = 4400.0, totalW = w1 + w2;
+            double w1 = 3000.0, w2 = 4600.0, totalW = w1 + w2;
             double titleH = 540.0, rowH = 390.0;
 
             var rows = new List<(string K, string V, short Col)>();
-            rows.Add(("Max Allowable Travel Limit", $"{maxTravelM:0} m  ({(isSprk ? "Sprinklered" : "Non-Sprinklered")})", 7));
-            rows.Add(("Worst-Case Remote Point", $"X = {sol.WorstPoint.X / 1000.0:0.00} m , Y = {sol.WorstPoint.Y / 1000.0:0.00} m", 2));
+            rows.Add(("Building Sprinkler Status", isSprk ? "Fully Sprinklered (SBC 201 / NFPA 101)" : "Non-Sprinklered", 7));
+            rows.Add(("Critical Worst-Case Origin", $"{sol.OriginRoomName}  (X={sol.WorstPoint.X / 1000.0:0.0}m, Y={sol.WorstPoint.Y / 1000.0:0.0}m)", 2));
 
             for (int i = 0; i < sol.Routes.Count; i++)
             {
@@ -2944,8 +3172,26 @@ namespace HvacDuctPlugin
                 string rank = i == 0 ? "1st Nearest Exit" : $"Alt Exit #{i + 1}";
                 rows.Add((
                     $"{rank} ({rt.StairName})",
-                    $"X={rt.TotalDxM:0.00}m + Y={rt.TotalDyM:0.00}m = {rt.TotalLengthM:0.00} m  [{(ok ? "PASS" : "FAIL")}]",
+                    $"X={rt.TotalDxM:0.00}m + Y={rt.TotalDyM:0.00}m = {rt.TotalLengthM:0.00} m  (Limit {maxTravelM:0}m) [{(ok ? "PASS" : "FAIL")}]",
                     ok ? (i == 0 ? (short)3 : (short)30) : (short)1));
+            }
+
+            if (sol.MaxCommonPathM > 0.05)
+            {
+                bool cpOk = sol.MaxCommonPathM <= maxCommonM + 0.05;
+                rows.Add((
+                    $"Max Common Path ({sol.CommonPathRoomName})",
+                    $"{sol.MaxCommonPathM:0.00} m  vs  Max Limit {maxCommonM:0} m  [{(cpOk ? "PASS" : "FAIL")}]",
+                    cpOk ? (short)4 : (short)1));
+            }
+
+            if (sol.MaxDeadEndM > 0.05)
+            {
+                bool deOk = sol.MaxDeadEndM <= maxDeadEndM + 0.05;
+                rows.Add((
+                    "Max Dead-End Corridor",
+                    $"{sol.MaxDeadEndM:0.00} m  vs  Max Limit {maxDeadEndM:0} m  [{(deOk ? "PASS" : "FAIL")}]",
+                    deOk ? (short)6 : (short)1));
             }
 
             if (stairCount >= 2 && sol.FloorDiagonalM > 0.5)
@@ -2965,7 +3211,7 @@ namespace HvacDuctPlugin
                 double yCur = topLeft.Y;
 
                 AddBox(tr, space, x0, yCur - titleH, x0 + totalW, yCur, 16.0, 2);
-                AddTxt(tr, space, "AUTO WORST-CASE TRAVEL DISTANCE SUMMARY", new Point3d(x0 + totalW * 0.5, yCur - titleH * 0.5, 0), 165.0, AttachmentPoint.MiddleCenter, 2);
+                AddTxt(tr, space, "ARCHITECTURAL EGRESS, TRAVEL, COMMON PATH & DEAD-END SUMMARY", new Point3d(x0 + totalW * 0.5, yCur - titleH * 0.5, 0), 155.0, AttachmentPoint.MiddleCenter, 2);
                 yCur -= titleH;
 
                 foreach (var r in rows)
@@ -2974,8 +3220,8 @@ namespace HvacDuctPlugin
                     double yMid = yCur - rowH * 0.5;
                     AddLn(tr, space, x0, yBot, x0 + totalW, yBot, 8);
                     AddLn(tr, space, x0 + w1, yCur, x0 + w1, yBot, 8);
-                    AddTxt(tr, space, r.K, new Point3d(x0 + 110.0, yMid, 0), 108.0, AttachmentPoint.MiddleLeft, 7);
-                    AddTxt(tr, space, r.V, new Point3d(x0 + w1 + 110.0, yMid, 0), 108.0, AttachmentPoint.MiddleLeft, r.Col);
+                    AddTxt(tr, space, r.K, new Point3d(x0 + 110.0, yMid, 0), 105.0, AttachmentPoint.MiddleLeft, 7);
+                    AddTxt(tr, space, r.V, new Point3d(x0 + w1 + 110.0, yMid, 0), 105.0, AttachmentPoint.MiddleLeft, r.Col);
                     yCur = yBot;
                 }
 
@@ -2989,7 +3235,8 @@ namespace HvacDuctPlugin
         // ---------------------------------------------------------------------
         [CommandMethod("LS_COMMON_PATH")]
         public void MeasureCommonPathOrDeadEnd()
-        {
+        {
+
             if (!LicenseGuard.EnsureAuthorized()) return;
             Document doc = AcadApp.DocumentManager.MdiActiveDocument;
             Database db = doc.Database;
@@ -3087,7 +3334,8 @@ namespace HvacDuctPlugin
         // ---------------------------------------------------------------------
         [CommandMethod("LS_EGRESS_SYMBOL")]
         public void InsertLifeSafetySymbol()
-        {
+        {
+
             if (!LicenseGuard.EnsureAuthorized()) return;
             Document doc = AcadApp.DocumentManager.MdiActiveDocument;
             Database db = doc.Database;

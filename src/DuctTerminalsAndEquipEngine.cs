@@ -713,16 +713,20 @@ namespace HvacDuctPlugin
         private readonly TextBox _txtWidth;
         private readonly TextBox _txtHeight;
         private readonly TextBox _txtCfm;
+        private readonly TextBox _txtFreeAreaPct;
+        private readonly TextBlock _lblVelocityPreview;
 
         public SideGrilleType SelectedType { get; private set; }
         public double GrilleWidth { get; private set; }
         public double GrilleHeight { get; private set; }
         public double AirflowCfm { get; private set; }
+        public double FreeAreaRatio { get; private set; } = 0.72;
+        public double ComputedFaceVelMs { get; private set; }
 
-        public SideGrilleInputDialog(SideGrilleType defType, double defW, double defH, double defCfm)
+        public SideGrilleInputDialog(SideGrilleType defType, double defW, double defH, double defCfm, double defFreeRatio = 0.72)
         {
-            Title = "Sidewall Grille Size (مقاس الجريل الجانبي)";
-            Width = 420;
+            Title = "Sidewall Grille Size, CFM & Auto Velocity (الجريل الجانبي)";
+            Width = 460;
             SizeToContent = SizeToContent.Height;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
             ResizeMode = ResizeMode.NoResize;
@@ -749,8 +753,8 @@ namespace HvacDuctPlugin
             var btnOk = new Button
             {
                 Content = "OK — Pick on Duct",
-                Width = 155,
-                Height = 34,
+                Width = 165,
+                Height = 35,
                 Margin = new Thickness(0, 0, 10, 0),
                 Background = new WpfSolidColorBrush(WpfColor.FromRgb(42, 122, 205)),
                 Foreground = WpfBrushes.White,
@@ -764,7 +768,7 @@ namespace HvacDuctPlugin
             {
                 Content = "Cancel",
                 Width = 85,
-                Height = 34,
+                Height = 35,
                 Background = new WpfSolidColorBrush(WpfColor.FromRgb(75, 82, 94)),
                 Foreground = WpfBrushes.White,
                 BorderThickness = new Thickness(0),
@@ -780,7 +784,7 @@ namespace HvacDuctPlugin
             var root = new StackPanel { Margin = new Thickness(18, 16, 18, 14) };
             root.Children.Add(new TextBlock
             {
-                Text = "Side Grille Dimensions (حدد العرض والارتفاع)",
+                Text = "Side Grille Size, CFM & Auto Face Velocity",
                 FontSize = 15,
                 FontWeight = FontWeights.Bold,
                 Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(255, 210, 100)),
@@ -788,7 +792,7 @@ namespace HvacDuctPlugin
             });
 
             var grid = new Grid();
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(175) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(195) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
             _cmbType = new ComboBox { Height = 27 };
@@ -797,6 +801,7 @@ namespace HvacDuctPlugin
             _cmbType.Items.Add("EAG — Exhaust Air Grille");
             _cmbType.Items.Add("SMG — Smoke Extract Grille");
             _cmbType.SelectedIndex = (int)defType;
+            _cmbType.SelectionChanged += (s, e) => UpdateVelocityLive();
             AddRow(grid, 0, "Grille Type (النوع):", _cmbType);
 
             _txtWidth = MakeBox(defW.ToString("0", CultureInfo.InvariantCulture));
@@ -806,11 +811,41 @@ namespace HvacDuctPlugin
             AddRow(grid, 2, "Height / الارتفاع (mm):", _txtHeight);
 
             _txtCfm = MakeBox(defCfm.ToString("0", CultureInfo.InvariantCulture));
-            AddRow(grid, 3, "Airflow (CFM):", _txtCfm);
+            AddRow(grid, 3, "Airflow Quantity (CFM):", _txtCfm);
+
+            _txtFreeAreaPct = MakeBox((defFreeRatio * 100.0).ToString("0", CultureInfo.InvariantCulture));
+            AddRow(grid, 4, "Free Area Ratio (% — نسبة الفتحات):", _txtFreeAreaPct);
 
             root.Children.Add(grid);
+
+            var velBox = new Border
+            {
+                Background = new WpfSolidColorBrush(WpfColor.FromRgb(34, 41, 52)),
+                BorderBrush = new WpfSolidColorBrush(WpfColor.FromRgb(65, 110, 150)),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(5),
+                Padding = new Thickness(11, 8, 11, 8),
+                Margin = new Thickness(0, 10, 0, 2)
+            };
+            _lblVelocityPreview = new TextBlock
+            {
+                FontSize = 12.2,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(120, 240, 165)),
+                TextWrapping = TextWrapping.Wrap,
+                LineHeight = 19
+            };
+            velBox.Child = _lblVelocityPreview;
+            root.Children.Add(velBox);
+
             dock.Children.Add(root);
             Content = dock;
+
+            _txtWidth.TextChanged += (s, e) => UpdateVelocityLive();
+            _txtHeight.TextChanged += (s, e) => UpdateVelocityLive();
+            _txtCfm.TextChanged += (s, e) => UpdateVelocityLive();
+            _txtFreeAreaPct.TextChanged += (s, e) => UpdateVelocityLive();
+            UpdateVelocityLive();
         }
 
         private void AddRow(Grid g, int r, string lbl, UIElement c)
@@ -833,12 +868,45 @@ namespace HvacDuctPlugin
             BorderBrush = new WpfSolidColorBrush(WpfColor.FromRgb(85, 95, 110))
         };
 
+        private void UpdateVelocityLive()
+        {
+            double wMm = ParseDbl(_txtWidth.Text, 500.0);
+            double hMm = ParseDbl(_txtHeight.Text, 200.0);
+            double cfm = ParseDbl(_txtCfm.Text, 600.0);
+            double faPct = Math.Max(30.0, Math.Min(100.0, ParseDbl(_txtFreeAreaPct.Text, 72.0)));
+            double faRatio = faPct / 100.0;
+
+            double qM3s = cfm * 0.000471947;
+            double grossArea = Math.Max(1e-5, (wMm / 1000.0) * (hMm / 1000.0));
+            double grossVel = qM3s / grossArea;
+            double effVel = qM3s / (grossArea * faRatio);
+            double effFpm = effVel * 196.85;
+
+            bool isSmoke = _cmbType.SelectedIndex == 3;
+            double limitVel = isSmoke ? 5.0 : 3.2;
+            string status = effVel <= limitVel ? "OK (Quiet / Optimal)" : $"HIGH (> {limitVel:0.0} m/s — Increase Size)";
+
+            _lblVelocityPreview.Foreground = new WpfSolidColorBrush(
+                effVel <= limitVel ? WpfColor.FromRgb(120, 240, 165) : WpfColor.FromRgb(255, 160, 100));
+            _lblVelocityPreview.Text =
+                $"Airflow: {cfm:0} CFM ({cfm * 0.471947:0} L/s)   |   Size: {wMm:0}×{hMm:0} mm\n" +
+                $"Auto Face Velocity ({faPct:0}% Free Area): {effVel:0.0} m/s ({effFpm:0} FPM)   |   Gross: {grossVel:0.0} m/s\n" +
+                $"Status: {status}";
+        }
+
         private void OnOkClick(object sender, RoutedEventArgs e)
         {
             SelectedType = (SideGrilleType)Math.Max(0, _cmbType.SelectedIndex);
             GrilleWidth = ParseDbl(_txtWidth.Text, 500.0);
             GrilleHeight = ParseDbl(_txtHeight.Text, 200.0);
             AirflowCfm = ParseDbl(_txtCfm.Text, 600.0);
+            double faPct = Math.Max(30.0, Math.Min(100.0, ParseDbl(_txtFreeAreaPct.Text, 72.0)));
+            FreeAreaRatio = faPct / 100.0;
+
+            double qM3s = AirflowCfm * 0.000471947;
+            double effArea = Math.Max(1e-5, (GrilleWidth / 1000.0) * (GrilleHeight / 1000.0) * FreeAreaRatio);
+            ComputedFaceVelMs = qM3s / effArea;
+
             DialogResult = true;
             Close();
         }
@@ -1001,6 +1069,7 @@ namespace HvacDuctPlugin
         private static double _sideW = 500.0;
         private static double _sideH = 200.0;
         private static double _sideCfm = 600.0;
+        private static double _sideFreeRatio = 0.72;
 
         private static CeilingDiffuserType _ceilType = CeilingDiffuserType.SCD;
         private static double _ceilOuter = 600.0;
@@ -1010,7 +1079,8 @@ namespace HvacDuctPlugin
 
         [CommandMethod("INSERT_SIDE_GRILLE")]
         public void InsertSidewallGrille()
-        {
+        {
+
             if (!LicenseGuard.EnsureAuthorized()) return;
             Document doc = AcadApp.DocumentManager.MdiActiveDocument;
             Database db = doc.Database;
@@ -1018,12 +1088,13 @@ namespace HvacDuctPlugin
 
             TerminalsAndEquipBuilder.EnsureLayersExist(db);
 
-            var dlg = new SideGrilleInputDialog(_sideType, _sideW, _sideH, _sideCfm);
+            var dlg = new SideGrilleInputDialog(_sideType, _sideW, _sideH, _sideCfm, _sideFreeRatio);
             if (AcadApp.ShowModalWindow(dlg) != true) return;
             _sideType = dlg.SelectedType;
             _sideW = dlg.GrilleWidth;
             _sideH = dlg.GrilleHeight;
             _sideCfm = dlg.AirflowCfm;
+            _sideFreeRatio = dlg.FreeAreaRatio;
 
             while (true)
             {
@@ -1052,9 +1123,8 @@ namespace HvacDuctPlugin
                     tr.Commit();
                 }
 
-                // تحذير تلقائي إذا تجاوز ارتفاع الجريل ارتفاع الصاج
                 if (_sideH > mainMeta.Height)
-                    _sideH = Math.Max(100.0, mainMeta.Height - 50.0);
+                    ed.WriteMessage($"\n[Note] Grille Height ({_sideH:0}mm) > Duct Height ({mainMeta.Height:0}mm).");
 
                 while (true)
                 {
@@ -1134,7 +1204,7 @@ namespace HvacDuctPlugin
                     Rotation = angle,
                     TextHeight = 100.0,
                     Attachment = AttachmentPoint.MiddleCenter,
-                    Contents = $"{_sideType} {_sideW:0}x{_sideH:0}\\P{_sideCfm:0} CFM"
+                    Contents = $"{_sideType} {_sideW:0}x{_sideH:0}\\P{_sideCfm:0} CFM | V={((_sideCfm * 0.000471947) / Math.Max(1e-5, (_sideW / 1000.0) * (_sideH / 1000.0) * _sideFreeRatio)):0.0} m/s"
                 };
                 space.AppendEntity(tag);
                 tr.AddNewlyCreatedDBObject(tag, true);
@@ -1145,7 +1215,8 @@ namespace HvacDuctPlugin
 
         [CommandMethod("INSERT_CEILING_DIFF")]
         public void InsertCeilingDiffuser()
-        {
+        {
+
             if (!LicenseGuard.EnsureAuthorized()) return;
             Document doc = AcadApp.DocumentManager.MdiActiveDocument;
             Database db = doc.Database;
@@ -1286,7 +1357,8 @@ namespace HvacDuctPlugin
 
         [CommandMethod("INSERT_SEF")]
         public void InsertSmokeFan()
-        {
+        {
+
             if (!LicenseGuard.EnsureAuthorized()) return;
             Document doc = AcadApp.DocumentManager.MdiActiveDocument;
             Database db = doc.Database;
@@ -1354,7 +1426,8 @@ namespace HvacDuctPlugin
 
         [CommandMethod("INSERT_AHU")]
         public void InsertAirHandlingUnit()
-        {
+        {
+
             if (!LicenseGuard.EnsureAuthorized()) return;
             Document doc = AcadApp.DocumentManager.MdiActiveDocument;
             Database db = doc.Database;

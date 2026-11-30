@@ -20,8 +20,8 @@ namespace HvacDuctPlugin
     public class AutoFirePlanDialog : Window
     {
         private readonly ComboBox _cmbHazard;
-        private readonly TextBox _txtOffsetCm;
-        private readonly TextBox _txtMaxSpkSpacing;
+        private readonly TextBox _txtMaxSx;
+        private readonly TextBox _txtMaxSy;
         private readonly TextBox _txtPipeElv;
         private readonly CheckBox _chkDrawPipes;
         private readonly CheckBox _chkDoubleLine;
@@ -30,8 +30,8 @@ namespace HvacDuctPlugin
         private readonly CheckBox _chkLegend;
 
         public string HazardName { get; private set; } = "Ordinary Hazard";
-        public double WallOffsetCm { get; private set; }
-        public double MaxSpacingM { get; private set; }
+        public double MaxSpacingXM { get; private set; }
+        public double MaxSpacingYM { get; private set; }
         public double PipeElevationMm { get; private set; }
         public bool AutoDrawPipes { get; private set; }
         public bool DoubleLinePipes { get; private set; }
@@ -145,17 +145,17 @@ namespace HvacDuctPlugin
             _cmbHazard.SelectedIndex = 0;
             _cmbHazard.SelectionChanged += (s, e) =>
             {
-                if (_cmbHazard.SelectedIndex == 0) { HazardName = "Ordinary Hazard"; _txtMaxSpkSpacing.Text = "3.40"; }
-                else if (_cmbHazard.SelectedIndex == 1) { HazardName = "Light Hazard"; _txtMaxSpkSpacing.Text = "4.10"; }
-                else { HazardName = "Extra Hazard"; _txtMaxSpkSpacing.Text = "3.00"; }
+                if (_cmbHazard.SelectedIndex == 0) { HazardName = "Ordinary Hazard"; _txtMaxSx.Text = "3.40"; _txtMaxSy.Text = "3.40"; }
+                else if (_cmbHazard.SelectedIndex == 1) { HazardName = "Light Hazard"; _txtMaxSx.Text = "4.10"; _txtMaxSy.Text = "4.10"; }
+                else { HazardName = "Extra Hazard"; _txtMaxSx.Text = "3.00"; _txtMaxSy.Text = "3.00"; }
             };
             AddRow(grid, r++, "Default Fire Hazard Class:", _cmbHazard);
 
-            _txtOffsetCm = MakeBox("45");
-            AddRow(grid, r++, "Wall Offset from Room Boundary (cm):", _txtOffsetCm);
+            _txtMaxSx = MakeBox("3.40");
+            AddRow(grid, r++, "Max Sprinkler Spacing Sx (m):", _txtMaxSx);
 
-            _txtMaxSpkSpacing = MakeBox("3.40");
-            AddRow(grid, r++, "Max Sprinkler Spacing Sx/Sy (m):", _txtMaxSpkSpacing);
+            _txtMaxSy = MakeBox("3.40");
+            AddRow(grid, r++, "Max Sprinkler Spacing Sy (m):", _txtMaxSy);
 
             _txtPipeElv = MakeBox("3100");
             AddRow(grid, r++, "Fire Pipe Elevation CL (mm):", _txtPipeElv);
@@ -202,8 +202,8 @@ namespace HvacDuctPlugin
 
         private void OnRunClick(object sender, RoutedEventArgs e)
         {
-            WallOffsetCm = ParsePos(_txtOffsetCm.Text, 45.0);
-            MaxSpacingM = ParsePos(_txtMaxSpkSpacing.Text, 3.40);
+            MaxSpacingXM = ParsePos(_txtMaxSx.Text, 3.40);
+            MaxSpacingYM = ParsePos(_txtMaxSy.Text, 3.40);
             PipeElevationMm = ParsePos(_txtPipeElv.Text, 3100.0);
             AutoDrawPipes = _chkDrawPipes.IsChecked == true;
             DoubleLinePipes = _chkDoubleLine.IsChecked == true;
@@ -222,7 +222,8 @@ namespace HvacDuctPlugin
     {
         [CommandMethod("AUTO_FIRE_PLAN")]
         public void RunAutomaticFireFightingPlan()
-        {
+        {
+
             if (!LicenseGuard.EnsureAuthorized()) return;
             Document doc = AcadApp.DocumentManager.MdiActiveDocument;
             Database db = doc.Database;
@@ -279,7 +280,7 @@ namespace HvacDuctPlugin
                 // 1. توزيع الرشاشات وشبكة المواسير بالكيعان والمشتركات داخل كل غرفة مائية
                 foreach (var room in wetRooms)
                 {
-                    var calc = SprinklerPolygonCalculator.ComputeGrid(room.Polygon, dlg.WallOffsetCm, dlg.MaxSpacingM, dlg.MaxSpacingM);
+                    var calc = SprinklerPolygonCalculator.ComputeGridAutoOffset(room.Polygon, dlg.MaxSpacingXM, dlg.MaxSpacingYM);
                     if (calc.TotalCount == 0) continue;
 
                     foreach (Point2d pt in calc.Points)
