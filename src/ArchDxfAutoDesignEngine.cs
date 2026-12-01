@@ -2521,16 +2521,23 @@ namespace HvacDuctPlugin
                     foreach (var pr in scan.ProtectedRooms.Where(p => p.Kind != ArchSpaceKind.ExitStair))
                         DrawFireRatedLoop(tr, db, space, pr.Polygon, FireWallRating.Hour2, pr.CleanTitle);
 
-                    // 2. تظليل ممر الهروب (CORRIDOR) بالتهشير الأصفر المائل (Yellow ANSI31 Hatch) كما في مخطط السلامة
+                    // 2. تظليل ممر الهروب الضيق فقط بتهشير مائل خفيف (ANSI31 Light Green, ColorIndex = 82) بدون أي مربع أصفر مصمت!
                     foreach (var corr in corridors)
                     {
                         if (corr.Poly == null || corr.Poly.Count < 3) continue;
+                        double cArea = SprinklerPolygonCalculator.ComputeAreaM2(corr.Poly);
+                        double perimM = 0.0;
+                        for (int i = 0; i < corr.Poly.Count; i++)
+                            perimM += corr.Poly[i].GetDistanceTo(corr.Poly[(i + 1) % corr.Poly.Count]) / 1000.0;
+                        double avgW = perimM > 1.0 ? (2.0 * cArea / perimM) : 3.0;
+                        if (avgW > 4.6) continue;
+
                         var cLoop = new DbPolyline(corr.Poly.Count);
                         for (int i = 0; i < corr.Poly.Count; i++)
-                            cLoop.AddVertexAt(i, corr.Poly[i], 0.0, 50.0, 50.0);
+                            cLoop.AddVertexAt(i, corr.Poly[i], 0.0, 22.0, 22.0);
                         cLoop.Closed = true;
-                        cLoop.Layer = LifeSafetyCatalog.Wall2HrLayer;
-                        cLoop.ColorIndex = 5;
+                        cLoop.Layer = LifeSafetyCatalog.SmokeBarrierLayer;
+                        cLoop.ColorIndex = 82;
                         space.AppendEntity(cLoop); tr.AddNewlyCreatedDBObject(cLoop, true);
 
                         try
@@ -2538,11 +2545,12 @@ namespace HvacDuctPlugin
                             var hatch = new Hatch
                             {
                                 Layer = LifeSafetyCatalog.SmokeBarrierLayer,
-                                ColorIndex = 2,
-                                PatternScale = 340.0
+                                ColorIndex = 82
                             };
+                            space.AppendEntity(hatch);
+                            tr.AddNewlyCreatedDBObject(hatch, true);
+                            hatch.PatternScale = 450.0;
                             hatch.SetHatchPattern(HatchPatternType.PreDefined, "ANSI31");
-                            space.AppendEntity(hatch); tr.AddNewlyCreatedDBObject(hatch, true);
                             hatch.Associative = false;
                             hatch.AppendLoop(HatchLoopTypes.Outermost, new ObjectIdCollection { cLoop.ObjectId });
                             hatch.EvaluateHatch(true);
@@ -2573,9 +2581,53 @@ namespace HvacDuctPlugin
 
                 if (sol != null)
                 {
-                    var wCir = new Circle(sol.WorstPoint, Vector3d.ZAxis, 175.0) { Layer = LifeSafetyCatalog.SymbolLayer, ColorIndex = 3 };
-                    space.AppendEntity(wCir); tr.AddNewlyCreatedDBObject(wCir, true);
+                    bool hasDistinctCommon = sol.MaxCommonPathM > 0.3 && sol.CommonPathPoints.Count >= 2;
+                    Point3d splitPt = hasDistinctCommon
+                        ? sol.CommonPathPoints[sol.CommonPathPoints.Count - 1]
+                        : sol.WorstPoint;
 
+                    if (hasDistinctCommon)
+                    {
+                        LifeSafetyCommands.DrawEgressStartCircle(tr, space, sol.WorstPoint, 200.0, 6, isPurpleOrigin: true);
+                        if (splitPt.DistanceTo(sol.WorstPoint) > 250.0)
+                            LifeSafetyCommands.DrawEgressStartCircle(tr, space, splitPt, 185.0, 3, isPurpleOrigin: false);
+                    }
+                    else
+                    {
+                        LifeSafetyCommands.DrawEgressStartCircle(tr, space, sol.WorstPoint, 200.0, 3, isPurpleOrigin: false);
+                    }
+
+                    // المسار المشترك Common Path باللون البنفسجي مع الأسهم وصندوق [CPT= XX.XX M]
+                    if (sol.MaxCommonPathM > 0.2 && sol.CommonPathPoints.Count >= 2)
+                    {
+                        bool cpOk = sol.MaxCommonPathM <= maxCommonM + 0.05;
+                        short cpCol = cpOk ? (short)6 : (short)1;
+                        string cpLyr = cpOk ? LifeSafetyCatalog.TravelPassLayer : LifeSafetyCatalog.TravelFailLayer;
+
+                        var cpPl = new DbPolyline(sol.CommonPathPoints.Count);
+                        for (int k = 0; k < sol.CommonPathPoints.Count; k++)
+                            cpPl.AddVertexAt(k, new Point2d(sol.CommonPathPoints[k].X, sol.CommonPathPoints[k].Y), 0, 50.0, 50.0);
+                        cpPl.Layer = cpLyr;
+                        cpPl.ColorIndex = cpCol;
+                        space.AppendEntity(cpPl); tr.AddNewlyCreatedDBObject(cpPl, true);
+                        LifeSafetyCatalog.AttachXData(tr, db, cpPl, "COMMON_PATH", "COMMON PATH", $"CPT: {sol.MaxCommonPathM:0.00}m", sol.MaxCommonPathM, maxCommonM);
+
+                        int bestSeg = 0;
+                        double bestSegLen = -1.0;
+                        for (int s = 0; s < sol.CommonPathPoints.Count - 1; s++)
+                        {
+                            Point3d a = sol.CommonPathPoints[s];
+                            Point3d b = sol.CommonPathPoints[s + 1];
+                            LifeSafetyCommands.DrawDirectionalArrowsAlongSegment(tr, space, a, b, cpLyr, cpCol);
+                            double d = a.DistanceTo(b);
+                            if (d > bestSegLen) { bestSegLen = d; bestSeg = s; }
+                        }
+                        LifeSafetyCommands.PlaceBoxedInlineTravelLabel(
+                            tr, space, sol.CommonPathPoints[bestSeg], sol.CommonPathPoints[bestSeg + 1],
+                            $"CPT= {sol.MaxCommonPathM:0.00} M", 92.0, cpCol);
+                    }
+
+                    // مسارات الهروب الرئيسية والبديلة باللون الأخضر مع الأسهم وصناديق [TD1= XX.XX M] / [TD2= XX.XX M]
                     for (int i = 0; i < sol.Routes.Count; i++)
                     {
                         var rt = sol.Routes[i];
@@ -2584,19 +2636,35 @@ namespace HvacDuctPlugin
                         short col = !pass ? (short)1 : (short)3;
                         string lyr = pass ? LifeSafetyCatalog.TravelPassLayer : LifeSafetyCatalog.TravelFailLayer;
 
-                        var pl = new DbPolyline(rt.PathPoints.Count);
-                        for (int k = 0; k < rt.PathPoints.Count; k++)
-                            pl.AddVertexAt(k, new Point2d(rt.PathPoints[k].X, rt.PathPoints[k].Y), 0, i == 0 ? 55.0 : 42.0, i == 0 ? 55.0 : 42.0);
+                        var drawPts = rt.PathPoints;
+                        if (hasDistinctCommon && splitPt.DistanceTo(sol.WorstPoint) > 300.0 && rt.PathPoints.Count >= 3)
+                        {
+                            int splitIdx = -1;
+                            for (int k = 0; k < rt.PathPoints.Count; k++)
+                            {
+                                if (rt.PathPoints[k].DistanceTo(splitPt) < 280.0)
+                                {
+                                    splitIdx = k;
+                                    break;
+                                }
+                            }
+                            if (splitIdx > 0 && splitIdx < rt.PathPoints.Count - 1)
+                                drawPts = rt.PathPoints.Skip(splitIdx).ToList();
+                        }
+
+                        var pl = new DbPolyline(drawPts.Count);
+                        for (int k = 0; k < drawPts.Count; k++)
+                            pl.AddVertexAt(k, new Point2d(drawPts[k].X, drawPts[k].Y), 0, i == 0 ? 55.0 : 45.0, i == 0 ? 55.0 : 45.0);
                         pl.Layer = lyr; pl.ColorIndex = col;
                         space.AppendEntity(pl); tr.AddNewlyCreatedDBObject(pl, true);
                         LifeSafetyCatalog.AttachXData(tr, db, pl, "TRAVEL_PATH", i == 0 ? "PRIMARY" : "SECONDARY", $"{sol.OriginRoomName}->{rt.StairName}", rt.TotalLengthM, maxTravelM);
 
                         string tdPrefix = i == 0 ? "TD1" : $"TD{i + 1}";
-                        int segCount = rt.PathPoints.Count - 1;
+                        int segCount = drawPts.Count - 1;
                         for (int s = 0; s < segCount; s++)
                         {
-                            Point3d a = rt.PathPoints[s];
-                            Point3d b = rt.PathPoints[s + 1];
+                            Point3d a = drawPts[s];
+                            Point3d b = drawPts[s + 1];
                             double segM = a.DistanceTo(b) / 1000.0;
                             if (segM < 0.05) continue;
 
@@ -2613,28 +2681,20 @@ namespace HvacDuctPlugin
                         }
                     }
 
-                    if (sol.MaxCommonPathM > 0.2 && sol.CommonPathPoints.Count >= 2)
-                    {
-                        bool cpOk = sol.MaxCommonPathM <= maxCommonM + 0.05;
-                        var cpPl = new DbPolyline(sol.CommonPathPoints.Count);
-                        for (int k = 0; k < sol.CommonPathPoints.Count; k++)
-                            cpPl.AddVertexAt(k, new Point2d(sol.CommonPathPoints[k].X, sol.CommonPathPoints[k].Y), 0, 26.0, 26.0);
-                        cpPl.Layer = cpOk ? LifeSafetyCatalog.TravelPassLayer : LifeSafetyCatalog.TravelFailLayer;
-                        cpPl.ColorIndex = cpOk ? (short)4 : (short)1;
-                        space.AppendEntity(cpPl); tr.AddNewlyCreatedDBObject(cpPl, true);
-                        LifeSafetyCatalog.AttachXData(tr, db, cpPl, "COMMON_PATH", "COMMON PATH", $"CP: {sol.MaxCommonPathM:0.00}m", sol.MaxCommonPathM, maxCommonM);
-                    }
-
                     if (sol.MaxDeadEndM > 0.2 && sol.DeadEndPoints.Count >= 2)
                     {
                         bool deOk = sol.MaxDeadEndM <= maxDeadEndM + 0.05;
+                        short deCol = deOk ? (short)6 : (short)1;
                         var dePl = new DbPolyline(sol.DeadEndPoints.Count);
                         for (int k = 0; k < sol.DeadEndPoints.Count; k++)
-                            dePl.AddVertexAt(k, new Point2d(sol.DeadEndPoints[k].X, sol.DeadEndPoints[k].Y), 0, 32.0, 32.0);
+                            dePl.AddVertexAt(k, new Point2d(sol.DeadEndPoints[k].X, sol.DeadEndPoints[k].Y), 0, 36.0, 36.0);
                         dePl.Layer = deOk ? LifeSafetyCatalog.TravelPassLayer : LifeSafetyCatalog.TravelFailLayer;
-                        dePl.ColorIndex = deOk ? (short)6 : (short)1;
+                        dePl.ColorIndex = deCol;
                         space.AppendEntity(dePl); tr.AddNewlyCreatedDBObject(dePl, true);
                         LifeSafetyCatalog.AttachXData(tr, db, dePl, "DEAD_END", "DEAD-END", $"DE: {sol.MaxDeadEndM:0.00}m", sol.MaxDeadEndM, maxDeadEndM);
+                        LifeSafetyCommands.PlaceBoxedInlineTravelLabel(
+                            tr, space, sol.DeadEndPoints[0], sol.DeadEndPoints[sol.DeadEndPoints.Count - 1],
+                            $"DE= {sol.MaxDeadEndM:0.00} M", 85.0, deCol);
                     }
                 }
 

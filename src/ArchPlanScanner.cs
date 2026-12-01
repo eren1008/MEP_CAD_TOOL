@@ -130,7 +130,7 @@ namespace HvacDuctPlugin
     }
 
     /// <summary>
-    /// قارئ المخطط المعماري الذكي (v9.5):
+    /// قارئ المخطط المعماري الذكي (v9.6):
     /// يستخرج الغرف والطرقة والسلالم والأبواب من الخطوط المفككة أو البلوكات ويلصق الحدود بدقة ملليمترية على الجدران الداخلية!
     /// </summary>
     public static class ArchPlanScanner
@@ -1487,8 +1487,8 @@ namespace HvacDuctPlugin
         }
 
         /// <summary>
-        /// يلصق كل ضلع من المضلع (CCW) على الوجه الداخلي (Inner Face) لأقرب جدار معماري موازٍ له،
-        /// ويمنع القفز عبر سماكة الجدار (200مم) إلى الوجه الخارجي أو الالتصاق بخطوط الفرش الداخلية
+        /// يلصق كل ضلع من المضلع (CCW) بأي زاوية كانت (0° أو 30° أو 45° أو 60° أو مبنى مختلط الزوايا)
+        /// على الوجه الداخلي (Inner Face) لأقرب جدار معماري موازٍ له بدقة ملليمترية!
         /// </summary>
         private static List<Point2d> SnapPolygonEdgesToInnerWalls(
             List<Point2d> poly, List<Seg2D> wallSegs, double maxOutwardSnapMm)
@@ -1496,7 +1496,11 @@ namespace HvacDuctPlugin
             if (poly == null || poly.Count < 3 || wallSegs == null || wallSegs.Count == 0)
                 return poly;
 
-            // 1. دمج الأضلاع القصيرة جداً (< 115مم)
+            // تصفية خطوط التهشير المفككة القصيرة جداً داخل الجدران (< 240مم) للاعتماد على خطوط الجدران الحقيقية
+            var structuralWalls = wallSegs.Where(w => w.Length >= 240.0).ToList();
+            if (structuralWalls.Count < 4) structuralWalls = wallSegs;
+
+            // 1. دمج الأضلاع القصيرة جداً (< 120مم)
             var cleaned = new List<Point2d>(poly);
             for (int pass = 0; pass < 2; pass++)
             {
@@ -1507,7 +1511,7 @@ namespace HvacDuctPlugin
                 {
                     Point2d p = cleaned[i];
                     Point2d nxt = cleaned[(i + 1) % n0];
-                    if (p.GetDistanceTo(nxt) < 115.0 && n0 - nextPass.Count > 4)
+                    if (p.GetDistanceTo(nxt) < 120.0 && n0 - nextPass.Count > 4)
                         continue;
                     nextPass.Add(p);
                 }
@@ -1525,15 +1529,16 @@ namespace HvacDuctPlugin
                 Point2d b = cleaned[(i + 1) % n];
                 double dx = b.X - a.X, dy = b.Y - a.Y;
                 double L = Math.Sqrt(dx * dx + dy * dy);
-                if (L < 20.0) continue;
+                if (L < 25.0) continue;
                 double ux = dx / L, uy = dy / L;
 
-                if (Math.Abs(uy) < 0.13)
+                // تقويم طفيف للأضلاع شبه الأفقية أو شبه الرأسية (ضمن 3.5 درجات)
+                if (Math.Abs(uy) < 0.06)
                 {
                     ux = ux >= 0.0 ? 1.0 : -1.0;
                     uy = 0.0;
                 }
-                else if (Math.Abs(ux) < 0.13)
+                else if (Math.Abs(ux) < 0.06)
                 {
                     ux = 0.0;
                     uy = uy >= 0.0 ? 1.0 : -1.0;
@@ -1545,37 +1550,49 @@ namespace HvacDuctPlugin
 
                 Point2d mid = new Point2d((a.X + b.X) * 0.5, (a.Y + b.Y) * 0.5);
                 Point2d bestProjPt = mid;
+                double bestUx = ux, bestUy = uy;
                 double bestScore = double.MaxValue;
 
-                foreach (var ws in wallSegs)
+                foreach (var ws in structuralWalls)
                 {
-                    if (ws.Length < 120.0) continue;
+                    if (ws.Length < 140.0) continue;
                     double wux = (ws.B.X - ws.A.X) / ws.Length;
                     double wuy = (ws.B.Y - ws.A.Y) / ws.Length;
-                    if (Math.Abs(ux * wuy - uy * wux) > 0.08) continue;
+                    if (ux * wux + uy * wuy < 0.0)
+                    {
+                        wux = -wux;
+                        wuy = -wuy;
+                    }
+
+                    // التوازي ضمن ~8 درجات لأي زاوية (0°, 30°, 45°, 60°, إلخ)
+                    if (Math.Abs(ux * wuy - uy * wux) > 0.14) continue;
 
                     double tA = (a.X - ws.A.X) * wux + (a.Y - ws.A.Y) * wuy;
                     double tB = (b.X - ws.A.X) * wux + (b.Y - ws.A.Y) * wuy;
-                    double tMin = Math.Min(tA, tB), tMax = Math.Max(tA, tB);
-                    double overlap = Math.Min(ws.Length, tMax) - Math.Max(0.0, tMin);
-                    if (overlap < Math.Min(160.0, L * 0.28)) continue;
+                    double wT1 = 0.0;
+                    double wT2 = (ws.B.X - ws.A.X) * wux + (ws.B.Y - ws.A.Y) * wuy;
+                    if (wT1 > wT2) { double tmp = wT1; wT1 = wT2; wT2 = tmp; }
+
+                    double overlap = Math.Min(wT2, Math.Max(tA, tB)) - Math.Max(wT1, Math.Min(tA, tB));
+                    if (overlap < Math.Min(150.0, L * 0.25)) continue;
 
                     // المسافة الموقّعة باتجاه الخارج (+ = نحو الجدار، - = داخل الغرفة)
                     double signedOut = (ws.A.X - mid.X) * outNx + (ws.A.Y - mid.Y) * outNy;
-                    if (signedOut < -45.0 || signedOut > maxOutwardSnapMm) continue;
+                    if (signedOut < -55.0 || signedOut > maxOutwardSnapMm) continue;
 
-                    // الوجه الداخلي للجدار يقع عادةً على بُعد ~25-65مم خارج حدود الشبكة، بينما الوجه الخارجي على بُعد ~235مم
-                    double layerPenalty = ws.IsWallLayer ? 0.0 : 165.0;
+                    double layerPenalty = ws.IsWallLayer ? 0.0 : 155.0;
                     double score = Math.Abs(signedOut - 35.0) + layerPenalty;
                     if (score < bestScore)
                     {
                         bestScore = score;
                         double tMid = (mid.X - ws.A.X) * wux + (mid.Y - ws.A.Y) * wuy;
                         bestProjPt = new Point2d(ws.A.X + tMid * wux, ws.A.Y + tMid * wuy);
+                        bestUx = wux;
+                        bestUy = wuy;
                     }
                 }
 
-                edgeLines.Add((bestProjPt, ux, uy, a));
+                edgeLines.Add((bestProjPt, bestUx, bestUy, a));
             }
 
             int m = edgeLines.Count;
@@ -1587,7 +1604,7 @@ namespace HvacDuctPlugin
                 var prev = edgeLines[(i - 1 + m) % m];
                 var curr = edgeLines[i];
                 double det = prev.Ux * curr.Uy - prev.Uy * curr.Ux;
-                if (Math.Abs(det) < 1e-4)
+                if (Math.Abs(det) < 1e-3)
                 {
                     snapped.Add(curr.OrigStart);
                 }
@@ -1597,7 +1614,7 @@ namespace HvacDuctPlugin
                     double ry = curr.ProjPt.Y - prev.ProjPt.Y;
                     double t = (rx * curr.Uy - ry * curr.Ux) / det;
                     Point2d inter = new Point2d(prev.ProjPt.X + t * prev.Ux, prev.ProjPt.Y + t * prev.Uy);
-                    snapped.Add(inter.GetDistanceTo(curr.OrigStart) <= 650.0 ? inter : curr.OrigStart);
+                    snapped.Add(inter.GetDistanceTo(curr.OrigStart) <= 720.0 ? inter : curr.OrigStart);
                 }
             }
 
@@ -1612,7 +1629,7 @@ namespace HvacDuctPlugin
                 Vector2d v1 = curr - prev;
                 Vector2d v2 = nxt - curr;
                 if (v1.Length > 10.0 && v2.Length > 10.0 &&
-                    Math.Abs((v1.X * v2.Y - v1.Y * v2.X) / (v1.Length * v2.Length)) < 0.02)
+                    Math.Abs((v1.X * v2.Y - v1.Y * v2.X) / (v1.Length * v2.Length)) < 0.025)
                     continue;
                 finalPts.Add(curr);
             }
@@ -1794,7 +1811,7 @@ namespace HvacDuctPlugin
                     if (d > farDist) { farDist = d; farIdx = i; }
                 }
 
-                double eps = cell * 0.65;
+                double eps = cell * 1.18;
                 var seq1 = pts.GetRange(0, farIdx + 1);
                 var seq2 = pts.GetRange(farIdx, pts.Count - farIdx);
                 seq2.Add(p0);
@@ -2457,7 +2474,7 @@ namespace HvacDuctPlugin
 
         public ArchPlanScanPreviewDialog(ArchPlanScanResult scan)
         {
-            Title = "Smart Arch Plan Scanner — Wall-Snapped Rooms, Corridors, Stairs & Doors (v9.5)";
+            Title = "Smart Arch Plan Scanner — Wall-Snapped Rooms, Corridors, Stairs & Doors (v9.6)";
             Width = 560;
             SizeToContent = SizeToContent.Height;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
