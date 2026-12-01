@@ -2120,12 +2120,12 @@ namespace HvacDuctPlugin
                 if (dlg.GenFireWalls)
                 {
                     foreach (var st in stairs)
-                        DrawFireRatedLoop(tr, db, space, st.Poly, dlg.IsHighRise ? FireWallRating.TwoHour : FireWallRating.OneHour, st.Name);
+                        DrawFireRatedLoop(tr, db, space, st.Poly, dlg.IsHighRise ? FireWallRating.Hour2 : FireWallRating.Hour1, st.Name);
 
                     foreach (var pr in scan.ProtectedRooms.Where(p => p.Kind != ArchSpaceKind.ExitStair))
                     {
                         FireWallRating rat = (pr.Kind == ArchSpaceKind.ElectricalRoom || pr.Kind == ArchSpaceKind.FirePumpRoom || pr.Kind == ArchSpaceKind.ElevatorShaft)
-                            ? FireWallRating.TwoHour : FireWallRating.OneHour;
+                            ? FireWallRating.Hour2 : FireWallRating.Hour1;
                         DrawFireRatedLoop(tr, db, space, pr.Polygon, rat, pr.CleanTitle);
                     }
                 }

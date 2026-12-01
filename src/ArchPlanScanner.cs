@@ -1014,7 +1014,7 @@ namespace HvacDuctPlugin
         private static List<Point2d> TraceOuterContourCcw(
             List<(int R, int C)> compCells, double minX, double minY, double cell, double expandMm)
         {
-            var cellSet = new HashSet<long>(compCells.Count);
+            var cellSet = new HashSet<long>();
             foreach (var p in compCells)
                 cellSet.Add(((long)p.R << 32) | (uint)p.C);
 
@@ -2357,4 +2357,5 @@ namespace HvacDuctPlugin
             return simp;
         }
     }
-}
+}
+
