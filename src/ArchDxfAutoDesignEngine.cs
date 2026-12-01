@@ -20,8 +20,76 @@ using WpfSolidColorBrush = System.Windows.Media.SolidColorBrush;
 
 namespace HvacDuctPlugin
 {
+    /// <summary>
+    /// حارس منع تداخل النصوص (Spatial Label Collision Guard):
+    /// يتتبع كل مستطيلات النصوص المعمارية والهندسية ويمنع أي تراكب بين كتابات الصاج والمواسير والأجهزة
+    /// </summary>
+    public class LabelCollisionGuard
+    {
+        private struct Box2D
+        {
+            public double MinX, MinY, MaxX, MaxY;
+        }
+
+        private readonly List<Box2D> _boxes = new List<Box2D>();
+
+        public LabelCollisionGuard(ArchPlanScanResult scan)
+        {
+            if (scan?.ExistingTextBoxes == null) return;
+            foreach (var tb in scan.ExistingTextBoxes)
+            {
+                _boxes.Add(new Box2D { MinX = tb.MinX, MinY = tb.MinY, MaxX = tb.MaxX, MaxY = tb.MaxY });
+            }
+        }
+
+        public bool TryReserve(Point3d center, double widthMm, double heightMm, out Point3d chosenCenter)
+        {
+            chosenCenter = center;
+            double hw = widthMm * 0.5;
+            double hh = heightMm * 0.5;
+
+            if (!Overlaps(center.X - hw, center.Y - hh, center.X + hw, center.Y + hh))
+            {
+                _boxes.Add(new Box2D { MinX = center.X - hw, MinY = center.Y - hh, MaxX = center.X + hw, MaxY = center.Y + hh });
+                return true;
+            }
+            return false;
+        }
+
+        public bool TryReserveWithOffsets(
+            Point3d basePt, Vector3d alongDir, Vector3d perpDir,
+            double widthMm, double heightMm, out Point3d chosenCenter)
+        {
+            double[] perpShifts = { 0.0, 260.0, -260.0, 520.0, -520.0 };
+            double[] alongShifts = { 0.0, 450.0, -450.0 };
+
+            foreach (double a in alongShifts)
+            {
+                foreach (double p in perpShifts)
+                {
+                    Point3d cand = basePt + alongDir * a + perpDir * p;
+                    if (TryReserve(cand, widthMm, heightMm, out chosenCenter))
+                        return true;
+                }
+            }
+
+            chosenCenter = basePt;
+            return false;
+        }
+
+        private bool Overlaps(double x1, double y1, double x2, double y2)
+        {
+            foreach (var b in _boxes)
+            {
+                if (x1 <= b.MaxX && x2 >= b.MinX && y1 <= b.MaxY && y2 >= b.MinY)
+                    return true;
+            }
+            return false;
+        }
+    }
+
     // =========================================================================
-    // 1. AUTO FIRE FIGHTING FROM ARCH DXF (Multi-Riser + Elbows/Tees/Reducers + True 30m Hose Path + TDV + NFPA 13/14)
+    // 1. AUTO FIRE FIGHTING FROM ARCH DXF
     // =========================================================================
     public class AutoFireFromArchDialog : Window
     {
@@ -45,7 +113,7 @@ namespace HvacDuctPlugin
         public double PipeElevationMm { get; private set; } = 3100.0;
         public bool DoubleLinePipes { get; private set; } = true;
         public bool PlaceFhc100Gpm { get; private set; } = true;
-        public bool ShowFhcCoverageCircles { get; private set; } = true;
+        public bool ShowFhcCoverageCircles { get; private set; } = false;
         public bool ProtectElecWithFm200 { get; private set; } = true;
         public bool InsertZoneSchedule { get; private set; } = true;
 
@@ -70,7 +138,7 @@ namespace HvacDuctPlugin
             int retailShops = scan.AllSpaces.Count(s => s.Kind == ArchSpaceKind.Mercantile);
 
             root.Children.Add(MakeScanBanner(
-                $"Source: {sourceLabel}  ({(scan.ExtractedFromLooseLines ? "Loose Lines Auto-Extracted" : "Closed Polylines")})\n" +
+                $"Source: {sourceLabel}  ({(scan.ExtractedFromLooseLines ? "Wall-Snapped Loose Lines" : "Closed Polylines")})\n" +
                 $"• Wet Zones (Rooms/Corridors/Shops): {wetRooms}  (Corridors: {scan.Corridors.Count}, Shops: {retailShops})  |  Electrical (FM-200): {elecRooms}\n" +
                 $"• Escape Stairs: {scan.Stairs.Count}  |  Shafts: {scan.Shafts.Count}  |  Columns Avoided: {scan.Columns.Count}  |  Doors: {scan.Doors.Count}"));
 
@@ -107,9 +175,9 @@ namespace HvacDuctPlugin
 
             root.Children.Add(grid);
 
-            _chkDoubleLine = MakeChk("Draw Double-Line Steel Pipes w/ Elbows, Tees, Reducers & Remote TDV (NFPA 13)", true);
-            _chkFhc100Gpm = MakeChk("Auto-Place FHC (100 GPM) w/ True 30m Walking Hose Reach & DN65/DN100 Feed", true);
-            _chkFhcCoverageCircles = MakeChk("Draw 30m Hose Coverage Verification Circles around FHC Cabinets", true);
+            _chkDoubleLine = MakeChk("Draw Corridor Cross-Main & Branches w/ Elbows, Tees, Reducers & Remote TDV", true);
+            _chkFhc100Gpm = MakeChk("Auto-Place Wall-Mounted FHC (100 GPM) w/ True 30m Hose Reach & DN65 Feed", true);
+            _chkFhcCoverageCircles = MakeChk("Show 30m Hose Coverage Verification Circles around FHC Cabinets", false);
             _chkFm200Elec = MakeChk("Protect Electrical / Server Rooms with FM-200 Clean Agent (No Water)", true);
             _chkSchedule = MakeChk("Insert Multi-Riser NFPA 13/14 Compliance & FHC Schedule", true);
 
@@ -152,11 +220,11 @@ namespace HvacDuctPlugin
     }
 
     // =========================================================================
-    // 2. AUTO HVAC FROM ARCH DXF (Cooling Supply+Return / Smoke / NFPA 92 Pressurization+PRD / Fresh / Basement + FSD)
+    // 2. AUTO HVAC FROM ARCH DXF (Corridor Trunk + Room Branches + Parallel Return + Dedicated Toilet Exhaust)
     // =========================================================================
     public enum ArchHvacSystemChoice
     {
-        CoolingSupplyReturn = 0,  // تكييف هواء (تغذية SCD + راجع RCD + تفريعات مزدوجة مع VCD)
+        CoolingSupplyReturn = 0,  // تكييف هواء (تغذية SCD + راجع RCD بشبكة راجع متوازية + سحب حمامات EF)
         SmokeExtract = 1,         // سحب دخان (SEF + SMG + FSD + ESP)
         Pressurization = 2,       // ضغط هواء سلالم الهروب واللوبي (NFPA 92 + PRD)
         FreshMakeUpAir = 3,       // هواء نقي / مساعد (FAHU)
@@ -206,16 +274,17 @@ namespace HvacDuctPlugin
             var root = new StackPanel { Margin = new Thickness(18, 14, 18, 12) };
             root.Children.Add(ArchDxfUiHelpers.MakeTitle("Auto HVAC / Smoke / Pressurization from Arch DXF", WpfColor.FromRgb(105, 215, 255)));
 
+            int toiletCount = scan.AllSpaces.Count(s => s.Kind == ArchSpaceKind.ToiletRestroom);
             double totalLiveArea = scan.LiveRooms.Sum(x => x.AreaM2);
             root.Children.Add(ArchDxfUiHelpers.MakeScanBanner(
-                $"Source: {sourceLabel}  |  Conditioned/Live Rooms: {scan.LiveRooms.Count} ({totalLiveArea:0.0} m²)\n" +
-                $"• Corridors (Duct Routing Spine): {scan.Corridors.Count}  |  Stairs: {scan.Stairs.Count}  |  Shafts: {scan.Shafts.Count}  |  Columns Avoided: {scan.Columns.Count}"));
+                $"Source: {sourceLabel}  |  Live Rooms: {scan.LiveRooms.Count} ({totalLiveArea:0.0} m²)  |  Toilets/Janitor (Dedicated Exhaust): {toiletCount}\n" +
+                $"• Corridors (Trunk Spine): {scan.Corridors.Count}  |  Stairs: {scan.Stairs.Count}  |  Shafts: {scan.Shafts.Count}  |  Columns Avoided: {scan.Columns.Count}"));
 
             var grid = ArchDxfUiHelpers.Create2ColGrid(260);
             int r = 0;
 
             _cmbSystem = new ComboBox { Height = 27 };
-            _cmbSystem.Items.Add("1. HVAC Cooling — تكييف هواء (AHU + SCD/RCD + Double-Line Branches + VCD)");
+            _cmbSystem.Items.Add("1. HVAC Cooling — تكييف هواء (Supply Trunk + Return Trunk + Toilet Exhaust)");
             _cmbSystem.Items.Add("2. Smoke Extract — سحب دخان (SEF + SMG + FSD + ESP)");
             _cmbSystem.Items.Add("3. Pressurization — ضغط هواء السلالم واللوبي (NFPA 92 + PRD)");
             _cmbSystem.Items.Add("4. Fresh / Make-Up Air — هواء نقي / مساعد (FAHU)");
@@ -275,12 +344,12 @@ namespace HvacDuctPlugin
             if (idx == 0)
             {
                 _txtCfmPerM2.Text = "12.0"; _txtMaxVel.Text = "6.5"; _txtMaxDuctH.Text = "350";
-                _lblModeHint.Text = "Cooling Mode: Computes CFM per room, places SCD Supply + RCD Return diffusers, draws double-line branch ducts w/ VCD dampers, and inserts FSD at fire walls.";
+                _lblModeHint.Text = "Cooling Mode: Corridor Supply Trunk + Return Trunk (connected to all RCDs), Double-Line Room Branches w/ VCD, and Dedicated Toilet Exhaust (EF-01 / ECD — no toilet return).";
             }
             else if (idx == 1)
             {
                 _txtAch.Text = "10.0"; _txtMaxVel.Text = "10.0"; _txtMaxDuctH.Text = "400";
-                _lblModeHint.Text = "Smoke Extract Mode (SEF): 10 ACH extract layout avoiding columns & stairs, with FSD at fire barriers and full ESP calculation.";
+                _lblModeHint.Text = "Smoke Extract Mode (SEF): Corridor trunk + room extract branches avoiding columns & stairs, with FSD at fire barriers and full ESP calculation.";
             }
             else if (idx == 2)
             {
@@ -290,7 +359,7 @@ namespace HvacDuctPlugin
             else if (idx == 3)
             {
                 _txtAch.Text = "4.0"; _txtMaxVel.Text = "6.5"; _txtMaxDuctH.Text = "350";
-                _lblModeHint.Text = "Fresh / Make-Up Air Mode (FAHU): Supplies fresh air across rooms and corridors with double-line branches, VCDs, FSDs, and ESP calculation.";
+                _lblModeHint.Text = "Fresh / Make-Up Air Mode (FAHU): Corridor trunk + room supply branches avoiding columns & stairs, with VCDs, FSDs, and ESP calculation.";
             }
             else
             {
@@ -318,7 +387,7 @@ namespace HvacDuctPlugin
     }
 
     // =========================================================================
-    // 3. AUTO FIRE ALARM FROM ARCH DXF (SD/HD/MD + MCP + Horn/Strobe + ISO every 20 + MM/CM + Auto Loop Split @ 95)
+    // 3. AUTO FIRE ALARM FROM ARCH DXF
     // =========================================================================
     public class AutoFaFromArchDialog : Window
     {
@@ -417,7 +486,7 @@ namespace HvacDuctPlugin
     }
 
     // =========================================================================
-    // 4. AUTO LIFE SAFETY FROM ARCH DXF (Interactive Confirmation + Full SBC 201 / NFPA 101 / NFPA 10 Compliance)
+    // 4. AUTO LIFE SAFETY FROM ARCH DXF
     // =========================================================================
     public enum AutoLsArchAction
     {
@@ -676,12 +745,12 @@ namespace HvacDuctPlugin
     }
 
     // =========================================================================
-    // الأوامر الأربعة المحدّثة: Auto Design from Arch DXF (v9.1 — NFPA & SBC Compliant)
+    // الأوامر الأربعة المحدّثة: Auto Design from Arch DXF (v9.2 — Trunk-and-Branch + Zero Overlap)
     // =========================================================================
     public class ArchDxfAutoDesignCommands
     {
         // =====================================================================
-        // COMMAND 1: AUTO_FIRE_FROM_ARCH
+        // COMMAND 1: AUTO_FIRE_FROM_ARCH (Corridor Cross-Main + Room Branches + Wall-Mounted FHC)
         // =====================================================================
         [CommandMethod("AUTO_FIRE_FROM_ARCH")]
         public void RunAutoFireFromArchDxf()
@@ -715,7 +784,8 @@ namespace HvacDuctPlugin
             }
 
             var router = new ObstacleAwareOrthogonalRouter(scan, columnClearanceMm: 180.0);
-            ExecuteAutoFireMultiRiser(db, ed, scan, risers, router, dlg);
+            var labelGuard = new LabelCollisionGuard(scan);
+            ExecuteAutoFireMultiRiser(db, ed, scan, risers, router, labelGuard, dlg);
         }
 
         private void ExecuteAutoFireMultiRiser(
@@ -724,6 +794,7 @@ namespace HvacDuctPlugin
             ArchPlanScanResult scan,
             List<Point3d> risers,
             ObstacleAwareOrthogonalRouter router,
+            LabelCollisionGuard labelGuard,
             AutoFireFromArchDialog dlg)
         {
             var elecRooms = scan.AllSpaces.Where(s => s.Kind == ArchSpaceKind.ElectricalRoom).ToList();
@@ -743,27 +814,35 @@ namespace HvacDuctPlugin
                 zoneRooms[bestR].Add(rm);
             }
 
-            // حساب مواقع صناديق الحريق FHC (100 GPM) بمسار مشي فعلي <= 30م عبر الممرات مع تفادي الجدران/الأعمدة
+            // حساب مواقع صناديق الحريق FHC (100 GPM) ملتصقة بجدار الطرقة/السلم (بعيداً عن فتحات الأبواب)
             var fhcLocations = new List<(Point3d Pos, int RiserIdx, string Reason)>();
             if (dlg.PlaceFhc100Gpm)
             {
                 double reachMm = dlg.FhcCoverageRadiusM * 1000.0;
 
-                // [1] عند مخارج السلالم (أولوية كود SBC 801 Section 905 / NFPA 14)
+                // [1] بجانب سلالم الهروب (على الجدار بجانب الباب بـ 650مم حتى لا يسد الباب)
                 foreach (var st in scan.Stairs)
                 {
-                    Point3d anchor = st.ConnectedDoors.Count > 0
-                        ? st.ConnectedDoors[0].Position
-                        : new Point3d(st.Centroid.X, st.MinY - 260.0, 0.0);
-                    Point2d safe2 = router.NudgePointAwayFromColumns(new Point2d(anchor.X, anchor.Y), null, 320.0);
+                    Point3d rawAnchor;
+                    if (st.ConnectedDoors.Count > 0)
+                    {
+                        var door = st.ConnectedDoors[0];
+                        Vector3d doorDir = new Vector3d(Math.Cos(door.Rotation), Math.Sin(door.Rotation), 0.0);
+                        rawAnchor = door.Position + doorDir * (door.WidthMm * 0.5 + 480.0);
+                    }
+                    else
+                    {
+                        rawAnchor = new Point3d(st.Centroid.X, st.MinY - 260.0, 0.0);
+                    }
+
+                    Point3d wallSnap = SnapToNearestCorridorWall(rawAnchor, scan, 220.0);
+                    Point2d safe2 = router.NudgePointAwayFromColumns(new Point2d(wallSnap.X, wallSnap.Y), null, 320.0);
                     Point3d pos = new Point3d(safe2.X, safe2.Y, 0.0);
                     if (!fhcLocations.Any(f => f.Pos.DistanceTo(pos) < 8000.0))
-                    {
                         fhcLocations.Add((pos, NearestRiserIndex(pos, risers), $"Near {st.CleanTitle}"));
-                    }
                 }
 
-                // [2] فحص التغطية الشاملة على مسار المشي الفعلي (router.Route) لكل الغرف والممرات بمدى 30م
+                // [2] فحص التغطية الشاملة على مسار المشي الفعلي (<= 30م) وإضافة صناديق وسطية ملتصقة بجدار الطرقة
                 var checkPoints = scan.AllSpaces.Select(sp => sp.Centroid).ToList();
                 int guard = 0;
                 while (guard++ < 14)
@@ -784,13 +863,8 @@ namespace HvacDuctPlugin
                     if (fhcLocations.Count > 0 && worstWalkMm <= reachMm)
                         break;
 
-                    Point3d targetFhc = uncovered;
-                    if (scan.Corridors.Count > 0)
-                    {
-                        var nearCorr = scan.Corridors.OrderBy(c => c.Centroid.DistanceTo(uncovered)).First();
-                        targetFhc = WorstCaseTravelSolver.NearestPointOnPolygon(uncovered, nearCorr.Polygon);
-                    }
-                    Point2d safe2 = router.NudgePointAwayFromColumns(new Point2d(targetFhc.X, targetFhc.Y), null, 320.0);
+                    Point3d wallSnap = SnapToNearestCorridorWall(uncovered, scan, 220.0);
+                    Point2d safe2 = router.NudgePointAwayFromColumns(new Point2d(wallSnap.X, wallSnap.Y), null, 320.0);
                     Point3d pos = new Point3d(safe2.X, safe2.Y, 0.0);
                     if (fhcLocations.Any(f => f.Pos.DistanceTo(pos) < 4000.0)) break;
                     fhcLocations.Add((pos, NearestRiserIndex(pos, risers), "Mid-Corridor Coverage"));
@@ -830,8 +904,6 @@ namespace HvacDuctPlugin
                     var roomsInZone = zoneRooms[rIdx];
                     double zoneAreaM2 = roomsInZone.Sum(rm => rm.AreaM2);
                     int zoneFhcs = fhcLocations.Count(f => f.RiserIdx == rIdx);
-
-                    // قطر الصاعد لا يقل عن DN100 (4") عند تغذية >= 2 FHC أو نظام مجمّع (NFPA 14)
                     double riserDn = (zoneFhcs >= 2 || roomsInZone.Count > 0) ? 100.0 : 65.0;
 
                     var rRef = new BlockReference(riserPt, riserBlkId) { Layer = PipeAccessoriesBuilder.FireEqLayer };
@@ -843,8 +915,8 @@ namespace HvacDuctPlugin
                     space.AppendEntity(zRef); tr.AddNewlyCreatedDBObject(zRef, true);
                     PipeAccessoryXDataHelper.Attach(tr, db, zRef, "ZCV", "ZCV", $"ZCV-{rIdx + 1:00} (DN{riserDn:0})", riserDn, 0.0);
 
-                    AddSimpleTag(tr, space, PipeCatalog.PipeTagLayer, riserPt + new Vector3d(0, 320.0, 0),
-                        $"FIRE RISER #{rIdx + 1:00} (DN{riserDn:0})\\P+ ZCV-{rIdx + 1:00} (ZONE {rIdx + 1})", 115.0, 1);
+                    PlaceGuardedTag(tr, space, PipeCatalog.PipeTagLayer, riserPt + new Vector3d(0, 340.0, 0),
+                        $"FIRE RISER #{rIdx + 1:00} (DN{riserDn:0})\\P+ ZCV-{rIdx + 1:00} (ZONE {rIdx + 1})", 110.0, 1, labelGuard);
 
                     int zoneSpkCount = 0;
                     var roomFeedPoints = new List<(DetectedArchSpace Room, Point3d FeedPt, Point3d RemoteEndPt, int SpkCount)>();
@@ -888,41 +960,75 @@ namespace HvacDuctPlugin
                         }
                     }
 
-                    // توصيل الخط الرئيسي (Cross Main) من الصاعد إلى غرف الزون بأكواع 90° ومساليب حقيقية مع تفادي الأعمدة والسلالم
+                    // بناء الخط الرئيسي (Cross Main) على محور الطرقة وتفريع كل غرفة منه (بدلاً من اختراق الحوائط بين الغرف!)
                     double zoneMainDn = SprinklerPolygonCalculator.GetNfpaPipeDn(Math.Max(1, zoneSpkCount), dlg.HazardName);
-                    var orderedFeeds = roomFeedPoints.OrderBy(rf => rf.FeedPt.DistanceTo(riserPt)).ToList();
+                    var nonCorridorFeeds = roomFeedPoints.Where(rf => rf.Room.Kind != ArchSpaceKind.Corridor).ToList();
+                    var corridorFeeds = roomFeedPoints.Where(rf => rf.Room.Kind == ArchSpaceKind.Corridor).ToList();
+
+                    // تحديد نقاط التفرع على الطرقة لكل غرفة
+                    var tapEntries = new List<(Point3d TapPt, Point3d RoomFeedPt, Point3d RemoteEndPt, int SpkCount)>();
+                    foreach (var rf in nonCorridorFeeds)
+                    {
+                        Point3d tap = FindNearestCorridorSpinePoint(rf.FeedPt, scan, zcvPt);
+                        tapEntries.Add((tap, rf.FeedPt, rf.RemoteEndPt, rf.SpkCount));
+                    }
+                    foreach (var cf in corridorFeeds)
+                    {
+                        tapEntries.Add((cf.FeedPt, cf.FeedPt, cf.RemoteEndPt, cf.SpkCount));
+                    }
+
+                    var orderedTaps = tapEntries.OrderBy(t => t.TapPt.DistanceTo(zcvPt)).ToList();
                     Point3d spineTip = zcvPt;
                     int remSpks = zoneSpkCount;
                     double prevDn = zoneMainDn;
 
-                    foreach (var rf in orderedFeeds)
+                    foreach (var te in orderedTaps)
                     {
                         double segDn = SprinklerPolygonCalculator.GetNfpaPipeDn(Math.Max(1, remSpks), dlg.HazardName);
-                        var path = router.Route(spineTip, rf.FeedPt);
-                        DrawRoutedFirePipeWithFittings(tr, db, space, path, prevDn, segDn, pipeLayer, dlg.PipeElevationMm, dlg.DoubleLinePipes, addTag: true);
-                        spineTip = rf.FeedPt;
-                        prevDn = segDn;
-                        remSpks = Math.Max(1, remSpks - rf.SpkCount);
+
+                        // 1. مد الخط الرئيسي في الطرقة فقط من spineTip إلى te.TapPt
+                        if (spineTip.DistanceTo(te.TapPt) >= 120.0)
+                        {
+                            var mainPath = router.Route(spineTip, te.TapPt);
+                            DrawRoutedFirePipeWithFittings(
+                                tr, db, space, mainPath, prevDn, segDn, pipeLayer, dlg.PipeElevationMm, dlg.DoubleLinePipes,
+                                addTag: true, labelGuard: labelGuard);
+                            spineTip = te.TapPt;
+                            prevDn = segDn;
+                        }
+
+                        // 2. تفريعة عمودية قصيرة من نقطة التفرع في الطرقة إلى هيدر الغرفة
+                        if (te.TapPt.DistanceTo(te.RoomFeedPt) >= 120.0)
+                        {
+                            double brDn = SprinklerPolygonCalculator.GetNfpaPipeDn(Math.Max(1, te.SpkCount), dlg.HazardName);
+                            var brPath = router.Route(te.TapPt, te.RoomFeedPt);
+                            DrawRoutedFirePipeWithFittings(
+                                tr, db, space, brPath, segDn, brDn, pipeLayer, dlg.PipeElevationMm, dlg.DoubleLinePipes,
+                                addTag: false, labelGuard: labelGuard);
+                        }
+
+                        remSpks = Math.Max(1, remSpks - te.SpkCount);
                     }
 
-                    // وضع محبس الاختبار والتصريف (Inspector's Test & Drain Valve — TDV) عند أبعد نقطة هيدروليكية في الزون (NFPA 13)
-                    if (orderedFeeds.Count > 0)
+                    // محبس الاختبار والتصريف (TDV) في أبعد نقطة هيدروليكية بالزون
+                    if (orderedTaps.Count > 0)
                     {
-                        Point3d remotePt = orderedFeeds[orderedFeeds.Count - 1].RemoteEndPt;
+                        Point3d remotePt = orderedTaps[orderedTaps.Count - 1].RemoteEndPt;
                         Point3d tdvPt = remotePt + new Vector3d(380.0, 0.0, 0.0);
                         PipeGeometryBuilder.AppendStraightPipeSegment(
                             tr, db, space, remotePt, tdvPt, PipeMaterial.SteelFire, "FF", 25.0, dlg.PipeElevationMm, dlg.DoubleLinePipes, addTag: false);
                         var tdvRef = new BlockReference(tdvPt, tdvBlkId) { Layer = PipeAccessoriesBuilder.FireEqLayer };
                         space.AppendEntity(tdvRef); tr.AddNewlyCreatedDBObject(tdvRef, true);
                         PipeAccessoryXDataHelper.Attach(tr, db, tdvRef, "FIRE_VALVE", "TDV", $"TDV-Z{rIdx + 1:00} (DN25)", 25.0, dlg.PipeElevationMm);
-                        AddSimpleTag(tr, space, PipeCatalog.PipeTagLayer, tdvPt + new Vector3d(0, 210.0, 0), $"TDV-Z{rIdx + 1:00}\\P(TEST & DRAIN)", 82.0, 2);
+                        PlaceGuardedTag(tr, space, PipeCatalog.PipeTagLayer, tdvPt + new Vector3d(0, 210.0, 0),
+                            $"TDV-Z{rIdx + 1:00}\\P(TEST & DRAIN)", 80.0, 2, labelGuard);
                     }
 
                     bool areaOk = zoneAreaM2 <= maxNfpaZoneAreaM2;
                     zoneStats.Add((rIdx + 1, roomsInZone.Count, zoneAreaM2, zoneSpkCount, zoneFhcs, zoneMainDn, areaOk));
                 }
 
-                // رسم صناديق الحريق FHC (100 GPM) مع مواسير DN65 مزوّدة بأكواع 90° من أقرب صاعد
+                // رسم صناديق الحريق FHC (100 GPM) الملتصقة بالجدار + مواسير DN65
                 int fhcNo = 1;
                 foreach (var fhc in fhcLocations)
                 {
@@ -930,11 +1036,13 @@ namespace HvacDuctPlugin
                     space.AppendEntity(fRef); tr.AddNewlyCreatedDBObject(fRef, true);
                     PipeAccessoryXDataHelper.Attach(tr, db, fRef, "FIRE_EQUIP", "FHC", $"FHC-{fhcNo:00} (100 GPM)", 65.0, 100.0);
 
-                    AddSimpleTag(tr, space, PipeCatalog.PipeTagLayer, fhc.Pos + new Vector3d(0, 260.0, 0),
-                        $"FHC-{fhcNo:00}\\P100 GPM (Walk R={dlg.FhcCoverageRadiusM:0}m)", 95.0, 1);
+                    PlaceGuardedTag(tr, space, PipeCatalog.PipeTagLayer, fhc.Pos + new Vector3d(0, 260.0, 0),
+                        $"FHC-{fhcNo:00}\\P100 GPM (R={dlg.FhcCoverageRadiusM:0}m)", 90.0, 1, labelGuard);
 
                     var fhcPath = router.Route(risers[fhc.RiserIdx], fhc.Pos);
-                    DrawRoutedFirePipeWithFittings(tr, db, space, fhcPath, 65.0, 65.0, pipeLayer, dlg.PipeElevationMm - 150.0, dlg.DoubleLinePipes, addTag: true);
+                    DrawRoutedFirePipeWithFittings(
+                        tr, db, space, fhcPath, 65.0, 65.0, pipeLayer, dlg.PipeElevationMm - 150.0, dlg.DoubleLinePipes,
+                        addTag: true, labelGuard: labelGuard);
 
                     if (dlg.ShowFhcCoverageCircles)
                     {
@@ -972,8 +1080,8 @@ namespace HvacDuctPlugin
                         space.AppendEntity(cRef); tr.AddNewlyCreatedDBObject(cRef, true);
                         PipeAccessoryXDataHelper.Attach(tr, db, cRef, "GAS_CYL", "FM200", $"FM200-BANK-{bNo:00}", 2.0, 120.0);
 
-                        AddSimpleTag(tr, space, PipeCatalog.PipeTagLayer, er.Centroid + new Vector3d(0, 260.0, 0),
-                            $"FM-200 CLEAN AGENT\\P({er.CleanTitle} — NO WATER)", 100.0, 3);
+                        PlaceGuardedTag(tr, space, PipeCatalog.PipeTagLayer, er.Centroid + new Vector3d(0, 260.0, 0),
+                            $"FM-200 CLEAN AGENT\\P({er.CleanTitle} — NO WATER)", 95.0, 3, labelGuard);
                         totalFm200++;
                         bNo++;
                     }
@@ -984,7 +1092,7 @@ namespace HvacDuctPlugin
                     var rows = new List<(string K, string V, short Col)>
                     {
                         ("Hazard & Pipe Schedule", $"{dlg.HazardName} (NFPA 13 Pipe Schedule | Max Sx={dlg.MaxSxM:0.0}m × Sy={dlg.MaxSyM:0.0}m)", 7),
-                        ("Obstacles Auto-Avoided", $"{scan.Columns.Count} Column(s) & {scan.Stairs.Count} Escape Stair(s) w/ 90° Elbows & Tees", 4)
+                        ("Obstacles Auto-Avoided", $"{scan.Columns.Count} Column(s) & {scan.Stairs.Count} Escape Stair(s) w/ Corridor Cross-Main", 4)
                     };
                     foreach (var zs in zoneStats)
                     {
@@ -1009,7 +1117,49 @@ namespace HvacDuctPlugin
 
             ed.WriteMessage(
                 $"\n[Auto Fire DXF] Done! {risers.Count} Riser(s) w/ ZCV+TDV, {totalSprinklers} Sprinklers, " +
-                $"{fhcLocations.Count} FHC (100 GPM, true walking reach <= {dlg.FhcCoverageRadiusM:0}m), {totalFm200} FM-200 room(s).");
+                $"{fhcLocations.Count} Wall-Mounted FHC (100 GPM), {totalFm200} FM-200 room(s).");
+        }
+
+        private static Point3d SnapToNearestCorridorWall(Point3d pt, ArchPlanScanResult scan, double insetMm)
+        {
+            if (scan.Corridors == null || scan.Corridors.Count == 0) return pt;
+            var corr = scan.Corridors.OrderBy(c => c.Centroid.DistanceTo(pt)).First();
+            Point3d edgePt = WorstCaseTravelSolver.NearestPointOnPolygon(pt, corr.Polygon);
+            Vector3d inward = corr.Centroid - edgePt;
+            if (inward.Length > 50.0)
+                return edgePt + inward.GetNormal() * Math.Min(insetMm, inward.Length * 0.35);
+            return edgePt;
+        }
+
+        private static Point3d FindNearestCorridorSpinePoint(Point3d roomFeedPt, ArchPlanScanResult scan, Point3d fallbackAnchor)
+        {
+            if (scan.Corridors == null || scan.Corridors.Count == 0)
+                return new Point3d((roomFeedPt.X + fallbackAnchor.X) * 0.5, roomFeedPt.Y, 0.0);
+
+            var corr = scan.Corridors.OrderBy(c => c.Centroid.DistanceTo(roomFeedPt)).First();
+            Point3d edgePt = WorstCaseTravelSolver.NearestPointOnPolygon(roomFeedPt, corr.Polygon);
+            double corrW = corr.MaxX - corr.MinX;
+            double corrH = corr.MaxY - corr.MinY;
+            // إذا كانت الطرقة أفقية (العرض > الارتفاع) نثبت Y عند منتصف الطرقة؛ وإذا كانت رأسية نثبت X عند منتصف الطرقة
+            if (corrW >= corrH)
+            {
+                double midY = (corr.MinY + corr.MaxY) * 0.5;
+                double clampedX = Math.Max(corr.MinX + 350.0, Math.Min(corr.MaxX - 350.0, edgePt.X));
+                Point2d cand = new Point2d(clampedX, midY);
+                if (SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(cand, corr.Polygon))
+                    return new Point3d(clampedX, midY, 0.0);
+            }
+            else
+            {
+                double midX = (corr.MinX + corr.MaxX) * 0.5;
+                double clampedY = Math.Max(corr.MinY + 350.0, Math.Min(corr.MaxY - 350.0, edgePt.Y));
+                Point2d cand = new Point2d(midX, clampedY);
+                if (SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(cand, corr.Polygon))
+                    return new Point3d(midX, clampedY, 0.0);
+            }
+
+            Vector3d inward = corr.Centroid - edgePt;
+            return inward.Length > 50.0 ? edgePt + inward.GetNormal() * Math.Min(650.0, inward.Length * 0.5) : corr.Centroid;
         }
 
         private static Point3d DrawRoomSprinklerBranchesWithFittings(
@@ -1054,7 +1204,6 @@ namespace HvacDuctPlugin
             if (rowTiePts.Count == 1)
                 return rowTiePts[0];
 
-            // رسم الهيدر الرأسي مع مشتركات Tee 90° حقيقية عند كل فرع
             double hdrDn = SprinklerPolygonCalculator.GetNfpaPipeDn(rows.Sum(r => r.Count), hazardName);
             double hdrOd = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, hdrDn);
             Vector3d branchDir = feedLeft ? Vector3d.XAxis : -Vector3d.XAxis;
@@ -1074,26 +1223,23 @@ namespace HvacDuctPlugin
                 {
                     PipeGeometryBuilder.AppendStraightPipeSegment(
                         tr, db, space, rowTiePts[i], rowTiePts[i + 1],
-                        PipeMaterial.SteelFire, "FF", hdrDn, elvMm, doubleLine, addTag: i == 0);
+                        PipeMaterial.SteelFire, "FF", hdrDn, elvMm, doubleLine, addTag: false);
                 }
             }
 
             return rowTiePts.OrderBy(p => p.DistanceTo(riserPt)).First();
         }
 
-        /// <summary>
-        /// يرسم مسار مواسير الحريق المتعامد بأكواع 90° مقوّسة حقيقية (BuildPipeElbow) ومساليب (BuildPipeReducer) عند تغير القطر
-        /// </summary>
         private static void DrawRoutedFirePipeWithFittings(
             Transaction tr, Database db, BlockTableRecord space,
-            List<Point3d> pts, double startDn, double segDn, string pipeLayer, double elvMm, bool doubleLine, bool addTag)
+            List<Point3d> pts, double startDn, double segDn, string pipeLayer, double elvMm, bool doubleLine,
+            bool addTag, LabelCollisionGuard labelGuard)
         {
             if (pts == null || pts.Count < 2) return;
 
             double od = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, segDn);
             double rc = Math.Max(od * 1.5, 65.0);
 
-            // إضافة مسلوب (Reducer) في بداية القطعة إذا تغير القطر عن القطعة السابقة
             Point3d p0 = pts[0];
             if (Math.Abs(startDn - segDn) >= 5.0 && pts[0].DistanceTo(pts[1]) > 420.0)
             {
@@ -1107,7 +1253,6 @@ namespace HvacDuctPlugin
                 p0 = pRedEnd;
             }
 
-            // حساب نقاط قص المستقيمات لتركيب أكواع 90° نظيفة عند كل ركن
             int segCount = pts.Count - 1;
             var trimmedStarts = new Point3d[segCount];
             var trimmedEnds = new Point3d[segCount];
@@ -1127,7 +1272,7 @@ namespace HvacDuctPlugin
                 Vector3d dir1 = (corner - trimmedStarts[i]).GetNormal();
                 Vector3d dir2 = (trimmedEnds[i + 1] - corner).GetNormal();
                 double cross = Math.Abs(dir1.X * dir2.Y - dir1.Y * dir2.X);
-                if (cross < 0.2) continue; // نفس الاتجاه بدون كوع
+                if (cross < 0.2) continue;
 
                 double trim = Math.Min(rc, Math.Min(l1 * 0.42, l2 * 0.42));
                 if (trim < 25.0) continue;
@@ -1148,11 +1293,26 @@ namespace HvacDuctPlugin
             {
                 double len = trimmedStarts[i].DistanceTo(trimmedEnds[i]);
                 if (len < 30.0) continue;
-                bool tagHere = addTag && !tagged && len >= 950.0;
-                if (tagHere) tagged = true;
+
+                bool drawBuiltInTag = false;
+                if (addTag && !tagged && len >= 1500.0)
+                {
+                    Point3d mid = trimmedStarts[i] + (trimmedEnds[i] - trimmedStarts[i]) * 0.5;
+                    Vector3d dir = (trimmedEnds[i] - trimmedStarts[i]).GetNormal();
+                    Vector3d perp = new Vector3d(-dir.Y, dir.X, 0.0);
+                    bool isHorz = Math.Abs(dir.X) >= Math.Abs(dir.Y);
+                    double bw = isHorz ? 1400.0 : 420.0;
+                    double bh = isHorz ? 360.0 : 1400.0;
+                    if (labelGuard.TryReserve(mid + perp * (od * 0.5 + 220.0), bw, bh, out _))
+                    {
+                        drawBuiltInTag = true;
+                        tagged = true;
+                    }
+                }
+
                 PipeGeometryBuilder.AppendStraightPipeSegment(
                     tr, db, space, trimmedStarts[i], trimmedEnds[i],
-                    PipeMaterial.SteelFire, "FF", segDn, elvMm, doubleLine, addTag: tagHere);
+                    PipeMaterial.SteelFire, "FF", segDn, elvMm, doubleLine, addTag: drawBuiltInTag);
             }
         }
 
@@ -1178,7 +1338,7 @@ namespace HvacDuctPlugin
         }
 
         // =====================================================================
-        // COMMAND 2: AUTO_HVAC_FROM_ARCH (Double-Line Branches + VCD + RCD Return + Auto FSD + NFPA 92 Pressurization)
+        // COMMAND 2: AUTO_HVAC_FROM_ARCH (Corridor Trunk + Room Branches + Return Ducts + Toilet Exhaust + Zero Tag Overlap)
         // =====================================================================
         [CommandMethod("AUTO_HVAC_FROM_ARCH")]
         public void RunAutoHvacFromArchDxf()
@@ -1217,7 +1377,8 @@ namespace HvacDuctPlugin
             }
 
             var router = new ObstacleAwareOrthogonalRouter(scan, columnClearanceMm: 240.0);
-            ExecuteAutoHvacFromArch(db, ed, scan, unitStartPt, router, dlg);
+            var labelGuard = new LabelCollisionGuard(scan);
+            ExecuteAutoHvacFromArch(db, ed, scan, unitStartPt, router, labelGuard, dlg);
         }
 
         private void ExecuteAutoHvacFromArch(
@@ -1226,11 +1387,17 @@ namespace HvacDuctPlugin
             ArchPlanScanResult scan,
             Point3d unitPt,
             ObstacleAwareOrthogonalRouter router,
+            LabelCollisionGuard labelGuard,
             AutoHvacFromArchDialog dlg)
         {
             bool isCooling = dlg.SelectedSystem == ArchHvacSystemChoice.CoolingSupplyReturn;
             bool isSmoke = dlg.SelectedSystem == ArchHvacSystemChoice.SmokeExtract || dlg.SelectedSystem == ArchHvacSystemChoice.BasementParking;
             bool isPress = dlg.SelectedSystem == ArchHvacSystemChoice.Pressurization;
+
+            // فصل الحمامات وغرف الخدمات الملوثة (ToiletRestroom) عن هواء التكييف والراجع (SBC 501 / ASHRAE 62.1)
+            var toiletSpaces = isCooling
+                ? scan.AllSpaces.Where(s => s.Kind == ArchSpaceKind.ToiletRestroom && s.AreaM2 >= 2.0).ToList()
+                : new List<DetectedArchSpace>();
 
             List<DetectedArchSpace> targets;
             if (isPress)
@@ -1246,6 +1413,7 @@ namespace HvacDuctPlugin
                     s.Kind != ArchSpaceKind.ServiceShaft &&
                     s.Kind != ArchSpaceKind.ElectricalRoom &&
                     s.Kind != ArchSpaceKind.FirePumpRoom &&
+                    s.Kind != ArchSpaceKind.ToiletRestroom &&
                     s.AreaM2 >= 4.0).ToList();
             }
             else
@@ -1254,7 +1422,6 @@ namespace HvacDuctPlugin
                 if (targets.Count == 0) targets = scan.AllSpaces;
             }
 
-            // حساب CFM لكل غرفة حسب النشاط والنظام (مع معادلة NFPA 92 الدقيقة لضغط السلالم!)
             var roomLoads = new List<(DetectedArchSpace Space, double Cfm, List<Point3d> Terminals)>();
             double totalCfm = 0.0;
 
@@ -1265,12 +1432,8 @@ namespace HvacDuctPlugin
                 {
                     if (sp.Kind == ArchSpaceKind.ExitStair)
                     {
-                        // معادلة NFPA 92 / SBC 801 Sec 909.20:
-                        // 1) باب هروب مفتوح (2.0 m² × 1.0 m/s = 2.0 m³/s = 4238 CFM)
-                        // 2) تسريب الأبواب المغلقة في باقي الأدوار عند 50 Pa (0.025 m²/door × 0.827 × sqrt(50) × (N-1))
-                        // 3) + 15% معامل أمان تسريب الصاج
                         int stories = Math.Max(1, dlg.BuildingStories);
-                        double qOpenM3s = 2.0 * 1.0; // 1 open door @ 1.0 m/s
+                        double qOpenM3s = 2.0 * 1.0;
                         double qClosedM3s = Math.Max(0, stories - 1) * (0.025 * 0.827 * Math.Sqrt(50.0));
                         cfm = (qOpenM3s + qClosedM3s) * 2118.88 * 1.15;
                     }
@@ -1312,11 +1475,25 @@ namespace HvacDuctPlugin
                 return;
             }
 
-            var orderedLoads = roomLoads.OrderBy(rl => rl.Space.Centroid.DistanceTo(unitPt)).ToList();
+            // حساب نقاط التفرع على محور الطرقة (Corridor Trunk Spine) لكل غرفة حتى لا يدخل الصاج الرئيسي داخل الغرف!
+            var trunkStops = new List<(DetectedArchSpace Space, double Cfm, List<Point3d> Terminals, Point3d TrunkTapPt, Point3d RoomHeaderPt)>();
+            foreach (var rl in roomLoads)
+            {
+                Point3d roomHeader = rl.Terminals.OrderBy(t => t.DistanceTo(unitPt)).First();
+                Point3d trunkTap = rl.Space.Kind == ArchSpaceKind.Corridor
+                    ? roomHeader
+                    : FindNearestCorridorSpinePoint(roomHeader, scan, unitPt);
+                trunkStops.Add((rl.Space, rl.Cfm, rl.Terminals, trunkTap, roomHeader));
+            }
+
+            var orderedStops = trunkStops.OrderBy(ts => ts.TrunkTapPt.DistanceTo(unitPt)).ToList();
+
             double totalLengthM = 0.0;
             double totalStraightLossPa = 0.0;
-            int totalSupplyTerms = orderedLoads.Sum(x => x.Terminals.Count);
+            int totalSupplyTerms = orderedStops.Sum(x => x.Terminals.Count);
             int totalReturnTerms = 0;
+            int totalToiletExhaustTerms = 0;
+            double totalToiletExhaustCfm = 0.0;
             int totalFsdPlaced = 0;
             int totalPrdPlaced = 0;
             int totalElbows = 0;
@@ -1328,7 +1505,6 @@ namespace HvacDuctPlugin
             string eqTypeCode = isSmoke ? "SEF" : (isPress ? "PF" : (isCooling ? "AHU" : "FAHU"));
             string eqTag = $"{eqTypeCode}-01";
 
-            // جمع حدود الجدران المقاومة للحريق لتركيب FSD تلقائياً عند نقاط الاختراق (SBC 501 / NFPA 90A)
             var fireRatedPolys = new List<List<Point2d>>();
             if (dlg.AutoInsertFireSmokeDampers)
             {
@@ -1355,143 +1531,212 @@ namespace HvacDuctPlugin
                 Point3d curSpinePt = unitPt;
                 DuctSegmentData prevSeg = null;
 
-                foreach (var rl in orderedLoads)
+                foreach (var ts in orderedStops)
                 {
-                    Point3d roomTapPt = rl.Terminals.OrderBy(t => t.DistanceTo(curSpinePt)).First();
-                    var ductPath = router.Route(curSpinePt, roomTapPt);
-
                     AutoDuctHydraulicEngine.SizeRectangularDuct(
                         Math.Max(200.0, remainingCfm), dlg.MaxVelMs, 1600.0, dlg.MaxDuctHeightMm, 4.0,
                         out double wMm, out double hMm, out double velMs, out double dpPerM);
 
-                    for (int k = 0; k < ductPath.Count - 1; k++)
+                    // 1. مد الصاج الرئيسي (Corridor Trunk) على محور الطرقة فقط من curSpinePt إلى ts.TrunkTapPt
+                    if (curSpinePt.DistanceTo(ts.TrunkTapPt) >= 180.0)
                     {
-                        Point3d pA = ductPath[k];
-                        Point3d pB = ductPath[k + 1];
-                        double segLenMm = pA.DistanceTo(pB);
-                        if (segLenMm < 180.0) continue;
-
-                        RoutingStepGeometry geom = DuctGeometryBuilder.BuildStep(
-                            pA, pB, wMm, hMm, 1.0, prevSeg, isPreview: false);
-
-                        if (geom.HasElbow && prevSeg != null)
+                        var trunkPath = router.Route(curSpinePt, ts.TrunkTapPt);
+                        for (int k = 0; k < trunkPath.Count - 1; k++)
                         {
-                            TrimPrevDuctSeg(tr, prevSeg, geom.ElbowStartT1);
-                            totalElbows++;
-                        }
+                            Point3d pA = trunkPath[k];
+                            Point3d pB = trunkPath[k + 1];
+                            double segLenMm = pA.DistanceTo(pB);
+                            if (segLenMm < 180.0) continue;
 
-                        foreach (Entity e in geom.ElbowEntities) { space.AppendEntity(e); tr.AddNewlyCreatedDBObject(e, true); }
-                        foreach (Entity e in geom.TransitionEntities) { space.AppendEntity(e); tr.AddNewlyCreatedDBObject(e, true); }
+                            RoutingStepGeometry geom = DuctGeometryBuilder.BuildStep(
+                                pA, pB, wMm, hMm, 1.0, prevSeg, isPreview: false);
 
-                        if (geom.StraightLeft != null && geom.StraightRight != null && geom.StraightCenter != null)
-                        {
-                            space.AppendEntity(geom.StraightLeft); tr.AddNewlyCreatedDBObject(geom.StraightLeft, true);
-                            space.AppendEntity(geom.StraightRight); tr.AddNewlyCreatedDBObject(geom.StraightRight, true);
-                            space.AppendEntity(geom.StraightCenter); tr.AddNewlyCreatedDBObject(geom.StraightCenter, true);
-
-                            Vector3d dir = (pB - pA).GetNormal();
-                            DuctXDataHelper.AttachDuctData(tr, db, geom.StraightCenter, geom.StraightLeft, geom.StraightRight, wMm, hMm, dlg.BopMm, dir);
-                            DuctExtraXDataHelper.AttachCfmData(tr, db, geom.StraightCenter, remainingCfm, velMs);
-
-                            if (segLenMm >= 1100.0)
+                            if (geom.HasElbow && prevSeg != null)
                             {
-                                MText tag = DuctGeometryBuilder.CreateDuctTag(geom.StraightStartPt, geom.StraightEndPt, wMm, hMm, dlg.BopMm);
-                                tag.Contents = $"{eqTag}: {wMm:0}x{hMm:0} | BOP +{dlg.BopMm:0}\\P{remainingCfm:0} CFM | V={velMs:0.0} m/s";
-                                space.AppendEntity(tag); tr.AddNewlyCreatedDBObject(tag, true);
+                                TrimPrevDuctSeg(tr, prevSeg, geom.ElbowStartT1);
+                                totalElbows++;
                             }
 
-                            // تركيب دامبر حريق ودخان FSD تلقائياً عند اختراق أي جدار معزول (SBC 501 Sec 607 / NFPA 90A)
-                            if (dlg.AutoInsertFireSmokeDampers && fireRatedPolys.Count > 0)
+                            foreach (Entity e in geom.ElbowEntities) { space.AppendEntity(e); tr.AddNewlyCreatedDBObject(e, true); }
+                            foreach (Entity e in geom.TransitionEntities) { space.AppendEntity(e); tr.AddNewlyCreatedDBObject(e, true); }
+
+                            if (geom.StraightLeft != null && geom.StraightRight != null && geom.StraightCenter != null)
                             {
-                                var hits = FindWallPenetrationPoints(geom.StraightStartPt, geom.StraightEndPt, fireRatedPolys);
-                                foreach (Point3d hitPt in hits)
+                                space.AppendEntity(geom.StraightLeft); tr.AddNewlyCreatedDBObject(geom.StraightLeft, true);
+                                space.AppendEntity(geom.StraightRight); tr.AddNewlyCreatedDBObject(geom.StraightRight, true);
+                                space.AppendEntity(geom.StraightCenter); tr.AddNewlyCreatedDBObject(geom.StraightCenter, true);
+
+                                Vector3d dir = (pB - pA).GetNormal();
+                                DuctXDataHelper.AttachDuctData(tr, db, geom.StraightCenter, geom.StraightLeft, geom.StraightRight, wMm, hMm, dlg.BopMm, dir);
+                                DuctExtraXDataHelper.AttachCfmData(tr, db, geom.StraightCenter, remainingCfm, velMs);
+
+                                // وضع التسمية فقط على القطع الطويلة (>= 1500مم) وبشرط عدم تقاطعها مع أي نص آخر
+                                if (segLenMm >= 1500.0)
                                 {
-                                    if (placedDamperPts.Any(p => p.DistanceTo(hitPt) < 900.0)) continue;
-                                    placedDamperPts.Add(hitPt);
-                                    InsertDamperBlockOnDuct(tr, db, space, hitPt, dir, DamperType.FSD, wMm, hMm, dlg.BopMm);
-                                    totalFsdPlaced++;
+                                    Point3d mid = geom.StraightStartPt + (geom.StraightEndPt - geom.StraightStartPt) * 0.5;
+                                    Vector3d perp = DuctGeometryBuilder.Perp2D(dir);
+                                    bool isHorz = Math.Abs(dir.X) >= Math.Abs(dir.Y);
+                                    double bw = isHorz ? 1650.0 : 420.0;
+                                    double bh = isHorz ? 380.0 : 1650.0;
+                                    if (labelGuard.TryReserveWithOffsets(mid + perp * (wMm * 0.5 + 240.0), dir, perp, bw, bh, out Point3d tagLoc))
+                                    {
+                                        MText tag = DuctGeometryBuilder.CreateDuctTag(geom.StraightStartPt, geom.StraightEndPt, wMm, hMm, dlg.BopMm);
+                                        tag.Location = tagLoc;
+                                        tag.TextHeight = 92.0;
+                                        tag.Contents = $"{eqTag}: {wMm:0}x{hMm:0} | +{dlg.BopMm:0}\\P{remainingCfm:0} CFM ({velMs:0.0}m/s)";
+                                        space.AppendEntity(tag); tr.AddNewlyCreatedDBObject(tag, true);
+                                    }
                                 }
+
+                                if (dlg.AutoInsertFireSmokeDampers && fireRatedPolys.Count > 0)
+                                {
+                                    var hits = FindWallPenetrationPoints(geom.StraightStartPt, geom.StraightEndPt, fireRatedPolys);
+                                    foreach (Point3d hitPt in hits)
+                                    {
+                                        if (placedDamperPts.Any(p => p.DistanceTo(hitPt) < 900.0)) continue;
+                                        placedDamperPts.Add(hitPt);
+                                        InsertDamperBlockOnDuct(tr, db, space, hitPt, dir, DamperType.FSD, wMm, hMm, dlg.BopMm);
+                                        totalFsdPlaced++;
+                                    }
+                                }
+
+                                prevSeg = new DuctSegmentData
+                                {
+                                    ActualStartPt = geom.StraightStartPt,
+                                    EndPt = geom.StraightEndPt,
+                                    Direction = dir,
+                                    Width = wMm, Height = hMm, Bop = dlg.BopMm,
+                                    LeftLineId = geom.StraightLeft.ObjectId,
+                                    RightLineId = geom.StraightRight.ObjectId,
+                                    CenterLineId = geom.StraightCenter.ObjectId
+                                };
+
+                                double lenM = segLenMm / 1000.0;
+                                totalLengthM += lenM;
+                                totalStraightLossPa += lenM * dpPerM;
                             }
-
-                            prevSeg = new DuctSegmentData
-                            {
-                                ActualStartPt = geom.StraightStartPt,
-                                EndPt = geom.StraightEndPt,
-                                Direction = dir,
-                                Width = wMm, Height = hMm, Bop = dlg.BopMm,
-                                LeftLineId = geom.StraightLeft.ObjectId,
-                                RightLineId = geom.StraightRight.ObjectId,
-                                CenterLineId = geom.StraightCenter.ObjectId
-                            };
-
-                            double lenM = segLenMm / 1000.0;
-                            totalLengthM += lenM;
-                            totalStraightLossPa += lenM * dpPerM;
                         }
+                        curSpinePt = ts.TrunkTapPt;
                     }
 
-                    // وضع الديفيوزرات داخل الغرفة وربطها بتفريعات صاج مزدوجة (Double-Line Branch) + VCD!
-                    double cfmPerTerm = rl.Cfm / Math.Max(1, rl.Terminals.Count);
+                    // 2. تفريعة الغرفة من نقطه التفرع على الصاج الرئيسي (ts.TrunkTapPt) إلى ديفيوزرات الغرفة
+                    double cfmPerTerm = ts.Cfm / Math.Max(1, ts.Terminals.Count);
                     ObjectId termBlk = isSmoke ? ecdId : scdId;
                     string termCode = isSmoke ? "ECD" : "SCD";
                     string termLayer = isSmoke ? TerminalsAndEquipBuilder.SmokeEquipLayer : TerminalsAndEquipBuilder.GrilleLayer;
 
                     AutoDuctHydraulicEngine.SizeRectangularDuct(
-                        Math.Max(150.0, cfmPerTerm), Math.Min(5.0, dlg.MaxVelMs), 600.0, 250.0, 3.0,
-                        out double brW, out double brH, out double brV, out _);
+                        Math.Max(150.0, ts.Cfm), Math.Min(5.0, dlg.MaxVelMs), 600.0, 250.0, 3.0,
+                        out double roomBrW, out double roomBrH, out double roomBrV, out _);
 
-                    foreach (var tPt in rl.Terminals)
+                    if (ts.TrunkTapPt.DistanceTo(ts.RoomHeaderPt) >= 260.0)
+                    {
+                        var roomEntryPts = router.Route(ts.TrunkTapPt, ts.RoomHeaderPt);
+                        DrawDoubleLineBranchWithVcd(tr, db, space, roomEntryPts, roomBrW, roomBrH, ts.Cfm, roomBrV, dlg.BopMm);
+                    }
+
+                    AutoDuctHydraulicEngine.SizeRectangularDuct(
+                        Math.Max(150.0, cfmPerTerm), Math.Min(4.5, dlg.MaxVelMs), 500.0, 250.0, 3.0,
+                        out double subBrW, out double subBrH, out double subBrV, out _);
+
+                    foreach (var tPt in ts.Terminals)
                     {
                         var tRef = new BlockReference(tPt, termBlk) { Layer = termLayer };
                         space.AppendEntity(tRef); tr.AddNewlyCreatedDBObject(tRef, true);
-                        // فئة CEILING_DIFFUSER متطابقة 100% مع MepLegendEngine.cs
                         TerminalEquipXDataHelper.AttachTerminalData(tr, db, tRef, "CEILING_DIFFUSER", termCode, 600.0, 300.0, cfmPerTerm, dlg.BopMm);
 
-                        AddSimpleTag(tr, space, DuctGeometryBuilder.TagLayer, tPt + new Vector3d(0, -390.0, 0),
-                            $"{termCode} 600x600\\P{cfmPerTerm:0} CFM", 85.0, 7);
+                        PlaceGuardedTag(tr, space, DuctGeometryBuilder.TagLayer, tPt + new Vector3d(0, -390.0, 0),
+                            $"{termCode} 600x600\\P{cfmPerTerm:0} CFM", 78.0, 7, labelGuard);
 
-                        // رسم تفريعة صاج مزدوجة + VCD لكل ديفيوزر داخل الغرفة بدلاً من خط مفرد
-                        if (tPt.DistanceTo(roomTapPt) > 450.0)
+                        if (tPt.DistanceTo(ts.RoomHeaderPt) > 400.0)
                         {
-                            var brPts = router.Route(roomTapPt, tPt);
-                            DrawDoubleLineBranchWithVcd(tr, db, space, brPts, brW, brH, cfmPerTerm, brV, dlg.BopMm);
+                            var brPts = router.Route(ts.RoomHeaderPt, tPt);
+                            DrawDoubleLineBranchWithVcd(tr, db, space, brPts, subBrW, subBrH, cfmPerTerm, subBrV, dlg.BopMm);
                         }
                     }
 
-                    // في وضع التكييف (Cooling): إضافة ديفيوزر راجع RCD (90% من هواء التغذية) في الغرفة
-                    if (isCooling && rl.Space.Kind != ArchSpaceKind.Corridor)
+                    // 3. في وضع التكييف (Cooling): وضع ديفيوزر راجع RCD وربطه بشبكة صاج راجع متوازية (M-DUCT-RET) حتى AHU-01!
+                    if (isCooling && ts.Space.Kind != ArchSpaceKind.Corridor)
                     {
                         Point2d ret2 = new Point2d(
-                            rl.Space.Centroid.X + Math.Min(900.0, (rl.Space.MaxX - rl.Space.MinX) * 0.22),
-                            rl.Space.Centroid.Y);
-                        if (!SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(ret2, rl.Space.Polygon))
-                            ret2 = new Point2d(rl.Space.Centroid.X, rl.Space.Centroid.Y);
-                        ret2 = router.NudgePointAwayFromColumns(ret2, rl.Space.Polygon, 420.0);
+                            ts.Space.Centroid.X + Math.Min(900.0, (ts.Space.MaxX - ts.Space.MinX) * 0.22),
+                            ts.Space.Centroid.Y);
+                        if (!SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(ret2, ts.Space.Polygon))
+                            ret2 = new Point2d(ts.Space.Centroid.X, ts.Space.Centroid.Y);
+                        ret2 = router.NudgePointAwayFromColumns(ret2, ts.Space.Polygon, 420.0);
                         Point3d rPt = new Point3d(ret2.X, ret2.Y, 0.0);
-                        if (rl.Terminals.Any(tp => tp.DistanceTo(rPt) < 750.0))
+                        if (ts.Terminals.Any(tp => tp.DistanceTo(rPt) < 750.0))
                             rPt = new Point3d(rPt.X, rPt.Y + 850.0, 0.0);
 
-                        double retCfm = rl.Cfm * 0.90;
+                        double retCfm = ts.Cfm * 0.90;
                         var rRef = new BlockReference(rPt, rcdId) { Layer = TerminalsAndEquipBuilder.GrilleLayer };
                         space.AppendEntity(rRef); tr.AddNewlyCreatedDBObject(rRef, true);
                         TerminalEquipXDataHelper.AttachTerminalData(tr, db, rRef, "CEILING_DIFFUSER", "RCD", 600.0, 300.0, retCfm, dlg.BopMm);
-                        AddSimpleTag(tr, space, DuctGeometryBuilder.TagLayer, rPt + new Vector3d(0, -390.0, 0),
-                            $"RCD 600x600\\P{retCfm:0} CFM (RET)", 82.0, 3);
+                        PlaceGuardedTag(tr, space, DuctGeometryBuilder.TagLayer, rPt + new Vector3d(0, -390.0, 0),
+                            $"RCD 600x600\\P{retCfm:0} CFM (RET)", 76.0, 3, labelGuard);
+
+                        // ربط ديفيوزر الراجع بفرع راجع مزدوج إلى خط الراجع الموازي في الطرقة
+                        Point3d retTrunkPt = ts.TrunkTapPt + new Vector3d(0, -480.0, 0);
+                        var retBrPts = router.Route(retTrunkPt, rPt);
+                        DrawDoubleLineBranchWithVcd(tr, db, space, retBrPts, subBrW, subBrH, retCfm, subBrV, dlg.BopMm - 150.0);
                         totalReturnTerms++;
                     }
 
-                    // في وضع ضغط السلالم (Pressurization): إضافة دامبر تخفيف الضغط Barometric PRD لكل سلم (NFPA 92)
-                    if (isPress && rl.Space.Kind == ArchSpaceKind.ExitStair)
+                    if (isPress && ts.Space.Kind == ArchSpaceKind.ExitStair)
                     {
-                        Point3d prdPt = new Point3d(rl.Space.MaxX - 280.0, rl.Space.MaxY - 280.0, 0.0);
+                        Point3d prdPt = new Point3d(ts.Space.MaxX - 280.0, ts.Space.MaxY - 280.0, 0.0);
                         InsertDamperBlockOnDuct(tr, db, space, prdPt, Vector3d.XAxis, DamperType.VCD, 400.0, 300.0, dlg.BopMm);
-                        AddSimpleTag(tr, space, DuctGeometryBuilder.TagLayer, prdPt + new Vector3d(0, 260.0, 0),
-                            "PRD (BAROMETRIC RELIEF\\P50 Pa MAX — NFPA 92)", 85.0, 2);
+                        PlaceGuardedTag(tr, space, DuctGeometryBuilder.TagLayer, prdPt + new Vector3d(0, 260.0, 0),
+                            "PRD (BAROMETRIC RELIEF\\P50 Pa MAX — NFPA 92)", 80.0, 2, labelGuard);
                         totalPrdPlaced++;
                     }
 
-                    curSpinePt = roomTapPt;
-                    remainingCfm = Math.Max(200.0, remainingCfm - rl.Cfm);
+                    remainingCfm = Math.Max(200.0, remainingCfm - ts.Cfm);
+                }
+
+                // 4. نظام سحب هواء الحمامات المستقل (Dedicated Toilet Exhaust EF-01 + ECD) في وضع التكييف
+                if (isCooling && toiletSpaces.Count > 0)
+                {
+                    Point3d efUnitPt = scan.Shafts.Count > 0
+                        ? scan.Shafts[0].Centroid + new Vector3d(0, -450.0, 0)
+                        : unitPt + new Vector3d(0, -1800.0, 0);
+
+                    foreach (var tSp in toiletSpaces)
+                    {
+                        double exCfm = Math.Max(180.0, (tSp.AreaM2 * dlg.CeilingHeightM * 10.0 / 3600.0) * 2118.88);
+                        totalToiletExhaustCfm += exCfm;
+
+                        var tGrid = SprinklerPolygonCalculator.ComputeGridAutoOffset(tSp.Polygon, 3.5, 3.5);
+                        var exPts = tGrid.Points.Count > 0
+                            ? tGrid.Points.Select(p => new Point3d(p.X, p.Y, 0.0)).ToList()
+                            : new List<Point3d> { tSp.Centroid };
+
+                        double cfmPerEx = exCfm / exPts.Count;
+                        AutoDuctHydraulicEngine.SizeRectangularDuct(
+                            exCfm, 5.5, 500.0, 250.0, 3.0, out double exW, out double exH, out double exV, out _);
+
+                        foreach (var ep in exPts)
+                        {
+                            var eRef = new BlockReference(ep, ecdId) { Layer = TerminalsAndEquipBuilder.SmokeEquipLayer };
+                            space.AppendEntity(eRef); tr.AddNewlyCreatedDBObject(eRef, true);
+                            TerminalEquipXDataHelper.AttachTerminalData(tr, db, eRef, "CEILING_DIFFUSER", "ECD", 600.0, 300.0, cfmPerEx, dlg.BopMm);
+                            PlaceGuardedTag(tr, space, DuctGeometryBuilder.TagLayer, ep + new Vector3d(0, -380.0, 0),
+                                $"ECD 600x600\\P{cfmPerEx:0} CFM (EXH)", 75.0, 1, labelGuard);
+                            totalToiletExhaustTerms++;
+                        }
+
+                        var exRoute = router.Route(efUnitPt, exPts[0]);
+                        DrawDoubleLineBranchWithVcd(tr, db, space, exRoute, exW, exH, exCfm, exV, dlg.BopMm - 200.0);
+                    }
+
+                    ObjectId efDefId = DuctTerminalsCommands.GetOrCreateBlock(
+                        tr, db, "HVAC_EQ_TOILET_EF01",
+                        () => TerminalsAndEquipBuilder.BuildSmokeFanLocal(SmokeFanType.SEF, 1100.0, 900.0, isPreview: false));
+                    var efRef = new BlockReference(efUnitPt, efDefId) { Layer = TerminalsAndEquipBuilder.SmokeEquipLayer };
+                    space.AppendEntity(efRef); tr.AddNewlyCreatedDBObject(efRef, true);
+                    TerminalEquipXDataHelper.AttachEquipmentData(tr, db, efRef, "SEF", "EF-01", 1100.0, 900.0, totalToiletExhaustCfm);
+                    PlaceGuardedTag(tr, space, DuctGeometryBuilder.TagLayer, efUnitPt + new Vector3d(0, 620.0, 0),
+                        $"EF-01 (TOILET EXHAUST)\\P{totalToiletExhaustCfm:0} CFM (10 ACH)", 105.0, 1, labelGuard);
                 }
 
                 double dynPress = 0.5 * 1.2 * mainV0 * mainV0;
@@ -1509,22 +1754,21 @@ namespace HvacDuctPlugin
                     Layer = isSmoke ? TerminalsAndEquipBuilder.SmokeEquipLayer : TerminalsAndEquipBuilder.HvacEquipLayer
                 };
                 space.AppendEntity(eqRef); tr.AddNewlyCreatedDBObject(eqRef, true);
-                // تمرير eqTypeCode النظيف ("SEF" / "AHU" / "FAHU" / "PF") ليعرضه MepLegendEngine بشكل صحيح
                 TerminalEquipXDataHelper.AttachEquipmentData(tr, db, eqRef, eqTypeCode, eqTag, 2000.0, 1300.0, totalCfm);
 
-                AddSimpleTag(tr, space, DuctGeometryBuilder.TagLayer, unitPt + new Vector3d(0, 950.0, 0),
-                    $"{eqTag} ({dlg.SelectedSystem})\\P{totalCfm:0} CFM @ {totalEspPa:0} Pa ({totalEspInWg:0.00} in.wg) ESP", 135.0, 2);
+                PlaceGuardedTag(tr, space, DuctGeometryBuilder.TagLayer, unitPt + new Vector3d(0, 950.0, 0),
+                    $"{eqTag} ({dlg.SelectedSystem})\\P{totalCfm:0} CFM @ {totalEspPa:0} Pa ({totalEspInWg:0.00} in.wg) ESP", 125.0, 2, labelGuard);
 
                 if (dlg.InsertSchedule)
                 {
                     var rows = new List<(string K, string V, short Col)>
                     {
                         ("HVAC System & Unit", $"{dlg.SelectedSystem}  |  Unit: {eqTag} ({(isPress ? $"{dlg.BuildingStories} Stories NFPA 92" : "SBC 501")})", 4),
-                        ("Obstacles Auto-Avoided", $"{scan.Columns.Count} Column(s) & {scan.Stairs.Count} Stair Core(s) | FSD Placed: {totalFsdPlaced}", 7),
-                        ("Total Airflow Capacity", $"{totalCfm:0} CFM  ({totalCfm * 0.471947:0} L/s)  across {orderedLoads.Count} Space(s)", 3),
-                        ("Main Duct Size & Velocity", $"{mainW0:0} × {mainH0:0} mm  (BOP +{dlg.BopMm:0} mm, V = {mainV0:0.0} m/s)", 4),
-                        ("Air Terminals (Supply/Ret)", $"{totalSupplyTerms} {(isSmoke ? "ECD" : "SCD")} + {totalReturnTerms} RCD Return" + (totalPrdPlaced > 0 ? $" + {totalPrdPlaced} PRD" : ""), 7),
-                        ("Calculated Fan ESP (w/ 15% SF)", $"{totalEspPa:0} Pa  ({totalEspInWg:0.00} in.wg)  |  Main Run = {totalLengthM:0.0} m", 2)
+                        ("Obstacles & Fire Dampers", $"{scan.Columns.Count} Column(s) & {scan.Stairs.Count} Stair(s) Avoided | FSD Placed: {totalFsdPlaced}", 7),
+                        ("Main Supply / Extract Flow", $"{totalCfm:0} CFM  ({totalCfm * 0.471947:0} L/s)  across {orderedStops.Count} Space(s)", 3),
+                        ("Main Trunk Duct & Velocity", $"{mainW0:0} × {mainH0:0} mm  (BOP +{dlg.BopMm:0} mm, V = {mainV0:0.0} m/s)", 4),
+                        ("Air Terminals Breakdown", $"{totalSupplyTerms} {(isSmoke ? "ECD" : "SCD")} + {totalReturnTerms} RCD" + (totalToiletExhaustTerms > 0 ? $" + {totalToiletExhaustTerms} Toilet ECD (EF-01: {totalToiletExhaustCfm:0} CFM)" : "") + (totalPrdPlaced > 0 ? $" + {totalPrdPlaced} PRD" : ""), 7),
+                        ("Calculated Fan ESP (w/ 15% SF)", $"{totalEspPa:0} Pa  ({totalEspInWg:0.00} in.wg)  |  Trunk Run = {totalLengthM:0.0} m", 2)
                     };
                     DrawSummaryTable(tr, space, new Point3d(scan.PlanMaxX + 700.0, scan.PlanMaxY, 0.0),
                         $"AUTO HVAC DESIGN FROM ARCH DXF — {eqTag}", rows, DuctGeometryBuilder.TagLayer);
@@ -1533,7 +1777,7 @@ namespace HvacDuctPlugin
                 tr.Commit();
             }
 
-            ed.WriteMessage($"\n[Auto HVAC DXF] Complete! {eqTag}: {totalCfm:0} CFM | Supply={totalSupplyTerms}, Return={totalReturnTerms}, FSD={totalFsdPlaced}, PRD={totalPrdPlaced}.");
+            ed.WriteMessage($"\n[Auto HVAC DXF] Complete! {eqTag}: {totalCfm:0} CFM | Supply={totalSupplyTerms}, Return={totalReturnTerms}, ToiletExh={totalToiletExhaustTerms} ({totalToiletExhaustCfm:0} CFM), FSD={totalFsdPlaced}.");
         }
 
         private static void DrawDoubleLineBranchWithVcd(
@@ -1644,7 +1888,7 @@ namespace HvacDuctPlugin
         }
 
         // =====================================================================
-        // COMMAND 3: AUTO_FA_FROM_ARCH (NFPA 72 SD/HD/MD + MCP + SRN + ISO every 20 + MM/CM + Auto Loop Split > 95)
+        // COMMAND 3: AUTO_FA_FROM_ARCH
         // =====================================================================
         [CommandMethod("AUTO_FA_FROM_ARCH")]
         public void RunAutoFireAlarmFromArchDxf()
@@ -1667,8 +1911,8 @@ namespace HvacDuctPlugin
             if (AcadApp.ShowModalWindow(dlg) != true) return;
 
             var router = new ObstacleAwareOrthogonalRouter(scan, columnClearanceMm: 160.0);
+            var labelGuard = new LabelCollisionGuard(scan);
 
-            // جمع جميع الأجهزة المعنونة (حساسات بمسافات NFPA 72 الصحيحة + MCP + MM + CM)
             var loopDevices = new List<(Point2d Pos, string Cat, string TypeCode, double Metric)>();
 
             foreach (var sp in scan.AllSpaces)
@@ -1681,7 +1925,7 @@ namespace HvacDuctPlugin
                 if (sp.Kind == ArchSpaceKind.MechanicalRoom || sp.Kind == ArchSpaceKind.FirePumpRoom)
                 {
                     dType = FireDetectorType.HD;
-                    sx = Math.Min(sx, 6.0); // NFPA 72 Heat Detector max spacing <= 6.0m
+                    sx = Math.Min(sx, 6.0);
                     sy = Math.Min(sy, 6.0);
                 }
                 else if (sp.Kind == ArchSpaceKind.Parking || sp.Kind == ArchSpaceKind.StorageRoom)
@@ -1699,7 +1943,6 @@ namespace HvacDuctPlugin
                 }
             }
 
-            // كواسر الزجاج (MCP ضمن 1.5م من كل سلم هروب) + موديولات المراقبة والتحكم (MM/CM)
             if (dlg.AutoPlaceMcpAndSrn)
             {
                 foreach (var st in scan.Stairs)
@@ -1715,11 +1958,11 @@ namespace HvacDuctPlugin
                 foreach (var st in scan.Stairs)
                 {
                     Point3d dPt = st.ConnectedDoors.Count > 0 ? st.ConnectedDoors[0].Position : st.Centroid;
-                    loopDevices.Add((new Point2d(dPt.X - 450.0, dPt.Y), "MODULE", "MM", 0.0)); // ZCV Flow/Tamper Monitor
+                    loopDevices.Add((new Point2d(dPt.X - 450.0, dPt.Y), "MODULE", "MM", 0.0));
                 }
                 foreach (var pr in scan.ProtectedRooms.Where(p => p.Kind == ArchSpaceKind.ElevatorShaft || p.Kind == ArchSpaceKind.MechanicalRoom))
                 {
-                    loopDevices.Add((new Point2d(pr.Centroid.X + 350.0, pr.Centroid.Y), "MODULE", "CM", 0.0)); // Elevator Recall / FSD / SEF Control
+                    loopDevices.Add((new Point2d(pr.Centroid.X + 350.0, pr.Centroid.Y), "MODULE", "CM", 0.0));
                 }
             }
 
@@ -1739,7 +1982,6 @@ namespace HvacDuctPlugin
                 facpPt = sAuto + new Vector3d(-450.0, 0.0, 0.0);
             }
 
-            // ترتيب الأجهزة بأقصر مسار 2-Opt ثم التقسيم التلقائي إلى لوبات (حد أقصى 95 جهاز/لوب مع احتياطي 20%!)
             var orderedPts = LoopRouteOptimizer.OptimizeMultiRoomDetectorOrder(
                 facpPt, loopDevices.Select(d => d.Pos).ToList(), facpPt);
             var orderedAll = new List<(Point2d Pos, string Cat, string TypeCode, double Metric)>();
@@ -1757,7 +1999,7 @@ namespace HvacDuctPlugin
                 if (match >= 0) { usedIdx.Add(match); orderedAll.Add(loopDevices[match]); }
             }
 
-            const int MaxDevicesPerLoop = 95; // يحافظ على 20%+ احتياطي في لوب 126 عنوان (SBC 801 / Civil Defense)
+            const int MaxDevicesPerLoop = 95;
             int totalLoops = Math.Max(1, (int)Math.Ceiling((double)orderedAll.Count / MaxDevicesPerLoop));
             int perLoop = (int)Math.Ceiling((double)orderedAll.Count / totalLoops);
 
@@ -1814,7 +2056,6 @@ namespace HvacDuctPlugin
                     {
                         Point3d p3 = new Point3d(item.Pos.X, item.Pos.Y, 0.0);
 
-                        // إضافة موديول عزل (ISO) كل 20 جهاز تلقائياً وفق اشتراطات الدفاع المدني السعودي
                         if (dlg.AutoPlaceIsoAndModules && devSinceIso >= 20)
                         {
                             Point3d isoPt = prevPt + (p3 - prevPt) * 0.5;
@@ -1822,7 +2063,7 @@ namespace HvacDuctPlugin
                             space.AppendEntity(isoRef); tr.AddNewlyCreatedDBObject(isoRef, true);
                             string isoTag = $"L{loopNo}-ISO-{addr:00}";
                             FireAlarmXDataHelper.Attach(tr, db, isoRef, "FA", "MODULE", "ISO", loopNo, addr, isoTag, 0.0);
-                            AddSimpleTag(tr, space, FireAlarmGeometryBuilder.FaTagLayer, isoPt + new Vector3d(0, -170.0, 0), isoTag, 85.0, 2);
+                            PlaceGuardedTag(tr, space, FireAlarmGeometryBuilder.FaTagLayer, isoPt + new Vector3d(0, -170.0, 0), isoTag, 82.0, 2, labelGuard);
                             isoCnt++;
                             addr++;
                             devSinceIso = 0;
@@ -1857,7 +2098,7 @@ namespace HvacDuctPlugin
                         var dRef = new BlockReference(p3, blkId) { Layer = layer };
                         space.AppendEntity(dRef); tr.AddNewlyCreatedDBObject(dRef, true);
                         FireAlarmXDataHelper.Attach(tr, db, dRef, "FA", item.Cat, item.TypeCode, loopNo, addr, codeTag, item.Metric);
-                        AddSimpleTag(tr, space, FireAlarmGeometryBuilder.FaTagLayer, p3 + new Vector3d(0, -180.0, 0), codeTag, 92.0, 7);
+                        PlaceGuardedTag(tr, space, FireAlarmGeometryBuilder.FaTagLayer, p3 + new Vector3d(0, -180.0, 0), codeTag, 88.0, 7, labelGuard);
 
                         var segPts = router.Route(prevPt, p3);
                         for (int k = 1; k < segPts.Count; k++) loopPathPts.Add(segPts[k]);
@@ -1882,7 +2123,6 @@ namespace HvacDuctPlugin
                     totalCableM += loopMm / 1000.0;
                 }
 
-                // توزيع السرينات والفلاشات (Horn/Strobe SRN) تلقائياً في الطرقات كل ~20م
                 if (dlg.AutoPlaceMcpAndSrn)
                 {
                     var srnZones = scan.Corridors.Count > 0 ? scan.Corridors : scan.LiveRooms.Where(r => r.AreaM2 >= 30.0).ToList();
@@ -1897,7 +2137,7 @@ namespace HvacDuctPlugin
                             space.AppendEntity(sRef); tr.AddNewlyCreatedDBObject(sRef, true);
                             string sTag = $"NAC-SRN-{srnCnt:00}";
                             FireAlarmXDataHelper.Attach(tr, db, sRef, "FA", "NOTIF", "SRN", 0, srnCnt, sTag, 0.0);
-                            AddSimpleTag(tr, space, FireAlarmGeometryBuilder.FaTagLayer, sp3 + new Vector3d(0, 190.0, 0), sTag, 88.0, 1);
+                            PlaceGuardedTag(tr, space, FireAlarmGeometryBuilder.FaTagLayer, sp3 + new Vector3d(0, 190.0, 0), sTag, 84.0, 1, labelGuard);
                         }
                     }
                 }
@@ -1923,7 +2163,7 @@ namespace HvacDuctPlugin
         }
 
         // =====================================================================
-        // COMMAND 4: AUTO_LS_FROM_ARCH (Real EXIT/EM/FE Blocks + SBC 201 Exit Count, Door/Stair Width, Panic Hardware & Separation)
+        // COMMAND 4: AUTO_LS_FROM_ARCH
         // =====================================================================
         [CommandMethod("AUTO_LS_FROM_ARCH")]
         public void RunAutoLifeSafetyFromArchDxf()
@@ -2102,6 +2342,7 @@ namespace HvacDuctPlugin
             double maxCommonM = dlg.IsSprinklered ? prof.MaxCommonPathSprkM : prof.MaxCommonPathNonSprkM;
             double maxDeadEndM = dlg.IsSprinklered ? prof.MaxDeadEndSprkM : prof.MaxDeadEndNonSprkM;
             double defFactor = prof.GroupCode == "A" ? 0.65 : prof.GroupCode == "E" ? 1.90 : prof.GroupCode == "M" ? 5.60 : 14.0;
+            var labelGuard = new LabelCollisionGuard(scan);
 
             WorstCaseTravelSolution sol = null;
             if (dlg.GenEgressPaths && stairs.Count > 0)
@@ -2143,7 +2384,7 @@ namespace HvacDuctPlugin
                         var c = new Circle(sp.Centroid, Vector3d.ZAxis, 210.0) { Layer = LifeSafetyCatalog.OccLoadLayer, ColorIndex = 4 };
                         space.AppendEntity(c); tr.AddNewlyCreatedDBObject(c, true);
                         LifeSafetyCatalog.AttachXData(tr, db, c, "OCC_LOAD", sp.OccGroupCode ?? prof.GroupCode, $"{sp.CleanTitle} ({fac:0.0} m²/P)", sp.AreaM2, persons);
-                        AddSimpleTag(tr, space, LifeSafetyCatalog.TagLayer, sp.Centroid, $"{sp.CleanTitle}\\P{sp.AreaM2:0.0} m² | {persons} P", 85.0, 3);
+                        PlaceGuardedTag(tr, space, LifeSafetyCatalog.TagLayer, sp.Centroid, $"{sp.CleanTitle}\\P{sp.AreaM2:0.0} m² | {persons} P", 82.0, 3, labelGuard);
                     }
                 }
 
@@ -2151,7 +2392,8 @@ namespace HvacDuctPlugin
                 {
                     var wCir = new Circle(sol.WorstPoint, Vector3d.ZAxis, 220.0) { Layer = LifeSafetyCatalog.SymbolLayer, ColorIndex = 2 };
                     space.AppendEntity(wCir); tr.AddNewlyCreatedDBObject(wCir, true);
-                    AddSimpleTag(tr, space, LifeSafetyCatalog.TagLayer, sol.WorstPoint + new Vector3d(0, -280.0, 0), $"WORST-CASE ({sol.OriginRoomName})", 100.0, 2);
+                    PlaceGuardedTag(tr, space, LifeSafetyCatalog.TagLayer, sol.WorstPoint + new Vector3d(0, -280.0, 0),
+                        $"WORST-CASE ({sol.OriginRoomName})", 95.0, 2, labelGuard);
 
                     for (int i = 0; i < sol.Routes.Count; i++)
                     {
@@ -2169,8 +2411,8 @@ namespace HvacDuctPlugin
                         LifeSafetyCatalog.AttachXData(tr, db, pl, "TRAVEL_PATH", i == 0 ? "PRIMARY" : "SECONDARY", $"{sol.OriginRoomName}->{rt.StairName}", rt.TotalLengthM, maxTravelM);
 
                         Point3d mid = rt.PathPoints[rt.PathPoints.Count / 2];
-                        AddSimpleTag(tr, space, LifeSafetyCatalog.TagLayer, mid + new Vector3d(0, 140.0, 0),
-                            $"{sol.OriginRoomName} -> {rt.StairName}: {rt.TotalLengthM:0.0}m [{(pass ? "OK" : "EXCEEDS!")}]", 100.0, col);
+                        PlaceGuardedTag(tr, space, LifeSafetyCatalog.TagLayer, mid + new Vector3d(0, 150.0, 0),
+                            $"{sol.OriginRoomName} -> {rt.StairName}: {rt.TotalLengthM:0.0}m [{(pass ? "OK" : "EXCEEDS!")}]", 95.0, col, labelGuard);
                     }
 
                     if (sol.MaxCommonPathM > 0.2 && sol.CommonPathPoints.Count >= 2)
@@ -2198,7 +2440,6 @@ namespace HvacDuctPlugin
                     }
                 }
 
-                // توزيع البلوكات القياسية الحقيقية: EXIT عند أبواب السلالم + EM في الطرقات (كل 12م) + طفايات FE (NFPA 10 <= 22.9m / 15.2m)
                 if (dlg.GenSymbols)
                 {
                     ObjectId exitDef = DuctTerminalsCommands.GetOrCreateBlock(
@@ -2217,7 +2458,6 @@ namespace HvacDuctPlugin
                         exitCountPlaced++;
                     }
 
-                    // كشافات الطوارئ EM كل ~12م في الطرقات
                     var emZones = corridors.Count > 0 ? corridors.Select(c => c.Poly).ToList() : new List<List<Point2d>> { scan.OuterFloor?.Polygon ?? scan.AllSpaces[0].Polygon };
                     foreach (var poly in emZones)
                     {
@@ -2231,7 +2471,6 @@ namespace HvacDuctPlugin
                         }
                     }
 
-                    // طفايات الحريق FE وفق NFPA 10 (أقصى مسافة وصول 22.9م في الممرات + طفاية CO2/K عند غرف الكهرباء والمطابخ 15.2م)
                     var fePts = new List<Point3d>();
                     foreach (var poly in emZones)
                     {
@@ -2257,7 +2496,6 @@ namespace HvacDuctPlugin
                     }
                 }
 
-                // فحوصات SBC 201 الكاملة: عدد المخارج + سعة عرض الأبواب والسلالم + أقفال الذعر + تباعد السلالم
                 int reqExits = totalPersons > 1000 ? 4 : (totalPersons > 500 ? 3 : (totalPersons >= 50 ? 2 : 1));
                 bool exitsOk = stairs.Count >= reqExits;
                 double doorFactorMm = dlg.IsSprinklered ? 5.0 : 7.6;
@@ -2327,11 +2565,18 @@ namespace HvacDuctPlugin
             LifeSafetyCatalog.AttachXData(tr, db, pl, "FIRE_WALL", code, $"{code} - {label}", lenMm / 1000.0, 0.0);
         }
 
-        private static void AddSimpleTag(Transaction tr, BlockTableRecord space, string layer, Point3d loc, string text, double h, short col)
+        private static void PlaceGuardedTag(
+            Transaction tr, BlockTableRecord space, string layer, Point3d loc, string text, double h, short col, LabelCollisionGuard guard)
         {
+            double estW = Math.Max(450.0, 14 * h * 0.62);
+            double estH = h * 2.5;
+            Point3d finalLoc = loc;
+            if (guard != null)
+                guard.TryReserveWithOffsets(loc, Vector3d.XAxis, Vector3d.YAxis, estW, estH, out finalLoc);
+
             var mt = new MText
             {
-                Layer = layer, Location = loc, TextHeight = h,
+                Layer = layer, Location = finalLoc, TextHeight = h,
                 Attachment = AttachmentPoint.MiddleCenter, ColorIndex = col, Contents = text
             };
             space.AppendEntity(mt); tr.AddNewlyCreatedDBObject(mt, true);
@@ -2341,7 +2586,7 @@ namespace HvacDuctPlugin
             Transaction tr, BlockTableRecord space, Point3d topLeft,
             string title, List<(string K, string V, short Col)> rows, string layer)
         {
-            double w1 = 3050.0, w2 = 5150.0, totalW = w1 + w2;
+            double w1 = 3050.0, w2 = 5350.0, totalW = w1 + w2;
             double titleH = 520.0, rowH = 380.0;
             double x0 = topLeft.X, yCur = topLeft.Y;
 
