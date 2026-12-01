@@ -123,6 +123,10 @@ namespace HvacDuctPlugin
         public int GeometricStairsCount { get; set; }
         public int GeometricCorridorsCount { get; set; }
         public double DominantAngleRad { get; set; }
+        public double DominantAngleDeg180 { get; set; } = 90.0;
+        public double DetectedWallThicknessMm { get; set; } = 200.0;
+        public string DetectedWallThicknessesSummary { get; set; } = "20 cm (200 mm)";
+        public int ConcreteWallsCount { get; set; }
         public double PlanMinX { get; set; }
         public double PlanMinY { get; set; }
         public double PlanMaxX { get; set; }
@@ -181,7 +185,9 @@ namespace HvacDuctPlugin
             Database db,
             IEnumerable<ObjectId> selectedIds,
             string defaultOccGroupCode,
-            double defaultOccFactor)
+            double defaultOccFactor,
+            double? forcedGridAngleDeg = null,
+            double? forcedWallThicknessMm = null)
         {
             var res = new ArchPlanScanResult
             {
@@ -203,7 +209,7 @@ namespace HvacDuctPlugin
                 IEnumerable<ObjectId> sourceIds = selectedIds != null ? selectedIds : space.Cast<ObjectId>();
                 var idList = sourceIds.ToList();
 
-                // 1. جمع كل العناصر (مع تفجير افتراضي للبلوكات المعمارية حتى عمق 3 مستويات)
+                // 1. جمع كل العناصر (الجدران المعمارية + الجدران الخرسانية + التهشير الخرساني + البلوكات)
                 foreach (ObjectId id in idList)
                 {
                     if (id.IsNull || id.IsErased) continue;
@@ -218,10 +224,31 @@ namespace HvacDuctPlugin
                 tr.Commit();
             }
 
-            // 1.5 كشف زاوية ميل المبنى الرئيسية (0°, 30°, 45°, أو أي زاوية مائلة) وتدوير الإحداثيات مؤقتاً لتصبح متعامدة 100%
-            double domAngleRad = DetectDominantBuildingAngleRad(allSegments);
+            // 1.2 استنتاج سماكة الجدران القياسية (15 سم / 20 سم / 25 سم) وتعميمها على الجدران الخرسانية والمعمارية
+            double learnedThicknessMm = forcedWallThicknessMm.HasValue && forcedWallThicknessMm.Value >= 80.0
+                ? forcedWallThicknessMm.Value
+                : InferAndPromoteWallThicknesses(allSegments, res);
+            res.DetectedWallThicknessMm = learnedThicknessMm;
+
+            // 1.5 كشف أو تطبيق زاوية الشبكة المطلوبة (من 1° حتى 180° بدقة 0.1°)
+            double domAngleRad;
+            double angleDeg180;
+            if (forcedGridAngleDeg.HasValue && forcedGridAngleDeg.Value >= 1.0 && forcedGridAngleDeg.Value <= 180.0)
+            {
+                angleDeg180 = forcedGridAngleDeg.Value;
+                // تحويل الزاوية [1°..180°] إلى زاوية الدوران المكافئة للمحور الرئيسي
+                double norm = angleDeg180 % 90.0;
+                if (norm > 45.0) norm -= 90.0;
+                domAngleRad = norm * Math.PI / 180.0;
+            }
+            else
+            {
+                domAngleRad = DetectDominantBuildingAngleRad(allSegments, out angleDeg180);
+            }
             res.DominantAngleRad = domAngleRad;
-            bool isTilted = Math.Abs(domAngleRad) > (1.5 * Math.PI / 180.0);
+            res.DominantAngleDeg180 = angleDeg180;
+
+            bool isTilted = Math.Abs(domAngleRad) > (0.4 * Math.PI / 180.0);
             Point2d pivot = Point2d.Origin;
 
             if (isTilted && allSegments.Count > 0)
@@ -336,7 +363,7 @@ namespace HvacDuctPlugin
                 }
             }
 
-            // 4. استخراج الغرف والطرقات من الخطوط المفككة + لصق الحواف بدقة على خطوط الجدران المعمارية
+            // 4. استخراج الغرف والطرقات من الخطوط المفككة + لصق الحواف بدقة على خطوط الجدران المعمارية والخرسانية
             List<DetectedArchSpace> activeSpaces;
             if (interiorClosedSpaces.Count >= 2)
             {
@@ -375,7 +402,6 @@ namespace HvacDuctPlugin
             // 5. ربط النصوص والأبواب وتصنيف كل فراغ بدقة
             foreach (var sp in activeSpaces)
             {
-                // ربط النصوص الواقعة داخل الفراغ (بترتيب من الأعلى للأسفل لدمج الكلمات المنفصلة مثل SERVICE + ROOM)
                 var insideTexts = textItems
                     .Where(ti =>
                         ti.Pos.X >= sp.MinX - 80.0 && ti.Pos.X <= sp.MaxX + 80.0 &&
@@ -388,7 +414,6 @@ namespace HvacDuctPlugin
                     .ToList();
                 sp.DetectedText = string.Join(" ", insideTexts);
 
-                // ربط الأبواب الملاصقة لحدود الفراغ (مسافة <= 560مم من حافة المضلع الملتصق بالجدار)
                 foreach (var door in res.Doors)
                 {
                     Point2d dp = new Point2d(door.Position.X, door.Position.Y);
@@ -518,21 +543,100 @@ namespace HvacDuctPlugin
             return res;
         }
 
-        private static double DetectDominantBuildingAngleRad(List<Seg2D> segs)
+        /// <summary>
+        /// يكتشف سماكات الجدران في اللوحة (مثل 15 سم = 150مم، 20 سم = 200مم، 25 سم = 250مم)
+        /// ويرقّي كل زوج خطوط متوازية بهذه السماكة على أي طبقة (بما فيها الخرسانة) إلى جدار معتمد
+        /// </summary>
+        private static double InferAndPromoteWallThicknesses(List<Seg2D> segs, ArchPlanScanResult res)
         {
+            if (segs == null || segs.Count < 4) return 200.0;
+
+            var longIndices = new List<int>();
+            for (int i = 0; i < segs.Count; i++)
+                if (segs[i].Length >= 320.0) longIndices.Add(i);
+
+            if (longIndices.Count > 1600)
+                longIndices = longIndices.OrderByDescending(idx => segs[idx].Length).Take(1600).ToList();
+
+            var bins = new Dictionary<int, double>();
+            var pairs = new List<(int I, int J, int ThickBin)>();
+
+            for (int a = 0; a < longIndices.Count; a++)
+            {
+                int i = longIndices[a];
+                var s1 = segs[i];
+                double u1x = (s1.B.X - s1.A.X) / s1.Length;
+                double u1y = (s1.B.Y - s1.A.Y) / s1.Length;
+
+                for (int b = a + 1; b < longIndices.Count; b++)
+                {
+                    int j = longIndices[b];
+                    var s2 = segs[j];
+                    double u2x = (s2.B.X - s2.A.X) / s2.Length;
+                    double u2y = (s2.B.Y - s2.A.Y) / s2.Length;
+
+                    if (Math.Abs(u1x * u2y - u1y * u2x) > 0.045) continue;
+
+                    double perp = Math.Abs((s2.A.X - s1.A.X) * (-u1y) + (s2.A.Y - s1.A.Y) * u1x);
+                    if (perp < 95.0 || perp > 360.0) continue;
+
+                    double t1 = (s2.A.X - s1.A.X) * u1x + (s2.A.Y - s1.A.Y) * u1y;
+                    double t2 = (s2.B.X - s1.A.X) * u1x + (s2.B.Y - s1.A.Y) * u1y;
+                    double ov = Math.Min(s1.Length, Math.Max(t1, t2)) - Math.Max(0.0, Math.Min(t1, t2));
+                    if (ov < 220.0) continue;
+
+                    int tBin = ((int)Math.Round(perp / 10.0)) * 10;
+                    bins[tBin] = (bins.TryGetValue(tBin, out double curW) ? curW : 0.0) + ov;
+                    pairs.Add((i, j, tBin));
+                }
+            }
+
+            if (bins.Count == 0)
+            {
+                res.DetectedWallThicknessesSummary = "20 cm (200 mm)";
+                return 200.0;
+            }
+
+            int dominantBin = bins.OrderByDescending(kv => kv.Value).First().Key;
+            double maxWeight = bins[dominantBin];
+            var acceptedBins = new HashSet<int>();
+            foreach (var kv in bins)
+            {
+                if (kv.Value >= maxWeight * 0.10)
+                    acceptedBins.Add(kv.Key);
+            }
+
+            // تعميم: ترقية كل زوج خطوط متوازية بسماكة 15 / 20 / 25 سم إلى جدار معتمد بغض النظر عن اسم الطبقة
+            foreach (var p in pairs)
+            {
+                if (!acceptedBins.Contains(p.ThickBin)) continue;
+                var si = segs[p.I];
+                var sj = segs[p.J];
+                if (!si.IsWallLayer) { si.IsWallLayer = true; segs[p.I] = si; res.WallEntityCount++; }
+                if (!sj.IsWallLayer) { sj.IsWallLayer = true; segs[p.J] = sj; res.WallEntityCount++; }
+            }
+
+            var cmLabels = acceptedBins.OrderBy(x => x).Select(mm => $"{mm / 10.0:0.#} cm").ToList();
+            res.DetectedWallThicknessesSummary = string.Join(" / ", cmLabels);
+            return dominantBin;
+        }
+
+        private static double DetectDominantBuildingAngleRad(List<Seg2D> segs, out double angleDeg180Out)
+        {
+            angleDeg180Out = 90.0;
             if (segs == null || segs.Count == 0) return 0.0;
-            const int BinCount = 450; // 0.2 deg per bin over [0, 90) deg
+
+            const int BinCount = 1800; // 0.1 deg per bin over [0, 180) deg (1° to 180° full resolution!)
             var bins = new double[BinCount];
-            double halfPi = Math.PI * 0.5;
 
             foreach (var s in segs)
             {
-                if (s.Length < 450.0) continue;
-                double ang = Math.Atan2(s.B.Y - s.A.Y, s.B.X - s.A.X) % halfPi;
-                if (ang < 0.0) ang += halfPi;
-                double deg = ang * 180.0 / Math.PI;
-                int idx = ((int)(deg * 5.0)) % BinCount;
-                double w = (s.Length * s.Length) * (s.IsWallLayer ? 2.5 : 1.0);
+                if (s.Length < 400.0) continue;
+                double ang = Math.Atan2(s.B.Y - s.A.Y, s.B.X - s.A.X);
+                double deg = (ang * 180.0 / Math.PI) % 180.0;
+                if (deg < 0.0) deg += 180.0;
+                int idx = ((int)Math.Round(deg * 10.0)) % BinCount;
+                double w = (s.Length * s.Length) * (s.IsWallLayer ? 3.0 : 1.0);
                 bins[idx] += w;
             }
 
@@ -544,25 +648,29 @@ namespace HvacDuctPlugin
             }
             if (bestVal <= 0.0) return 0.0;
 
-            double peakDeg = (bestIdx + 0.5) * 0.2;
+            double peakDeg = bestIdx * 0.1;
             double sumW = 0.0, sumD = 0.0;
             for (int i = 0; i < BinCount; i++)
             {
-                double d = (i + 0.5) * 0.2;
+                double d = i * 0.1;
                 double diff = d - peakDeg;
-                if (diff > 45.0) diff -= 90.0;
-                if (diff < -45.0) diff += 90.0;
-                if (Math.Abs(diff) <= 2.2)
+                if (diff > 90.0) diff -= 180.0;
+                if (diff < -90.0) diff += 180.0;
+                if (Math.Abs(diff) <= 1.8)
                 {
                     sumW += bins[i];
                     sumD += bins[i] * (peakDeg + diff);
                 }
             }
 
-            double refinedDeg = sumW > 0.0 ? (sumD / sumW) : peakDeg;
-            while (refinedDeg > 45.0) refinedDeg -= 90.0;
-            while (refinedDeg <= -45.0) refinedDeg += 90.0;
-            return refinedDeg * Math.PI / 180.0;
+            double refined180 = sumW > 0.0 ? (sumD / sumW) : peakDeg;
+            while (refined180 <= 0.0) refined180 += 180.0;
+            while (refined180 > 180.0) refined180 -= 180.0;
+            angleDeg180Out = Math.Round(refined180, 1);
+
+            double rotDeg = refined180 % 90.0;
+            if (rotDeg > 45.0) rotDeg -= 90.0;
+            return rotDeg * Math.PI / 180.0;
         }
 
         private static Point2d RotatePoint2d(Point2d pt, Point2d pivot, double angleRad)
@@ -603,7 +711,6 @@ namespace HvacDuctPlugin
                     if (edgeLen < 680.0) continue;
 
                     Vector2d u = (b - a) / edgeLen;
-                    // للمضلع CCW، المتجه العمودي للداخل هو (-u.Y, u.X)
                     Vector3d inward3 = new Vector3d(-u.Y, u.X, 0.0);
 
                     double startMargin = Math.Min(160.0, edgeLen * 0.15);
@@ -619,7 +726,7 @@ namespace HvacDuctPlugin
                         if (t <= endMargin)
                         {
                             Point2d sample = a + u * t;
-                            bool hasWall = HasParallelWallNearPoint(sample, u, wallSegs, maxPerpMm: 260.0);
+                            bool hasWall = HasParallelWallNearPoint(sample, u, wallSegs, maxPerpMm: 290.0);
                             inGap = !hasWall;
                         }
 
@@ -823,8 +930,10 @@ namespace HvacDuctPlugin
                 double len = Math.Sqrt(Math.Pow(p2.X - p1.X, 2) + Math.Pow(p2.Y - p1.Y, 2));
                 if (len < 60.0 || len > 300000.0) return;
 
-                bool isWall = LooksLikeWallLayer(lyr);
+                bool isConc = LooksLikeConcreteWallLayer(lyr);
+                bool isWall = LooksLikeWallLayer(lyr) || isConc;
                 if (isWall) res.WallEntityCount++;
+                if (isConc) res.ConcreteWallsCount++;
                 allSegments.Add(new Seg2D
                 {
                     A = new Point2d(p1.X, p1.Y),
@@ -878,13 +987,79 @@ namespace HvacDuctPlugin
                 }
                 catch { }
             }
+            else if (ent is Autodesk.AutoCAD.DatabaseServices.Solid sld)
+            {
+                if (IsIgnoredNonWallLayer(lyr)) return;
+                bool isWall = LooksLikeWallLayer(lyr) || LooksLikeConcreteWallLayer(lyr);
+                if (LooksLikeConcreteWallLayer(lyr)) res.ConcreteWallsCount++;
+                Point3d[] pts3 =
+                {
+                    sld.GetPointAt(0).TransformBy(xform),
+                    sld.GetPointAt(1).TransformBy(xform),
+                    sld.GetPointAt(3).TransformBy(xform),
+                    sld.GetPointAt(2).TransformBy(xform)
+                };
+                for (int k = 0; k < 4; k++)
+                {
+                    Point2d a2 = new Point2d(pts3[k].X, pts3[k].Y);
+                    Point2d b2 = new Point2d(pts3[(k + 1) % 4].X, pts3[(k + 1) % 4].Y);
+                    double len = a2.GetDistanceTo(b2);
+                    if (len >= 60.0 && len <= 300000.0)
+                        allSegments.Add(new Seg2D { A = a2, B = b2, Length = len, IsWallLayer = isWall, Layer = lyr });
+                }
+            }
+            else if (ent is Hatch hatch)
+            {
+                // استخراج حدود التهشير الخرساني (AR-CONC / SOLID / ANSI31 على طبقات الخرسانة أو الجدران)
+                string pat = (hatch.PatternName ?? "").ToUpperInvariant();
+                bool isConcHatch = LooksLikeConcreteWallLayer(lyr) || LooksLikeWallLayer(lyr) ||
+                                   pat.Contains("CONC") || pat == "SOLID";
+                if (!isConcHatch) return;
+                if (LooksLikeConcreteWallLayer(lyr) || pat.Contains("CONC")) res.ConcreteWallsCount++;
+
+                for (int lIdx = 0; lIdx < hatch.NumberOfLoops; lIdx++)
+                {
+                    try
+                    {
+                        HatchLoop loop = hatch.GetLoopAt(lIdx);
+                        if (loop.IsPolyline && loop.Polyline != null && loop.Polyline.Count >= 2)
+                        {
+                            int vc = loop.Polyline.Count;
+                            for (int i = 0; i < vc; i++)
+                            {
+                                Point2d pa = loop.Polyline[i].Vertex;
+                                Point2d pb = loop.Polyline[(i + 1) % vc].Vertex;
+                                Point3d p1 = new Point3d(pa.X, pa.Y, 0.0).TransformBy(xform);
+                                Point3d p2 = new Point3d(pb.X, pb.Y, 0.0).TransformBy(xform);
+                                double len = Math.Sqrt(Math.Pow(p2.X - p1.X, 2) + Math.Pow(p2.Y - p1.Y, 2));
+                                if (len >= 80.0 && len <= 300000.0)
+                                    allSegments.Add(new Seg2D { A = new Point2d(p1.X, p1.Y), B = new Point2d(p2.X, p2.Y), Length = len, IsWallLayer = true, Layer = lyr });
+                            }
+                        }
+                        else if (loop.Curves != null)
+                        {
+                            foreach (Curve2d cv in loop.Curves)
+                            {
+                                Point3d p1 = new Point3d(cv.StartPoint.X, cv.StartPoint.Y, 0.0).TransformBy(xform);
+                                Point3d p2 = new Point3d(cv.EndPoint.X, cv.EndPoint.Y, 0.0).TransformBy(xform);
+                                double len = Math.Sqrt(Math.Pow(p2.X - p1.X, 2) + Math.Pow(p2.Y - p1.Y, 2));
+                                if (len >= 80.0 && len <= 300000.0)
+                                    allSegments.Add(new Seg2D { A = new Point2d(p1.X, p1.Y), B = new Point2d(p2.X, p2.Y), Length = len, IsWallLayer = true, Layer = lyr });
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
             else if (ent is DbPolyline pl)
             {
                 if (IsIgnoredNonWallLayer(lyr)) return;
                 if (pl.NumberOfVertices < 2) return;
 
-                bool isWall = LooksLikeWallLayer(lyr);
+                bool isConc = LooksLikeConcreteWallLayer(lyr);
+                bool isWall = LooksLikeWallLayer(lyr) || isConc;
                 if (isWall) res.WallEntityCount++;
+                if (isConc) res.ConcreteWallsCount++;
 
                 int segCount = pl.Closed ? pl.NumberOfVertices : pl.NumberOfVertices - 1;
                 for (int i = 0; i < segCount; i++)
@@ -920,14 +1095,28 @@ namespace HvacDuctPlugin
                         double len = Math.Sqrt(Math.Pow(p2.X - p1.X, 2) + Math.Pow(p2.Y - p1.Y, 2));
                         if (len >= 60.0 && len <= 300000.0)
                         {
-                            allSegments.Add(new Seg2D
+                            Point2d a2 = new Point2d(p1.X, p1.Y);
+                            Point2d b2 = new Point2d(p2.X, p2.Y);
+                            double segW = Math.Max(pl.GetStartWidthAt(i), pl.GetEndWidthAt(i));
+                            if (segW >= 90.0 && segW <= 450.0)
                             {
-                                A = new Point2d(p1.X, p1.Y),
-                                B = new Point2d(p2.X, p2.Y),
-                                Length = len,
-                                IsWallLayer = isWall,
-                                Layer = lyr
-                            });
+                                Vector2d dir2 = (b2 - a2) / len;
+                                Vector2d perp2 = new Vector2d(-dir2.Y, dir2.X) * (segW * 0.5);
+                                allSegments.Add(new Seg2D { A = a2 + perp2, B = b2 + perp2, Length = len, IsWallLayer = true, Layer = lyr });
+                                allSegments.Add(new Seg2D { A = a2 - perp2, B = b2 - perp2, Length = len, IsWallLayer = true, Layer = lyr });
+                                res.ConcreteWallsCount++;
+                            }
+                            else
+                            {
+                                allSegments.Add(new Seg2D
+                                {
+                                    A = a2,
+                                    B = b2,
+                                    Length = len,
+                                    IsWallLayer = isWall,
+                                    Layer = lyr
+                                });
+                            }
                         }
                     }
                 }
@@ -1532,17 +1721,7 @@ namespace HvacDuctPlugin
                 if (L < 25.0) continue;
                 double ux = dx / L, uy = dy / L;
 
-                // تقويم طفيف للأضلاع شبه الأفقية أو شبه الرأسية (ضمن 3.5 درجات)
-                if (Math.Abs(uy) < 0.06)
-                {
-                    ux = ux >= 0.0 ? 1.0 : -1.0;
-                    uy = 0.0;
-                }
-                else if (Math.Abs(ux) < 0.06)
-                {
-                    ux = 0.0;
-                    uy = uy >= 0.0 ? 1.0 : -1.0;
-                }
+                // الحفاظ على الزاوية الفعلية الدقيقة للضلع من 1° إلى 180° بدون إجبارها على 0° أو 90°
 
                 // للمضلع CCW، المتجه العمودي للخارج (من داخل الغرفة نحو الجدار) هو (uy, -ux)
                 double outNx = uy;
@@ -2249,9 +2428,18 @@ namespace HvacDuctPlugin
                    upperLayer.Contains("DOOR") || upperLayer.Contains("OPENING") || upperLayer.Contains("باب") || upperLayer.Contains("ابواب");
         }
 
+        private static bool LooksLikeConcreteWallLayer(string upperLayer)
+        {
+            return upperLayer.Contains("CONC") || upperLayer.Contains("SHEAR") || upperLayer.Contains("CORE") ||
+                   upperLayer.Contains("RC-W") || upperLayer.Contains("RC_W") || upperLayer.Contains("S-WALL") ||
+                   upperLayer.Contains("STRUCT") || upperLayer.Contains("STR-") ||
+                   upperLayer.Contains("خرسان") || upperLayer.Contains("كور");
+        }
+
         private static bool LooksLikeWallLayer(string upperLayer)
         {
             return upperLayer.Contains("WALL") || upperLayer.Contains("PART") || upperLayer.Contains("ARCH") ||
+                   LooksLikeConcreteWallLayer(upperLayer) ||
                    upperLayer.Contains("جدار") || upperLayer.Contains("حوائط") || upperLayer.Contains("حائط") || upperLayer.Contains("معماري");
         }
 
@@ -2458,7 +2646,7 @@ namespace HvacDuctPlugin
     }
 
     /// <summary>
-    /// نافذة معاينة نتائج المسح الذكي للمخطط المعماري
+    /// نافذة معاينة نتائج المسح الذكي مع التحكم في زاوية الشبكة (1° إلى 180°) وسماكة الجدران (15 / 20 / 25 سم)
     /// </summary>
     public class ArchPlanScanPreviewDialog : Window
     {
@@ -2466,16 +2654,21 @@ namespace HvacDuctPlugin
         private readonly CheckBox _chkCorridors;
         private readonly CheckBox _chkStairs;
         private readonly CheckBox _chkDoors;
+        private readonly TextBox _txtGridAngle;
+        private readonly TextBox _txtWallThickCm;
 
         public bool DrawRooms { get; private set; }
         public bool DrawCorridors { get; private set; }
         public bool DrawStairs { get; private set; }
         public bool DrawDoors { get; private set; }
+        public bool ReScanRequested { get; private set; }
+        public double? CustomGridAngleDeg { get; private set; }
+        public double? CustomWallThicknessMm { get; private set; }
 
-        public ArchPlanScanPreviewDialog(ArchPlanScanResult scan)
+        public ArchPlanScanPreviewDialog(ArchPlanScanResult scan, double? currentForcedAngle, double? currentForcedThickMm)
         {
-            Title = "Smart Arch Plan Scanner — Wall-Snapped Rooms, Corridors, Stairs & Doors (v9.6)";
-            Width = 560;
+            Title = "Smart Arch Plan Scanner — 1°–180° Grid & Concrete Walls (v9.7)";
+            Width = 580;
             SizeToContent = SizeToContent.Height;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
             ResizeMode = ResizeMode.NoResize;
@@ -2499,12 +2692,31 @@ namespace HvacDuctPlugin
                 HorizontalAlignment = HorizontalAlignment.Right
             };
 
+            var btnReScan = new Button
+            {
+                Content = "Re-Scan w/ Angle (تحديث الشبكة)",
+                Width = 195,
+                Height = 36,
+                Margin = new Thickness(0, 0, 8, 0),
+                Background = new WpfSolidColorBrush(WpfColor.FromRgb(42, 122, 205)),
+                Foreground = WpfBrushes.White,
+                FontWeight = FontWeights.SemiBold,
+                BorderThickness = new Thickness(0)
+            };
+            btnReScan.Click += (s, e) =>
+            {
+                ParseOverrides();
+                ReScanRequested = true;
+                DialogResult = true;
+                Close();
+            };
+
             var btnDraw = new Button
             {
-                Content = "Generate Closed Polylines & Door Markers (رسم الحدود)",
-                Width = 335,
+                Content = "Generate Boundaries (رسم الحدود)",
+                Width = 245,
                 Height = 36,
-                Margin = new Thickness(0, 0, 10, 0),
+                Margin = new Thickness(0, 0, 8, 0),
                 Background = new WpfSolidColorBrush(WpfColor.FromRgb(35, 160, 95)),
                 Foreground = WpfBrushes.White,
                 FontWeight = FontWeights.Bold,
@@ -2513,6 +2725,8 @@ namespace HvacDuctPlugin
             };
             btnDraw.Click += (s, e) =>
             {
+                ParseOverrides();
+                ReScanRequested = false;
                 DrawRooms = _chkRooms.IsChecked == true;
                 DrawCorridors = _chkCorridors.IsChecked == true;
                 DrawStairs = _chkStairs.IsChecked == true;
@@ -2524,7 +2738,7 @@ namespace HvacDuctPlugin
             var btnCancel = new Button
             {
                 Content = "Cancel",
-                Width = 85,
+                Width = 80,
                 Height = 36,
                 Background = new WpfSolidColorBrush(WpfColor.FromRgb(75, 82, 94)),
                 Foreground = WpfBrushes.White,
@@ -2533,6 +2747,7 @@ namespace HvacDuctPlugin
             };
             btnCancel.Click += (s, e) => { DialogResult = false; Close(); };
 
+            btnRow.Children.Add(btnReScan);
             btnRow.Children.Add(btnDraw);
             btnRow.Children.Add(btnCancel);
             btnBorder.Child = btnRow;
@@ -2541,16 +2756,12 @@ namespace HvacDuctPlugin
             var root = new StackPanel { Margin = new Thickness(16, 14, 16, 12) };
             root.Children.Add(new TextBlock
             {
-                Text = "Architectural Plan Auto-Detection Report (نتائج الفحص التلقائي)",
+                Text = "Architectural & Concrete Plan Scanner (1° to 180° Grid Engine)",
                 FontSize = 15.5,
                 FontWeight = FontWeights.Bold,
                 Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(115, 225, 255)),
                 Margin = new Thickness(0, 0, 0, 8)
             });
-
-            string modeTxt = scan.ExtractedFromLooseLines
-                ? "Loose Lines + Inner-Wall Snapping (تم استخراج ولصق الحدود على الجدران بدقة!)"
-                : "Existing Closed Polylines Mode (بولي لاين مغلقة جاهزة)";
 
             var box = new Border
             {
@@ -2568,13 +2779,44 @@ namespace HvacDuctPlugin
                 TextWrapping = TextWrapping.Wrap,
                 LineHeight = 19,
                 Text =
-                    $"• Detection Engine: {modeTxt}\n" +
-                    $"• Total Detected Spaces: {scan.AllSpaces.Count}  (Rooms: {scan.AllSpaces.Count - scan.Corridors.Count - scan.Stairs.Count})\n" +
-                    $"• Corridors Detected (الطرقة): {scan.Corridors.Count}  (Geometric: {scan.GeometricCorridorsCount})\n" +
-                    $"• Escape Stairs Detected (السلالم): {scan.Stairs.Count}  (Geometric Treads: {scan.GeometricStairsCount})\n" +
-                    $"• Doors Detected (الأبواب): {scan.Doors.Count}  (Exploded Arc+Jamb Doors: {scan.GeometricDoorsCount})"
+                    $"• Active Grid Angle (زاوية الشبكة): {scan.DominantAngleDeg180:0.0}°  (Supports any angle 1° to 180°)\n" +
+                    $"• Learned Wall Thicknesses (سماكة الجدران): {scan.DetectedWallThicknessesSummary}  |  Concrete Walls: {scan.ConcreteWallsCount}\n" +
+                    $"• Total Spaces: {scan.AllSpaces.Count}  (Rooms: {scan.AllSpaces.Count - scan.Corridors.Count - scan.Stairs.Count}, Corridors: {scan.Corridors.Count}, Stairs: {scan.Stairs.Count})\n" +
+                    $"• Doors & Wall Openings Detected (الأبواب والفتحات): {scan.Doors.Count}"
             };
             root.Children.Add(box);
+
+            var grid = new Grid { Margin = new Thickness(0, 0, 0, 8) };
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(290) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(30) });
+            grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(30) });
+
+            var lblA = new TextBlock { Text = "Desired Grid Angle (1°–180° or Auto):", VerticalAlignment = VerticalAlignment.Center, FontSize = 12, Foreground = WpfBrushes.White };
+            _txtGridAngle = new TextBox
+            {
+                Text = currentForcedAngle.HasValue ? currentForcedAngle.Value.ToString("0.#", CultureInfo.InvariantCulture) : "Auto",
+                Height = 24, VerticalContentAlignment = VerticalAlignment.Center, Padding = new Thickness(6, 0, 6, 0),
+                Background = new WpfSolidColorBrush(WpfColor.FromRgb(30, 52, 74)), Foreground = WpfBrushes.White,
+                BorderBrush = new WpfSolidColorBrush(WpfColor.FromRgb(65, 185, 255))
+            };
+            Grid.SetRow(lblA, 0); Grid.SetColumn(lblA, 0);
+            Grid.SetRow(_txtGridAngle, 0); Grid.SetColumn(_txtGridAngle, 1);
+            grid.Children.Add(lblA); grid.Children.Add(_txtGridAngle);
+
+            var lblT = new TextBlock { Text = "Uniform Wall Thickness cm (15 / 20 / 25 or Auto):", VerticalAlignment = VerticalAlignment.Center, FontSize = 12, Foreground = WpfBrushes.White };
+            _txtWallThickCm = new TextBox
+            {
+                Text = currentForcedThickMm.HasValue ? (currentForcedThickMm.Value / 10.0).ToString("0.#", CultureInfo.InvariantCulture) : "Auto",
+                Height = 24, VerticalContentAlignment = VerticalAlignment.Center, Padding = new Thickness(6, 0, 6, 0),
+                Background = new WpfSolidColorBrush(WpfColor.FromRgb(40, 46, 56)), Foreground = WpfBrushes.White,
+                BorderBrush = new WpfSolidColorBrush(WpfColor.FromRgb(82, 94, 110))
+            };
+            Grid.SetRow(lblT, 1); Grid.SetColumn(lblT, 0);
+            Grid.SetRow(_txtWallThickCm, 1); Grid.SetColumn(_txtWallThickCm, 1);
+            grid.Children.Add(lblT); grid.Children.Add(_txtWallThickCm);
+
+            root.Children.Add(grid);
 
             _chkRooms = MakeChk("Draw Room Boundaries on layer ARCH-SCAN-ROOM (Cyan)", true);
             _chkCorridors = MakeChk("Draw Corridor Boundaries on layer ARCH-SCAN-CORR (Green)", true);
@@ -2588,6 +2830,19 @@ namespace HvacDuctPlugin
 
             dock.Children.Add(root);
             Content = dock;
+        }
+
+        private void ParseOverrides()
+        {
+            CustomGridAngleDeg = null;
+            string aTxt = (_txtGridAngle.Text ?? "").Trim().Replace(',', '.');
+            if (double.TryParse(aTxt, NumberStyles.Float, CultureInfo.InvariantCulture, out double deg) && deg >= 1.0 && deg <= 180.0)
+                CustomGridAngleDeg = deg;
+
+            CustomWallThicknessMm = null;
+            string tTxt = (_txtWallThickCm.Text ?? "").Trim().Replace(',', '.');
+            if (double.TryParse(tTxt, NumberStyles.Float, CultureInfo.InvariantCulture, out double cm) && cm >= 8.0 && cm <= 50.0)
+                CustomWallThicknessMm = cm * 10.0;
         }
 
         private CheckBox MakeChk(string txt, bool chk) => new CheckBox
@@ -2607,46 +2862,79 @@ namespace HvacDuctPlugin
             Database db = doc.Database;
             Editor ed = doc.Editor;
 
-            var pko = new PromptKeywordOptions("\nScan entire drawing or select floor area (supports loose lines without polylines)? [All/Select] <All>: ");
+            var pko = new PromptKeywordOptions("\nScan entire drawing or select floor area? [All/Select/Angle] <All>: ");
             pko.Keywords.Add("All");
             pko.Keywords.Add("Select");
+            pko.Keywords.Add("Angle");
             pko.Keywords.Default = "All";
             pko.AllowNone = true;
 
-            PromptResult pkr = ed.GetKeywords(pko);
-            if (pkr.Status == PromptStatus.Cancel) return;
-
+            double? forcedAngle = null;
+            double? forcedThickMm = null;
             IEnumerable<ObjectId> targetIds = null;
-            if (pkr.Status == PromptStatus.OK && pkr.StringResult == "Select")
+
+            while (true)
             {
-                PromptSelectionResult psr = ed.GetSelection();
-                if (psr.Status != PromptStatus.OK || psr.Value.Count == 0) return;
-                targetIds = psr.Value.GetObjectIds();
+                PromptResult pkr = ed.GetKeywords(pko);
+                if (pkr.Status == PromptStatus.Cancel) return;
+
+                if (pkr.Status == PromptStatus.OK && pkr.StringResult == "Angle")
+                {
+                    var pdo = new PromptDoubleOptions("\nEnter Grid Angle in degrees (1 to 180) <Auto>: ")
+                    {
+                        AllowNone = true,
+                        AllowNegative = false,
+                        AllowZero = false
+                    };
+                    PromptDoubleResult pdr = ed.GetDouble(pdo);
+                    if (pdr.Status == PromptStatus.OK && pdr.Value >= 1.0 && pdr.Value <= 180.0)
+                        forcedAngle = pdr.Value;
+                    continue;
+                }
+
+                if (pkr.Status == PromptStatus.OK && pkr.StringResult == "Select")
+                {
+                    PromptSelectionResult psr = ed.GetSelection();
+                    if (psr.Status != PromptStatus.OK || psr.Value.Count == 0) return;
+                    targetIds = psr.Value.GetObjectIds();
+                }
+                break;
             }
 
-            ed.WriteMessage("\n[Arch Scanner] Analyzing walls, exploded door jambs, corridors, stairs & rooms...");
-            ArchPlanScanResult scan = ArchPlanScanner.Scan(db, targetIds, "B", 14.0);
-
-            if (scan.AllSpaces.Count == 0)
+            while (true)
             {
-                ed.WriteMessage("\n[Arch Scanner] No enclosed rooms found. Check that walls form enclosed boundaries and units are in mm.");
+                ed.WriteMessage("\n[Arch Scanner] Analyzing architectural & concrete walls (15/20/25 cm), openings & grid angle (1°–180°)...");
+                ArchPlanScanResult scan = ArchPlanScanner.Scan(db, targetIds, "B", 14.0, forcedAngle, forcedThickMm);
+
+                if (scan.AllSpaces.Count == 0)
+                {
+                    ed.WriteMessage("\n[Arch Scanner] No enclosed rooms found. Check that walls form enclosed boundaries and units are in mm.");
+                    return;
+                }
+
+                var dlg = new ArchPlanScanPreviewDialog(scan, forcedAngle, forcedThickMm);
+                if (AcadApp.ShowModalWindow(dlg) != true) return;
+
+                if (dlg.ReScanRequested)
+                {
+                    forcedAngle = dlg.CustomGridAngleDeg;
+                    forcedThickMm = dlg.CustomWallThicknessMm;
+                    continue;
+                }
+
+                ArchPlanScanner.DrawDetectedBoundariesOnDrawing(
+                    db, scan, dlg.DrawRooms, dlg.DrawCorridors, dlg.DrawStairs, dlg.DrawDoors);
+
+                ed.WriteMessage(
+                    $"\n[Arch Scanner] Complete! Grid={scan.DominantAngleDeg180:0.0}°, Wall Thick={scan.DetectedWallThicknessesSummary} | " +
+                    $"{scan.AllSpaces.Count} spaces ({scan.Corridors.Count} corridor(s), {scan.Stairs.Count} stair(s), {scan.Doors.Count} door(s)).");
                 return;
             }
-
-            var dlg = new ArchPlanScanPreviewDialog(scan);
-            if (AcadApp.ShowModalWindow(dlg) != true) return;
-
-            ArchPlanScanner.DrawDetectedBoundariesOnDrawing(
-                db, scan, dlg.DrawRooms, dlg.DrawCorridors, dlg.DrawStairs, dlg.DrawDoors);
-
-            ed.WriteMessage(
-                $"\n[Arch Scanner] Complete! Generated wall-snapped boundaries for {scan.AllSpaces.Count} spaces " +
-                $"({scan.Corridors.Count} corridor(s), {scan.Stairs.Count} stair(s), {scan.Doors.Count} door(s)).");
         }
     }
 
     // =========================================================================
-    // محمّل مخططات DXF أو اللوحة الحالية (مع توحيد تلقائي للوحدات إلى الملليمتر)
+    // محمّل مخططات DXF أو اللوحة الحالية (يدعم أي زاوية شبكة من 1° إلى 180°)
     // =========================================================================
     public static class ArchPlanDxfLoader
     {
@@ -2657,58 +2945,80 @@ namespace HvacDuctPlugin
             out string sourceLabel)
         {
             sourceLabel = "Current Drawing";
+            double? forcedAngle = null;
 
-            var pko = new PromptKeywordOptions(
-                $"\n[{disciplineTitle}] Choose Architectural Plan Source [CurrentAll/SelectArea/ImportDXF] <CurrentAll>: ");
-            pko.Keywords.Add("CurrentAll");
-            pko.Keywords.Add("SelectArea");
-            pko.Keywords.Add("ImportDXF");
-            pko.Keywords.Default = "CurrentAll";
-            pko.AllowNone = true;
-
-            PromptResult pkr = ed.GetKeywords(pko);
-            if (pkr.Status == PromptStatus.Cancel)
-                return null;
-
-            string choice = pkr.Status == PromptStatus.OK ? pkr.StringResult : "CurrentAll";
-
-            if (choice == "SelectArea")
+            while (true)
             {
-                PromptSelectionResult psr = ed.GetSelection();
-                if (psr.Status != PromptStatus.OK || psr.Value.Count == 0)
-                    return null;
-                sourceLabel = $"Selected Area ({psr.Value.Count} entities)";
-                ed.WriteMessage($"\n[{disciplineTitle}] Scanning selected architectural geometry...");
-                return ArchPlanScanner.Scan(db, psr.Value.GetObjectIds(), "B", 14.0);
-            }
+                string angHint = forcedAngle.HasValue ? $"{forcedAngle.Value:0.#}°" : "Auto 1°-180°";
+                var pko = new PromptKeywordOptions(
+                    $"\n[{disciplineTitle}] Plan Source (Grid={angHint}) [CurrentAll/SelectArea/ImportDXF/GridAngle] <CurrentAll>: ");
+                pko.Keywords.Add("CurrentAll");
+                pko.Keywords.Add("SelectArea");
+                pko.Keywords.Add("ImportDXF");
+                pko.Keywords.Add("GridAngle");
+                pko.Keywords.Default = "CurrentAll";
+                pko.AllowNone = true;
 
-            if (choice == "ImportDXF")
-            {
-                var ofd = new Microsoft.Win32.OpenFileDialog
+                PromptResult pkr = ed.GetKeywords(pko);
+                if (pkr.Status == PromptStatus.Cancel)
+                    return null;
+
+                string choice = pkr.Status == PromptStatus.OK ? pkr.StringResult : "CurrentAll";
+
+                if (choice == "GridAngle")
                 {
-                    Title = $"{disciplineTitle} — Select Architectural DXF File",
-                    Filter = "AutoCAD DXF Files (*.dxf)|*.dxf|All Files (*.*)|*.*",
-                    CheckFileExists = true
-                };
-                if (ofd.ShowDialog() != true || string.IsNullOrWhiteSpace(ofd.FileName))
-                    return null;
-
-                string dxfPath = ofd.FileName;
-                sourceLabel = System.IO.Path.GetFileName(dxfPath);
-                ed.WriteMessage($"\n[{disciplineTitle}] Importing DXF '{sourceLabel}' into drawing and scanning...");
-
-                var importedIds = ImportDxfIntoCurrentSpace(db, ed, dxfPath);
-                if (importedIds.Count == 0)
-                {
-                    ed.WriteMessage("\n[DXF Import] Could not import entities from DXF file.");
-                    return null;
+                    var pdo = new PromptDoubleOptions("\nEnter Grid Angle in degrees (1 to 180) <Auto>: ")
+                    {
+                        AllowNone = true,
+                        AllowNegative = false,
+                        AllowZero = false
+                    };
+                    PromptDoubleResult pdr = ed.GetDouble(pdo);
+                    if (pdr.Status == PromptStatus.OK && pdr.Value >= 1.0 && pdr.Value <= 180.0)
+                        forcedAngle = pdr.Value;
+                    else
+                        forcedAngle = null;
+                    continue;
                 }
 
-                return ArchPlanScanner.Scan(db, importedIds, "B", 14.0);
-            }
+                if (choice == "SelectArea")
+                {
+                    PromptSelectionResult psr = ed.GetSelection();
+                    if (psr.Status != PromptStatus.OK || psr.Value.Count == 0)
+                        return null;
+                    sourceLabel = $"Selected Area ({psr.Value.Count} entities, Grid={angHint})";
+                    ed.WriteMessage($"\n[{disciplineTitle}] Scanning selected architectural & concrete geometry...");
+                    return ArchPlanScanner.Scan(db, psr.Value.GetObjectIds(), "B", 14.0, forcedAngle);
+                }
 
-            ed.WriteMessage($"\n[{disciplineTitle}] Scanning entire current drawing (walls, doors, rooms, corridors, stairs, shafts & columns)...");
-            return ArchPlanScanner.Scan(db, null, "B", 14.0);
+                if (choice == "ImportDXF")
+                {
+                    var ofd = new Microsoft.Win32.OpenFileDialog
+                    {
+                        Title = $"{disciplineTitle} — Select Architectural DXF File",
+                        Filter = "AutoCAD DXF Files (*.dxf)|*.dxf|All Files (*.*)|*.*",
+                        CheckFileExists = true
+                    };
+                    if (ofd.ShowDialog() != true || string.IsNullOrWhiteSpace(ofd.FileName))
+                        return null;
+
+                    string dxfPath = ofd.FileName;
+                    sourceLabel = $"{System.IO.Path.GetFileName(dxfPath)} (Grid={angHint})";
+                    ed.WriteMessage($"\n[{disciplineTitle}] Importing DXF '{sourceLabel}' into drawing and scanning...");
+
+                    var importedIds = ImportDxfIntoCurrentSpace(db, ed, dxfPath);
+                    if (importedIds.Count == 0)
+                    {
+                        ed.WriteMessage("\n[DXF Import] Could not import entities from DXF file.");
+                        return null;
+                    }
+
+                    return ArchPlanScanner.Scan(db, importedIds, "B", 14.0, forcedAngle);
+                }
+
+                ed.WriteMessage($"\n[{disciplineTitle}] Scanning entire current drawing (concrete & masonry walls, doors, rooms, corridors, stairs)...");
+                return ArchPlanScanner.Scan(db, null, "B", 14.0, forcedAngle);
+            }
         }
 
         private static List<ObjectId> ImportDxfIntoCurrentSpace(Database destDb, Editor ed, string dxfPath)
@@ -2833,7 +3143,7 @@ namespace HvacDuctPlugin
             var doors = scan.Doors ?? new List<DetectedArchDoor>();
             var wallSegs = scan.WallSegments ?? new List<(Point2d A, Point2d B)>();
 
-            _rotAngle = Math.Abs(scan.DominantAngleRad) > (1.5 * Math.PI / 180.0) ? scan.DominantAngleRad : 0.0;
+            _rotAngle = Math.Abs(scan.DominantAngleRad) > (0.4 * Math.PI / 180.0) ? scan.DominantAngleRad : 0.0;
             _pivot = new Point2d((scan.PlanMinX + scan.PlanMaxX) * 0.5, (scan.PlanMinY + scan.PlanMaxY) * 0.5);
 
             double rMinX = scan.PlanMinX, rMinY = scan.PlanMinY, rMaxX = scan.PlanMaxX, rMaxY = scan.PlanMaxY;

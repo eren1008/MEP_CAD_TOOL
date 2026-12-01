@@ -1514,18 +1514,71 @@ namespace HvacDuctPlugin
                 sol.MinStairDoorSeparationM = minSep < 1e20 ? minSep : 0.0;
             }
 
-            // 1. بناء شبكة المشي المتعامدة الدقيقة داخل الطرَق والممرات وعتبات الأبواب فقط (ممنوع اختراق الجدران!)
-            double step = Math.Max(160.0, Math.Max(w, h) / 92.0);
-            int nx = Math.Max(16, Math.Min(110, (int)Math.Ceiling(w / step)));
-            int ny = Math.Max(16, Math.Min(110, (int)Math.Ceiling(h / step)));
-            double dx = w / nx;
-            double dy = h / ny;
+            // 1. كشف زاوية ميل الممرات (1° إلى 180°) وبناء شبكة المشي محاذية لها تماماً
+            double corrAngleRad = 0.0;
+            Point2d corrPivot = new Point2d((minX + maxX) * 0.5, (minY + maxY) * 0.5);
+            if (corridors.Count > 0 && corridors[0].Poly != null && corridors[0].Poly.Count >= 2)
+            {
+                double bestEdgeL = 0.0;
+                foreach (var cz in corridors)
+                {
+                    if (cz.Poly == null) continue;
+                    for (int i = 0; i < cz.Poly.Count; i++)
+                    {
+                        Point2d a = cz.Poly[i];
+                        Point2d b = cz.Poly[(i + 1) % cz.Poly.Count];
+                        double eL = a.GetDistanceTo(b);
+                        if (eL > bestEdgeL)
+                        {
+                            bestEdgeL = eL;
+                            double deg = (Math.Atan2(b.Y - a.Y, b.X - a.X) * 180.0 / Math.PI) % 90.0;
+                            if (deg < 0.0) deg += 90.0;
+                            if (deg > 45.0) deg -= 90.0;
+                            corrAngleRad = deg * Math.PI / 180.0;
+                        }
+                    }
+                }
+            }
+
+            Point2d ToLocalPt(Point2d wp)
+            {
+                if (Math.Abs(corrAngleRad) < 0.007) return wp;
+                double c = Math.Cos(-corrAngleRad), s = Math.Sin(-corrAngleRad);
+                double vx = wp.X - corrPivot.X, vy = wp.Y - corrPivot.Y;
+                return new Point2d(corrPivot.X + vx * c - vy * s, corrPivot.Y + vx * s + vy * c);
+            }
+            Point2d ToWorldPt(Point2d lp)
+            {
+                if (Math.Abs(corrAngleRad) < 0.007) return lp;
+                double c = Math.Cos(corrAngleRad), s = Math.Sin(corrAngleRad);
+                double vx = lp.X - corrPivot.X, vy = lp.Y - corrPivot.Y;
+                return new Point2d(corrPivot.X + vx * c - vy * s, corrPivot.Y + vx * s + vy * c);
+            }
+
+            double lMinX = minX, lMinY = minY, lMaxX = maxX, lMaxY = maxY;
+            if (Math.Abs(corrAngleRad) >= 0.007)
+            {
+                lMinX = double.MaxValue; lMinY = double.MaxValue; lMaxX = double.MinValue; lMaxY = double.MinValue;
+                foreach (var fp in floorPoly)
+                {
+                    Point2d lp = ToLocalPt(fp);
+                    if (lp.X < lMinX) lMinX = lp.X; if (lp.Y < lMinY) lMinY = lp.Y;
+                    if (lp.X > lMaxX) lMaxX = lp.X; if (lp.Y > lMaxY) lMaxY = lp.Y;
+                }
+            }
+            double lwSpan = Math.Max(300.0, lMaxX - lMinX);
+            double lhSpan = Math.Max(300.0, lMaxY - lMinY);
+
+            double step = Math.Max(160.0, Math.Max(lwSpan, lhSpan) / 92.0);
+            int nx = Math.Max(16, Math.Min(110, (int)Math.Ceiling(lwSpan / step)));
+            int ny = Math.Max(16, Math.Min(110, (int)Math.Ceiling(lhSpan / step)));
+            double dx = lwSpan / nx;
+            double dy = lhSpan / ny;
 
             var walkable = new bool[ny, nx];
             var centers = new Point3d[ny, nx];
             var corrPolys = corridors.Select(c => c.Poly).ToList();
 
-            // جمع كل عتبات الأبواب (أبواب الغرف + أبواب السلالم) لفتح بوابات عبور تربط الممرات ببعضها
             var allDoorThresholds = new List<Point3d>();
             if (rooms != null)
                 foreach (var rm in rooms)
@@ -1537,10 +1590,11 @@ namespace HvacDuctPlugin
             {
                 for (int c = 0; c < nx; c++)
                 {
-                    double cx = minX + (c + 0.5) * dx;
-                    double cy = minY + (r + 0.5) * dy;
+                    double lx = lMinX + (c + 0.5) * dx;
+                    double ly = lMinY + (r + 0.5) * dy;
+                    Point2d p2 = ToWorldPt(new Point2d(lx, ly));
+                    double cx = p2.X, cy = p2.Y;
                     centers[r, c] = new Point3d(cx, cy, 0.0);
-                    Point2d p2 = new Point2d(cx, cy);
 
                     bool inAnyCorridor = false;
                     foreach (var cp in corrPolys)
