@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'New Release Version (e.g. 8.3.0, 8.4.0, 9.1.0)'
+        description: 'New Release Version (e.g. 9.1.1)'
         required: true
-        default: '9.1.0'
+        default: '9.1.1'
       release_notes:
         description: 'Release Notes shown inside AutoCAD Update window (ما الجديد في التحديث)'
         required: false
@@ -22,6 +22,19 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
+      - name: Locate Project Root
+        shell: pwsh
+        run: |
+          $proj = Get-ChildItem -Recurse -Filter "MepCadPlugin_AutoCAD2020_2024.csproj" | Select-Object -First 1
+          if (-not $proj) {
+            Write-Host "::error::MepCadPlugin_AutoCAD2020_2024.csproj not found in repository! Please upload the 3 .csproj files alongside src/ and Installer/."
+            Get-ChildItem -Recurse -Depth 2 | Select-Object FullName
+            exit 1
+          }
+          $projDir = $proj.DirectoryName
+          Write-Host "Found project root at: $projDir"
+          "PROJ_DIR=$projDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
       - name: Setup .NET 8 & .NET 10 SDKs
         uses: actions/setup-dotnet@v4
         with:
@@ -36,10 +49,11 @@ jobs:
           REPO_SLUG: ${{ github.repository }}
           WEBHOOK_SECRET: ${{ secrets.NOTIFICATION_WEBHOOK_URL }}
         run: |
+          Set-Location $env:PROJ_DIR
           $ver = $env:NEW_VER.TrimStart('v', 'V')
           $manifestUrl = "https://github.com/$($env:REPO_SLUG)/releases/latest/download/version.json"
 
-          # 1. Update LicenseConfig.cs (CurrentVersion, UpdateManifestUrl, and optional Webhook secret)
+          # 1. Update LicenseConfig.cs
           $lcPath = "src/LicenseConfig.cs"
           $lc = Get-Content $lcPath -Raw -Encoding UTF8
           $lc = $lc -replace 'CurrentVersion\s*=\s*"[^"]*"', "CurrentVersion = `"$ver`""
@@ -67,24 +81,33 @@ jobs:
       - name: Build AutoCAD 2020-2024 (.NET 4.7)
         shell: pwsh
         run: |
+          Set-Location $env:PROJ_DIR
+          $ErrorActionPreference = "Stop"
           if (Test-Path obj) { Remove-Item obj -Recurse -Force }
           dotnet build MepCadPlugin_AutoCAD2020_2024.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force -Path "Installer/HvacDuctTool.bundle/Contents/2020_2024" | Out-Null
           Copy-Item "bin/Release/2020_2024/HvacDuctPlugin.dll" "Installer/HvacDuctTool.bundle/Contents/2020_2024/HvacDuctPlugin.dll" -Force
 
       - name: Build AutoCAD 2025-2026 (.NET 8.0)
         shell: pwsh
         run: |
+          Set-Location $env:PROJ_DIR
+          $ErrorActionPreference = "Stop"
           if (Test-Path obj) { Remove-Item obj -Recurse -Force }
           dotnet build MepCadPlugin_AutoCAD2025_2026.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force -Path "Installer/HvacDuctTool.bundle/Contents/2025_2026" | Out-Null
           Copy-Item "bin/Release/2025_2026/HvacDuctPlugin.dll" "Installer/HvacDuctTool.bundle/Contents/2025_2026/HvacDuctPlugin.dll" -Force
 
       - name: Build AutoCAD 2027 (.NET 10.0)
         shell: pwsh
         run: |
+          Set-Location $env:PROJ_DIR
+          $ErrorActionPreference = "Stop"
           if (Test-Path obj) { Remove-Item obj -Recurse -Force }
           dotnet build MepCadPlugin_AutoCAD2027.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force -Path "Installer/HvacDuctTool.bundle/Contents/2027" | Out-Null
           Copy-Item "bin/Release/2027/HvacDuctPlugin.dll" "Installer/HvacDuctTool.bundle/Contents/2027/HvacDuctPlugin.dll" -Force
 
@@ -93,6 +116,7 @@ jobs:
         env:
           NEW_VER: ${{ github.event.inputs.version }}
         run: |
+          Set-Location $env:PROJ_DIR
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) {
             choco install innosetup -y --no-progress
@@ -105,13 +129,14 @@ jobs:
           $latestExe = "Installer/Output/MepCadTool_Setup_Latest.exe"
           Copy-Item $versionedExe $latestExe -Force
 
-      - name: Generate version.json Manifest
+      - name: Generate version.json & Stage Release Files
         shell: pwsh
         env:
           NEW_VER: ${{ github.event.inputs.version }}
           NOTES: ${{ github.event.inputs.release_notes }}
           REPO_SLUG: ${{ github.repository }}
         run: |
+          Set-Location $env:PROJ_DIR
           $ver = $env:NEW_VER.TrimStart('v', 'V')
           $manifest = [ordered]@{
             version      = $ver
@@ -120,6 +145,12 @@ jobs:
             installerUrl = "https://github.com/$($env:REPO_SLUG)/releases/latest/download/MepCadTool_Setup_Latest.exe"
           }
           $manifest | ConvertTo-Json -Depth 3 | Set-Content "Installer/Output/version.json" -Encoding UTF8
+
+          $stageDir = Join-Path $env:GITHUB_WORKSPACE "release_artifacts"
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          Copy-Item "Installer/Output/MepCadTool_Setup_Latest.exe" $stageDir -Force
+          Copy-Item "Installer/Output/MepCadTool_Setup_AutoCAD_2020_2027_v*.exe" $stageDir -Force
+          Copy-Item "Installer/Output/version.json" $stageDir -Force
           Get-Content "Installer/Output/version.json"
 
       - name: Publish GitHub Release
@@ -129,6 +160,6 @@ jobs:
           name: MEP CAD Tool v${{ github.event.inputs.version }}
           body: ${{ github.event.inputs.release_notes }}
           files: |
-            Installer/Output/MepCadTool_Setup_Latest.exe
-            Installer/Output/MepCadTool_Setup_AutoCAD_2020_2027_v*.exe
-            Installer/Output/version.json
+            release_artifacts/MepCadTool_Setup_Latest.exe
+            release_artifacts/MepCadTool_Setup_AutoCAD_2020_2027_v*.exe
+            release_artifacts/version.json
