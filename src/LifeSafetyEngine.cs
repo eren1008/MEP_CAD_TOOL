@@ -2682,7 +2682,7 @@ namespace HvacDuctPlugin
                 TextHeight = 46.0,
                 Attachment = AttachmentPoint.MiddleCenter,
                 ColorIndex = red,
-                Contents = $"O.L\P(M²/P)\P{factorM2PerPerson:0.00}"
+                Contents = $"O.L\\P(M²/P)\\P{factorM2PerPerson:0.00}"
             };
             var txtArea = new MText
             {
@@ -2691,7 +2691,7 @@ namespace HvacDuctPlugin
                 TextHeight = 46.0,
                 Attachment = AttachmentPoint.MiddleCenter,
                 ColorIndex = red,
-                Contents = $"AREA\P(M²)\P{areaM2:0.00}"
+                Contents = $"AREA\\P(M²)\\P{areaM2:0.00}"
             };
             var txtOcc = new MText
             {
@@ -2700,7 +2700,7 @@ namespace HvacDuctPlugin
                 TextHeight = 52.0,
                 Attachment = AttachmentPoint.MiddleCenter,
                 ColorIndex = red,
-                Contents = $"OCCUPANT\P{actualPersons}"
+                Contents = $"OCCUPANT\\P{actualPersons}"
             };
             space.AppendEntity(txtOl); tr.AddNewlyCreatedDBObject(txtOl, true);
             space.AppendEntity(txtArea); tr.AddNewlyCreatedDBObject(txtArea, true);
