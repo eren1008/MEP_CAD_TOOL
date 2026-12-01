@@ -330,12 +330,12 @@ namespace HvacDuctPlugin
             using (Transaction tr = db.TransactionManager.StartTransaction())
             {
                 LayerTable lt = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
-                CreateLayer(tr, lt, Wall1HrLayer, 3);        // أخضر - 1 ساعة
-                CreateLayer(tr, lt, Wall2HrLayer, 1);        // أحمر - 2 ساعة
+                CreateLayer(tr, lt, Wall1HrLayer, 4);        // سماوي/أزرق - 1 ساعة
+                CreateLayer(tr, lt, Wall2HrLayer, 5);        // أزرق - 2 ساعة (مطابق لمخطط السلامة المعتمد)
                 CreateLayer(tr, lt, Wall3HrLayer, 6);        // ماجنتا - 3 ساعات
-                CreateLayer(tr, lt, Wall4HrLayer, 210);      // أرجواني داكن - 4 ساعات
-                CreateLayer(tr, lt, SmokeBarrierLayer, 4);   // سماوي - حاجز دخان
-                CreateLayer(tr, lt, OccLoadLayer, 5);        // أزرق - حمل الإشغال
+                CreateLayer(tr, lt, Wall4HrLayer, 1);        // أحمر - 4 ساعات
+                CreateLayer(tr, lt, SmokeBarrierLayer, 2);   // أصفر - حاجز دخان / ممر محمي
+                CreateLayer(tr, lt, OccLoadLayer, 1);        // أحمر - دائرة حمل الإشغال المقسمة
                 CreateLayer(tr, lt, TravelPassLayer, 3);     // أخضر - مسار هروب محقق
                 CreateLayer(tr, lt, TravelFailLayer, 1);     // أحمر - مسار هروب متجاوز
                 CreateLayer(tr, lt, StairLayer, 2);          // أصفر - سلالم الهروب
@@ -374,11 +374,11 @@ namespace HvacDuctPlugin
         {
             switch (rating)
             {
-                case FireWallRating.Hour1: return 3;
-                case FireWallRating.Hour2: return 1;
+                case FireWallRating.Hour1: return 4;
+                case FireWallRating.Hour2: return 5;
                 case FireWallRating.Hour3: return 6;
-                case FireWallRating.Hour4: return 210;
-                default: return 4;
+                case FireWallRating.Hour4: return 1;
+                default: return 2;
             }
         }
 
@@ -2644,51 +2644,72 @@ namespace HvacDuctPlugin
 
         private void DrawOccupantLoadSymbol(Database db, Point3d center, double areaM2, OccupantLoadDialog dlg)
         {
-            double r = 270.0;
-            double boxX1 = center.X + r + 55.0;
-            double boxX2 = center.X + r + 1150.0;
-            double topY = center.Y + r;
-            double botY = center.Y - r;
-            double personsBoxBot = botY - 235.0;
-
             using (Transaction tr = db.TransactionManager.StartTransaction())
             {
                 BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
-
-                // 1. الدائرة التي بداخلها مساحة الحمل بالمتر مربع (Load Factor m²/person)
-                var cOuter = new Circle(center, Vector3d.ZAxis, r) { Layer = LifeSafetyCatalog.OccLoadLayer, ColorIndex = 4 };
-                var cInner = new Circle(center, Vector3d.ZAxis, r * 0.88) { Layer = LifeSafetyCatalog.OccLoadLayer, ColorIndex = 4 };
-                space.AppendEntity(cOuter);
-                tr.AddNewlyCreatedDBObject(cOuter, true);
-                space.AppendEntity(cInner);
-                tr.AddNewlyCreatedDBObject(cInner, true);
-
-                AddTxt(tr, space, $"{dlg.LoadFactorM2PerPerson:0.00}", new Point3d(center.X, center.Y + 55.0, 0), 105.0, AttachmentPoint.MiddleCenter, 7);
-                AddTxt(tr, space, "m²/P", new Point3d(center.X, center.Y - 75.0, 0), 85.0, AttachmentPoint.MiddleCenter, 4);
-
-                // تخزين بيانات حمل الإشغال في XData على الدائرة الرئيسية لحصر كامل المبنى في الـ Legend
-                LifeSafetyCatalog.AttachXData(
-                    tr, db, cOuter, "OCC_LOAD", dlg.GroupCode,
-                    $"{dlg.SpaceTitle} ({dlg.LoadFactorM2PerPerson:0.00} m²/P)",
-                    areaM2, dlg.ActualPersons);
-
-                // 2. الصندوق بجانب الدائرة: اسم الفراغ + مساحة الغرفة بالمتر المربع
-                AddLn(tr, space, center.X + r, center.Y, boxX1, center.Y, 4);
-                AddBox(tr, space, boxX1, botY, boxX2, topY, 12.0, 4);
-                AddLn(tr, space, boxX1, center.Y, boxX2, center.Y, 4);
-
-                double boxMidX = (boxX1 + boxX2) * 0.5;
-                AddTxt(tr, space, $"{dlg.SpaceTitle} [{dlg.GroupCode}]", new Point3d(boxMidX, (center.Y + topY) * 0.5, 0), 95.0, AttachmentPoint.MiddleCenter, 2);
-                AddTxt(tr, space, $"Area: {areaM2:0.00} m²", new Point3d(boxMidX, (center.Y + botY) * 0.5, 0), 105.0, AttachmentPoint.MiddleCenter, 7);
-
-                // 3. الصندوق السفلي تحتهم: عدد الأشخاص الفعلي
-                AddBox(tr, space, center.X - r, personsBoxBot, boxX2, botY - 25.0, 14.0, 3);
-                double fullMidX = (center.X - r + boxX2) * 0.5;
-                double fullMidY = (personsBoxBot + (botY - 25.0)) * 0.5;
-                AddTxt(tr, space, $"OCCUPANT LOAD: {dlg.ActualPersons} PERSONS", new Point3d(fullMidX, fullMidY, 0), 110.0, AttachmentPoint.MiddleCenter, 3);
-
+                DrawDividedOccupantCircle(
+                    tr, db, space, center, dlg.LoadFactorM2PerPerson, areaM2, dlg.ActualPersons,
+                    dlg.GroupCode, dlg.SpaceTitle);
                 tr.Commit();
             }
+        }
+
+        /// <summary>
+        /// يرسم دائرة حمل الإشغال الحمراء المقسمة (O.L M²/P | AREA M² / OCCUPANT) مطابقة لمخطط السلامة المعتمد
+        /// </summary>
+        public static void DrawDividedOccupantCircle(
+            Transaction tr, Database db, BlockTableRecord space,
+            Point3d center, double factorM2PerPerson, double areaM2, int actualPersons,
+            string groupCode, string spaceTitle)
+        {
+            double r = 295.0;
+            short red = 1;
+            string lyr = LifeSafetyCatalog.OccLoadLayer;
+
+            var cOuter = new Circle(center, Vector3d.ZAxis, r) { Layer = lyr, ColorIndex = red };
+            space.AppendEntity(cOuter);
+            tr.AddNewlyCreatedDBObject(cOuter, true);
+
+            var hLine = new Line(new Point3d(center.X - r, center.Y, 0.0), new Point3d(center.X + r, center.Y, 0.0)) { Layer = lyr, ColorIndex = red };
+            var vLine = new Line(new Point3d(center.X, center.Y, 0.0), new Point3d(center.X, center.Y + r, 0.0)) { Layer = lyr, ColorIndex = red };
+            space.AppendEntity(hLine); tr.AddNewlyCreatedDBObject(hLine, true);
+            space.AppendEntity(vLine); tr.AddNewlyCreatedDBObject(vLine, true);
+
+            var txtOl = new MText
+            {
+                Layer = lyr,
+                Location = new Point3d(center.X - r * 0.44, center.Y + r * 0.42, 0.0),
+                TextHeight = 46.0,
+                Attachment = AttachmentPoint.MiddleCenter,
+                ColorIndex = red,
+                Contents = $"O.L\P(M²/P)\P{factorM2PerPerson:0.00}"
+            };
+            var txtArea = new MText
+            {
+                Layer = lyr,
+                Location = new Point3d(center.X + r * 0.44, center.Y + r * 0.42, 0.0),
+                TextHeight = 46.0,
+                Attachment = AttachmentPoint.MiddleCenter,
+                ColorIndex = red,
+                Contents = $"AREA\P(M²)\P{areaM2:0.00}"
+            };
+            var txtOcc = new MText
+            {
+                Layer = lyr,
+                Location = new Point3d(center.X, center.Y - r * 0.44, 0.0),
+                TextHeight = 52.0,
+                Attachment = AttachmentPoint.MiddleCenter,
+                ColorIndex = red,
+                Contents = $"OCCUPANT\P{actualPersons}"
+            };
+            space.AppendEntity(txtOl); tr.AddNewlyCreatedDBObject(txtOl, true);
+            space.AppendEntity(txtArea); tr.AddNewlyCreatedDBObject(txtArea, true);
+            space.AppendEntity(txtOcc); tr.AddNewlyCreatedDBObject(txtOcc, true);
+
+            LifeSafetyCatalog.AttachXData(
+                tr, db, cOuter, "OCC_LOAD", groupCode ?? "B",
+                $"{spaceTitle} ({factorM2PerPerson:0.00} m²/P)",
+                areaM2, actualPersons);
         }
 
         // ---------------------------------------------------------------------
@@ -3069,21 +3090,21 @@ namespace HvacDuctPlugin
                     originPt + new Vector3d(0, -(pr + 65.0), 0),
                     110.0, AttachmentPoint.TopCenter, 2);
 
-                // 2. رسم مسارات Travel Distance المتعامدة حتى أبواب السلالم
+                // 2. رسم مسارات Travel Distance المتعامدة باللون الأخضر مع أسهم الاتجاه وصناديق القياس [TD1 = XX.XX M]
                 for (int idx = 0; idx < routesToDraw.Count; idx++)
                 {
                     var rt = routesToDraw[idx];
                     if (rt.PathPoints.Count < 2) continue;
 
                     bool pass = rt.TotalLengthM <= maxTravelM + 0.05;
-                    short color = !pass ? (short)1 : (idx == 0 ? (short)3 : (idx == 1 ? (short)30 : (short)4));
+                    short greenCol = pass ? (short)3 : (short)1;
                     string layer = pass ? LifeSafetyCatalog.TravelPassLayer : LifeSafetyCatalog.TravelFailLayer;
 
                     var pl = new DbPolyline(rt.PathPoints.Count);
                     for (int k = 0; k < rt.PathPoints.Count; k++)
-                        pl.AddVertexAt(k, new Point2d(rt.PathPoints[k].X, rt.PathPoints[k].Y), 0.0, idx == 0 ? 42.0 : 28.0, idx == 0 ? 42.0 : 28.0);
+                        pl.AddVertexAt(k, new Point2d(rt.PathPoints[k].X, rt.PathPoints[k].Y), 0.0, idx == 0 ? 55.0 : 42.0, idx == 0 ? 55.0 : 42.0);
                     pl.Layer = layer;
-                    pl.ColorIndex = color;
+                    pl.ColorIndex = greenCol;
                     space.AppendEntity(pl);
                     tr.AddNewlyCreatedDBObject(pl, true);
 
@@ -3091,9 +3112,7 @@ namespace HvacDuctPlugin
                         tr, db, pl, "TRAVEL_PATH", idx == 0 ? "PRIMARY" : "SECONDARY",
                         $"{sol.OriginRoomName} -> {rt.StairName}", rt.TotalLengthM, maxTravelM);
 
-                    string statusTxt = pass ? "OK" : $"EXCEEDS {maxTravelM:0}m!";
-                    string rankLabel = idx == 0 ? "1st (NEAREST)" : idx == 1 ? "2nd" : $"#{idx + 1}";
-
+                    string tdPrefix = idx == 0 ? "TD1" : $"TD{idx + 1}";
                     int segCount = rt.PathPoints.Count - 1;
                     for (int s = 0; s < segCount; s++)
                     {
@@ -3102,18 +3121,18 @@ namespace HvacDuctPlugin
                         double segM = a.DistanceTo(b) / 1000.0;
                         if (segM < 0.05) continue;
 
-                        bool isHorz = Math.Abs(b.X - a.X) >= Math.Abs(b.Y - a.Y);
-                        string axisLbl = isHorz ? $"X={segM:0.0}m" : $"Y={segM:0.0}m";
+                        DrawDirectionalArrowsAlongSegment(tr, space, a, b, layer, greenCol);
 
                         if (s == segCount - 1)
                         {
-                            string fullLbl = $"{axisLbl}\\P[{rankLabel}] TO {rt.StairName}: X({rt.TotalDxM:0.0})+Y({rt.TotalDyM:0.0}) = {rt.TotalLengthM:0.00} m [{statusTxt}]";
-                            PlaceLabelAlongSegment(tr, space, a, b, fullLbl, 105.0, color, idx % 2 == 1);
-                            DrawEndpointArrow(tr, space, a, b, layer, color);
+                            string boxLbl = $"{tdPrefix}= {rt.TotalLengthM:0.00} M";
+                            PlaceBoxedInlineTravelLabel(tr, space, a, b, boxLbl, 95.0, greenCol);
+                            DrawEndpointArrow(tr, space, a, b, layer, greenCol);
                         }
-                        else if (segM >= 1.2)
+                        else if (segM >= 2.2)
                         {
-                            PlaceLabelAlongSegment(tr, space, a, b, axisLbl, 90.0, color, idx % 2 == 1);
+                            string legLbl = $"{tdPrefix}= {segM:0.00} M";
+                            PlaceBoxedInlineTravelLabel(tr, space, a, b, legLbl, 88.0, greenCol);
                         }
                     }
                 }
@@ -3417,11 +3436,11 @@ namespace HvacDuctPlugin
 
             if (type == LifeSafetySymbolType.EXIT)
             {
-                // لوحة مخرج طوارئ مضيئة بسهم اتجاه
-                AddLocalRect(ents, -260, -105, 260, 105, 14.0, isPreview, grn);
-                FireAlarmGeometryBuilder.AddArrow(ents, 90, 0, 225, 0, 55.0, isPreview, grn);
+                // لوحة EXIT خضراء بإطار مزدوج مطابقة لمخطط السلامة المعتمد
+                AddLocalRect(ents, -220, -95, 220, 95, 16.0, isPreview, grn);
+                AddLocalRect(ents, -195, -72, 195, 72, 6.0, isPreview, grn);
                 if (!isPreview)
-                    ents.Add(new MText { Layer = "0", Location = new Point3d(-65, 0, 0), TextHeight = 95.0, Attachment = AttachmentPoint.MiddleCenter, ColorIndex = grn, Contents = "EXIT" });
+                    ents.Add(new MText { Layer = "0", Location = new Point3d(0, 0, 0), TextHeight = 95.0, Attachment = AttachmentPoint.MiddleCenter, ColorIndex = grn, Contents = "EXIT" });
             }
             else if (type == LifeSafetySymbolType.EM)
             {
@@ -3489,6 +3508,105 @@ namespace HvacDuctPlugin
             }
 
             return new Point3d(best.X, best.Y, 0.0);
+        }
+
+
+        public static void DrawDirectionalArrowsAlongSegment(
+            Transaction tr, BlockTableRecord space, Point3d a, Point3d b, string layer, short color)
+        {
+            double len = a.DistanceTo(b);
+            if (len < 700.0) return;
+            Vector3d dir = (b - a).GetNormal();
+            Vector3d perp = new Vector3d(-dir.Y, dir.X, 0.0);
+            double step = 2400.0;
+            double hs = 135.0;
+
+            for (double d = Math.Min(1100.0, len * 0.35); d < len - 450.0; d += step)
+            {
+                Point3d tip = a + dir * d;
+                Point3d basePt = tip - dir * hs;
+                var l1 = new Line(tip, basePt + perp * (hs * 0.48)) { Layer = layer, ColorIndex = color };
+                var l2 = new Line(tip, basePt - perp * (hs * 0.48)) { Layer = layer, ColorIndex = color };
+                var l3 = new Line(basePt + perp * (hs * 0.48), basePt - perp * (hs * 0.48)) { Layer = layer, ColorIndex = color };
+                space.AppendEntity(l1); tr.AddNewlyCreatedDBObject(l1, true);
+                space.AppendEntity(l2); tr.AddNewlyCreatedDBObject(l2, true);
+                space.AppendEntity(l3); tr.AddNewlyCreatedDBObject(l3, true);
+            }
+        }
+
+        public static void PlaceBoxedInlineTravelLabel(
+            Transaction tr, BlockTableRecord space, Point3d a, Point3d b, string text, double height, short color)
+        {
+            double len = a.DistanceTo(b);
+            if (len < 400.0) return;
+            Vector3d dir = (b - a).GetNormal();
+            Point3d mid = a + ((b - a) * 0.5);
+
+            double ang = Math.Atan2(dir.Y, dir.X);
+            if (ang > Math.PI / 2.0 || ang <= -Math.PI / 2.0)
+                ang += Math.PI;
+
+            double boxW = Math.Max(760.0, text.Length * height * 0.68 + 140.0);
+            double boxH = height * 1.85;
+            double hw = boxW * 0.5;
+            double hh = boxH * 0.5;
+            double c = Math.Cos(ang), s = Math.Sin(ang);
+
+            Point2d RotOff(double lx, double ly) =>
+                new Point2d(mid.X + lx * c - ly * s, mid.Y + lx * s + ly * c);
+
+            var frame = new DbPolyline(4);
+            frame.AddVertexAt(0, RotOff(-hw, -hh), 0.0, 14.0, 14.0);
+            frame.AddVertexAt(1, RotOff(hw, -hh), 0.0, 14.0, 14.0);
+            frame.AddVertexAt(2, RotOff(hw, hh), 0.0, 14.0, 14.0);
+            frame.AddVertexAt(3, RotOff(-hw, hh), 0.0, 14.0, 14.0);
+            frame.Closed = true;
+            frame.Layer = LifeSafetyCatalog.TagLayer;
+            frame.ColorIndex = color;
+            space.AppendEntity(frame);
+            tr.AddNewlyCreatedDBObject(frame, true);
+
+            var mt = new MText
+            {
+                Layer = LifeSafetyCatalog.TagLayer,
+                Location = mid,
+                Rotation = ang,
+                TextHeight = height,
+                Attachment = AttachmentPoint.MiddleCenter,
+                ColorIndex = color,
+                Contents = text
+            };
+            space.AppendEntity(mt);
+            tr.AddNewlyCreatedDBObject(mt, true);
+        }
+
+        public static void DrawExitWithDischargeMarker(
+            Transaction tr, Database db, BlockTableRecord space,
+            Point3d doorPt, Vector3d outwardDir, ObjectId exitDefId, string tagLabel)
+        {
+            double rot = outwardDir.Length > 0.1 ? Math.Atan2(outwardDir.Y, outwardDir.X) : 0.0;
+            var bRef = new BlockReference(doorPt, exitDefId)
+            {
+                Layer = LifeSafetyCatalog.SymbolLayer,
+                Rotation = rot
+            };
+            space.AppendEntity(bRef); tr.AddNewlyCreatedDBObject(bRef, true);
+            LifeSafetyCatalog.AttachXData(tr, db, bRef, "LS_SYMBOL", "EXIT", tagLabel, 0.0, 0.0);
+
+            Vector3d outN = outwardDir.Length > 0.1 ? outwardDir.GetNormal() : Vector3d.YAxis;
+            Point3d pPos = doorPt + outN * 340.0;
+            var pCir = new Circle(pPos, Vector3d.ZAxis, 145.0) { Layer = LifeSafetyCatalog.SymbolLayer, ColorIndex = 1 };
+            var pTxt = new MText
+            {
+                Layer = LifeSafetyCatalog.TagLayer,
+                Location = pPos,
+                TextHeight = 115.0,
+                Attachment = AttachmentPoint.MiddleCenter,
+                ColorIndex = 1,
+                Contents = "P"
+            };
+            space.AppendEntity(pCir); tr.AddNewlyCreatedDBObject(pCir, true);
+            space.AppendEntity(pTxt); tr.AddNewlyCreatedDBObject(pTxt, true);
         }
 
         private static void PlaceLabelAlongSegment(

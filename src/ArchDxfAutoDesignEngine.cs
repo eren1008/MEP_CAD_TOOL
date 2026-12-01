@@ -33,12 +33,39 @@ namespace HvacDuctPlugin
 
         private readonly List<Box2D> _boxes = new List<Box2D>();
 
-        public LabelCollisionGuard(ArchPlanScanResult scan)
+        public LabelCollisionGuard(ArchPlanScanResult scan, Database db = null)
         {
-            if (scan?.ExistingTextBoxes == null) return;
-            foreach (var tb in scan.ExistingTextBoxes)
+            if (scan?.ExistingTextBoxes != null)
             {
-                _boxes.Add(new Box2D { MinX = tb.MinX, MinY = tb.MinY, MaxX = tb.MaxX, MaxY = tb.MaxY });
+                foreach (var tb in scan.ExistingTextBoxes)
+                    _boxes.Add(new Box2D { MinX = tb.MinX, MinY = tb.MinY, MaxX = tb.MaxX, MaxY = tb.MaxY });
+            }
+            if (db != null)
+            {
+                try
+                {
+                    using (Transaction tr = db.TransactionManager.StartTransaction())
+                    {
+                        BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForRead);
+                        foreach (ObjectId id in space)
+                        {
+                            if (id.IsNull || id.IsErased) continue;
+                            Entity ent = tr.GetObject(id, OpenMode.ForRead) as Entity;
+                            if (ent is MText mt)
+                            {
+                                double w = Math.Max(480.0, (mt.Text?.Length ?? 8) * mt.TextHeight * 0.65);
+                                double h = Math.Max(180.0, mt.TextHeight * 2.4);
+                                _boxes.Add(new Box2D
+                                {
+                                    MinX = mt.Location.X - w * 0.55, MaxX = mt.Location.X + w * 0.55,
+                                    MinY = mt.Location.Y - h * 0.65, MaxY = mt.Location.Y + h * 0.65
+                                });
+                            }
+                        }
+                        tr.Commit();
+                    }
+                }
+                catch { }
             }
         }
 
@@ -2469,7 +2496,7 @@ namespace HvacDuctPlugin
             double maxCommonM = dlg.IsSprinklered ? prof.MaxCommonPathSprkM : prof.MaxCommonPathNonSprkM;
             double maxDeadEndM = dlg.IsSprinklered ? prof.MaxDeadEndSprkM : prof.MaxDeadEndNonSprkM;
             double defFactor = prof.GroupCode == "A" ? 0.65 : prof.GroupCode == "E" ? 1.90 : prof.GroupCode == "M" ? 5.60 : 14.0;
-            var labelGuard = new LabelCollisionGuard(scan);
+            var labelGuard = new LabelCollisionGuard(scan, db);
 
             WorstCaseTravelSolution sol = null;
             if (dlg.GenEgressPaths && stairs.Count > 0)
@@ -2487,14 +2514,40 @@ namespace HvacDuctPlugin
 
                 if (dlg.GenFireWalls)
                 {
+                    // 1. عزل الجدران باللون الأزرق السميك (Blue ColorIndex = 5) مطابق لمخطط السلامة المعتمد
                     foreach (var st in stairs)
-                        DrawFireRatedLoop(tr, db, space, st.Poly, dlg.IsHighRise ? FireWallRating.Hour2 : FireWallRating.Hour1, st.Name);
+                        DrawFireRatedLoop(tr, db, space, st.Poly, FireWallRating.Hour2, st.Name);
 
                     foreach (var pr in scan.ProtectedRooms.Where(p => p.Kind != ArchSpaceKind.ExitStair))
+                        DrawFireRatedLoop(tr, db, space, pr.Polygon, FireWallRating.Hour2, pr.CleanTitle);
+
+                    // 2. تظليل ممر الهروب (CORRIDOR) بالتهشير الأصفر المائل (Yellow ANSI31 Hatch) كما في مخطط السلامة
+                    foreach (var corr in corridors)
                     {
-                        FireWallRating rat = (pr.Kind == ArchSpaceKind.ElectricalRoom || pr.Kind == ArchSpaceKind.FirePumpRoom || pr.Kind == ArchSpaceKind.ElevatorShaft)
-                            ? FireWallRating.Hour2 : FireWallRating.Hour1;
-                        DrawFireRatedLoop(tr, db, space, pr.Polygon, rat, pr.CleanTitle);
+                        if (corr.Poly == null || corr.Poly.Count < 3) continue;
+                        var cLoop = new DbPolyline(corr.Poly.Count);
+                        for (int i = 0; i < corr.Poly.Count; i++)
+                            cLoop.AddVertexAt(i, corr.Poly[i], 0.0, 50.0, 50.0);
+                        cLoop.Closed = true;
+                        cLoop.Layer = LifeSafetyCatalog.Wall2HrLayer;
+                        cLoop.ColorIndex = 5;
+                        space.AppendEntity(cLoop); tr.AddNewlyCreatedDBObject(cLoop, true);
+
+                        try
+                        {
+                            var hatch = new Hatch
+                            {
+                                Layer = LifeSafetyCatalog.SmokeBarrierLayer,
+                                ColorIndex = 2,
+                                PatternScale = 340.0
+                            };
+                            hatch.SetHatchPattern(HatchPatternType.PreDefined, "ANSI31");
+                            space.AppendEntity(hatch); tr.AddNewlyCreatedDBObject(hatch, true);
+                            hatch.Associative = false;
+                            hatch.AppendLoop(HatchLoopTypes.Outermost, new ObjectIdCollection { cLoop.ObjectId });
+                            hatch.EvaluateHatch(true);
+                        }
+                        catch { }
                     }
                 }
 
@@ -2502,44 +2555,62 @@ namespace HvacDuctPlugin
                 {
                     foreach (var sp in scan.LiveRooms)
                     {
-                        if (sp.AreaM2 < 2.5 || sp.Kind == ArchSpaceKind.Corridor) continue;
+                        if (sp.AreaM2 < 2.5 || sp.Kind == ArchSpaceKind.Corridor || sp.Kind == ArchSpaceKind.ElevatorLobby) continue;
                         double fac = sp.Kind == ArchSpaceKind.GenericLiveRoom ? defFactor : sp.OccLoadFactor;
                         if (fac <= 0.01) fac = defFactor;
                         int persons = Math.Max(1, (int)Math.Ceiling(sp.AreaM2 / fac));
                         totalPersons += persons;
 
-                        var c = new Circle(sp.Centroid, Vector3d.ZAxis, 210.0) { Layer = LifeSafetyCatalog.OccLoadLayer, ColorIndex = 4 };
-                        space.AppendEntity(c); tr.AddNewlyCreatedDBObject(c, true);
-                        LifeSafetyCatalog.AttachXData(tr, db, c, "OCC_LOAD", sp.OccGroupCode ?? prof.GroupCode, $"{sp.CleanTitle} ({fac:0.0} m²/P)", sp.AreaM2, persons);
-                        PlaceGuardedTag(tr, space, LifeSafetyCatalog.TagLayer, sp.Centroid, $"{sp.CleanTitle}\\P{sp.AreaM2:0.0} m² | {persons} P", 82.0, 3, labelGuard);
+                        Point3d occPos = sp.Centroid;
+                        labelGuard.TryReserveWithOffsets(sp.Centroid, Vector3d.XAxis, Vector3d.YAxis, 640.0, 640.0, out occPos);
+                        if (!SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(new Point2d(occPos.X, occPos.Y), sp.Polygon))
+                            occPos = sp.Centroid;
+
+                        LifeSafetyCommands.DrawDividedOccupantCircle(
+                            tr, db, space, occPos, fac, sp.AreaM2, persons, sp.OccGroupCode ?? prof.GroupCode, sp.CleanTitle);
                     }
                 }
 
                 if (sol != null)
                 {
-                    var wCir = new Circle(sol.WorstPoint, Vector3d.ZAxis, 220.0) { Layer = LifeSafetyCatalog.SymbolLayer, ColorIndex = 2 };
+                    var wCir = new Circle(sol.WorstPoint, Vector3d.ZAxis, 175.0) { Layer = LifeSafetyCatalog.SymbolLayer, ColorIndex = 3 };
                     space.AppendEntity(wCir); tr.AddNewlyCreatedDBObject(wCir, true);
-                    PlaceGuardedTag(tr, space, LifeSafetyCatalog.TagLayer, sol.WorstPoint + new Vector3d(0, -280.0, 0),
-                        $"WORST-CASE ({sol.OriginRoomName})", 95.0, 2, labelGuard);
 
                     for (int i = 0; i < sol.Routes.Count; i++)
                     {
                         var rt = sol.Routes[i];
                         if (rt.PathPoints.Count < 2) continue;
                         bool pass = rt.TotalLengthM <= maxTravelM + 0.05;
-                        short col = !pass ? (short)1 : (i == 0 ? (short)3 : (short)30);
+                        short col = !pass ? (short)1 : (short)3;
                         string lyr = pass ? LifeSafetyCatalog.TravelPassLayer : LifeSafetyCatalog.TravelFailLayer;
 
                         var pl = new DbPolyline(rt.PathPoints.Count);
                         for (int k = 0; k < rt.PathPoints.Count; k++)
-                            pl.AddVertexAt(k, new Point2d(rt.PathPoints[k].X, rt.PathPoints[k].Y), 0, i == 0 ? 40.0 : 28.0, i == 0 ? 40.0 : 28.0);
+                            pl.AddVertexAt(k, new Point2d(rt.PathPoints[k].X, rt.PathPoints[k].Y), 0, i == 0 ? 55.0 : 42.0, i == 0 ? 55.0 : 42.0);
                         pl.Layer = lyr; pl.ColorIndex = col;
                         space.AppendEntity(pl); tr.AddNewlyCreatedDBObject(pl, true);
                         LifeSafetyCatalog.AttachXData(tr, db, pl, "TRAVEL_PATH", i == 0 ? "PRIMARY" : "SECONDARY", $"{sol.OriginRoomName}->{rt.StairName}", rt.TotalLengthM, maxTravelM);
 
-                        Point3d mid = rt.PathPoints[rt.PathPoints.Count / 2];
-                        PlaceGuardedTag(tr, space, LifeSafetyCatalog.TagLayer, mid + new Vector3d(0, 150.0, 0),
-                            $"{sol.OriginRoomName} -> {rt.StairName}: {rt.TotalLengthM:0.0}m [{(pass ? "OK" : "EXCEEDS!")}]", 95.0, col, labelGuard);
+                        string tdPrefix = i == 0 ? "TD1" : $"TD{i + 1}";
+                        int segCount = rt.PathPoints.Count - 1;
+                        for (int s = 0; s < segCount; s++)
+                        {
+                            Point3d a = rt.PathPoints[s];
+                            Point3d b = rt.PathPoints[s + 1];
+                            double segM = a.DistanceTo(b) / 1000.0;
+                            if (segM < 0.05) continue;
+
+                            LifeSafetyCommands.DrawDirectionalArrowsAlongSegment(tr, space, a, b, lyr, col);
+
+                            if (s == segCount - 1)
+                            {
+                                LifeSafetyCommands.PlaceBoxedInlineTravelLabel(tr, space, a, b, $"{tdPrefix}= {rt.TotalLengthM:0.00} M", 92.0, col);
+                            }
+                            else if (segM >= 2.2)
+                            {
+                                LifeSafetyCommands.PlaceBoxedInlineTravelLabel(tr, space, a, b, $"{tdPrefix}= {segM:0.00} M", 85.0, col);
+                            }
+                        }
                     }
 
                     if (sol.MaxCommonPathM > 0.2 && sol.CommonPathPoints.Count >= 2)
@@ -2579,9 +2650,8 @@ namespace HvacDuctPlugin
                     foreach (var st in stairs)
                     {
                         Point3d dPt = st.HasDoor ? st.DoorPoint : st.Center;
-                        var bRef = new BlockReference(dPt, exitDef) { Layer = LifeSafetyCatalog.SymbolLayer };
-                        space.AppendEntity(bRef); tr.AddNewlyCreatedDBObject(bRef, true);
-                        LifeSafetyCatalog.AttachXData(tr, db, bRef, "LS_SYMBOL", "EXIT", $"EXIT-{st.Name}", 0.0, 0.0);
+                        Vector3d outDir = (st.Center - dPt).Length > 10.0 ? (st.Center - dPt).GetNormal() : Vector3d.YAxis;
+                        LifeSafetyCommands.DrawExitWithDischargeMarker(tr, db, space, dPt, outDir, exitDef, $"EXIT-{st.Name}");
                         exitCountPlaced++;
                     }
 
@@ -2704,7 +2774,7 @@ namespace HvacDuctPlugin
             double lenMm = 0.0;
             for (int i = 0; i < poly.Count; i++)
             {
-                pl.AddVertexAt(i, poly[i], 0, 42.0, 42.0);
+                pl.AddVertexAt(i, poly[i], 0, 55.0, 55.0);
                 lenMm += poly[i].GetDistanceTo(poly[(i + 1) % poly.Count]);
             }
             pl.Closed = true;

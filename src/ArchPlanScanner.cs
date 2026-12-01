@@ -122,6 +122,7 @@ namespace HvacDuctPlugin
         public int GeometricDoorsCount { get; set; }
         public int GeometricStairsCount { get; set; }
         public int GeometricCorridorsCount { get; set; }
+        public double DominantAngleRad { get; set; }
         public double PlanMinX { get; set; }
         public double PlanMinY { get; set; }
         public double PlanMaxX { get; set; }
@@ -129,7 +130,7 @@ namespace HvacDuctPlugin
     }
 
     /// <summary>
-    /// قارئ المخطط المعماري الذكي (v9.4):
+    /// قارئ المخطط المعماري الذكي (v9.5):
     /// يستخرج الغرف والطرقة والسلالم والأبواب من الخطوط المفككة أو البلوكات ويلصق الحدود بدقة ملليمترية على الجدران الداخلية!
     /// </summary>
     public static class ArchPlanScanner
@@ -217,7 +218,87 @@ namespace HvacDuctPlugin
                 tr.Commit();
             }
 
-            // 2. كشف الأبواب الحقيقية (>= 720مم) وعزل ضلف الأبواب عن الجدران
+            // 1.5 كشف زاوية ميل المبنى الرئيسية (0°, 30°, 45°, أو أي زاوية مائلة) وتدوير الإحداثيات مؤقتاً لتصبح متعامدة 100%
+            double domAngleRad = DetectDominantBuildingAngleRad(allSegments);
+            res.DominantAngleRad = domAngleRad;
+            bool isTilted = Math.Abs(domAngleRad) > (1.5 * Math.PI / 180.0);
+            Point2d pivot = Point2d.Origin;
+
+            if (isTilted && allSegments.Count > 0)
+            {
+                double sx = 0.0, sy = 0.0;
+                int cnt = 0;
+                foreach (var s in allSegments)
+                {
+                    sx += s.A.X + s.B.X;
+                    sy += s.A.Y + s.B.Y;
+                    cnt += 2;
+                }
+                if (cnt > 0) pivot = new Point2d(sx / cnt, sy / cnt);
+
+                for (int i = 0; i < allSegments.Count; i++)
+                {
+                    var s = allSegments[i];
+                    s.A = RotatePoint2d(s.A, pivot, -domAngleRad);
+                    s.B = RotatePoint2d(s.B, pivot, -domAngleRad);
+                    allSegments[i] = s;
+                }
+
+                for (int i = 0; i < allArcs.Count; i++)
+                {
+                    var a = allArcs[i];
+                    a.Center = RotatePoint2d(a.Center, pivot, -domAngleRad);
+                    a.StartPt = RotatePoint2d(a.StartPt, pivot, -domAngleRad);
+                    a.EndPt = RotatePoint2d(a.EndPt, pivot, -domAngleRad);
+                    a.StartAngle -= domAngleRad;
+                    a.EndAngle -= domAngleRad;
+                    allArcs[i] = a;
+                }
+
+                for (int i = 0; i < doorSealSegments.Count; i++)
+                {
+                    doorSealSegments[i] = (
+                        RotatePoint2d(doorSealSegments[i].A, pivot, -domAngleRad),
+                        RotatePoint2d(doorSealSegments[i].B, pivot, -domAngleRad));
+                }
+
+                for (int i = 0; i < textItems.Count; i++)
+                {
+                    textItems[i] = (RotatePoint2d(textItems[i].Pos, pivot, -domAngleRad), textItems[i].Text);
+                }
+
+                foreach (var d in res.Doors)
+                {
+                    Point2d p2 = RotatePoint2d(new Point2d(d.Position.X, d.Position.Y), pivot, -domAngleRad);
+                    Point2d h2 = RotatePoint2d(new Point2d(d.HingePoint.X, d.HingePoint.Y), pivot, -domAngleRad);
+                    Point2d s2 = RotatePoint2d(new Point2d(d.StrikePoint.X, d.StrikePoint.Y), pivot, -domAngleRad);
+                    d.Position = new Point3d(p2.X, p2.Y, 0.0);
+                    d.HingePoint = new Point3d(h2.X, h2.Y, 0.0);
+                    d.StrikePoint = new Point3d(s2.X, s2.Y, 0.0);
+                    d.Rotation -= domAngleRad;
+                    d.SwingDirection = RotateVector3d(d.SwingDirection, -domAngleRad);
+                }
+
+                foreach (var col in res.Columns)
+                {
+                    col.Polygon = col.Polygon.Select(p => RotatePoint2d(p, pivot, -domAngleRad)).ToList();
+                    Point2d c2 = RotatePoint2d(new Point2d(col.Center.X, col.Center.Y), pivot, -domAngleRad);
+                    col.Center = new Point3d(c2.X, c2.Y, 0.0);
+                    SprinklerPolygonCalculator.GetBounds(col.Polygon, out double cx1, out double cy1, out double cx2, out double cy2);
+                    col.MinX = cx1; col.MinY = cy1; col.MaxX = cx2; col.MaxY = cy2;
+                }
+
+                foreach (var sp in closedPolySpaces)
+                {
+                    sp.Polygon = sp.Polygon.Select(p => RotatePoint2d(p, pivot, -domAngleRad)).ToList();
+                    Point2d c2 = RotatePoint2d(new Point2d(sp.Centroid.X, sp.Centroid.Y), pivot, -domAngleRad);
+                    sp.Centroid = new Point3d(c2.X, c2.Y, 0.0);
+                    SprinklerPolygonCalculator.GetBounds(sp.Polygon, out double sx1, out double sy1, out double sx2, out double sy2);
+                    sp.MinX = sx1; sp.MinY = sy1; sp.MaxX = sx2; sp.MaxY = sy2;
+                }
+            }
+
+            // 2. كشف الأبواب الحقيقية (زاوية فتح 26° إلى 138° — يشمل أبواب 45° و 90°) وعزل ضلف الأبواب عن الجدران
             var doorLeafIndices = DetectGeometricDoorsAndRemoveLeaves(allArcs, allSegments, res.Doors, doorSealSegments, res);
 
             // 3. فرز الـ Polylines المغلقة الجاهزة
@@ -288,11 +369,12 @@ namespace HvacDuctPlugin
             if (activeSpaces.Count == 0)
                 return res;
 
+            // 4.5 البحث حول محيط كل فراغ مغلق عن أماكن فتحات الأبواب في الجدران (Perimeter Doorway Opening Search)
+            DetectDoorOpeningsOnEnclosedSpaces(activeSpaces, res.WallSegments, res.Doors, res);
+
             // 5. ربط النصوص والأبواب وتصنيف كل فراغ بدقة
             foreach (var sp in activeSpaces)
             {
-                UpdatePlanBounds(res, sp.MinX, sp.MinY, sp.MaxX, sp.MaxY);
-
                 // ربط النصوص الواقعة داخل الفراغ (بترتيب من الأعلى للأسفل لدمج الكلمات المنفصلة مثل SERVICE + ROOM)
                 var insideTexts = textItems
                     .Where(ti =>
@@ -306,17 +388,17 @@ namespace HvacDuctPlugin
                     .ToList();
                 sp.DetectedText = string.Join(" ", insideTexts);
 
-                // ربط الأبواب الملاصقة لحدود الفراغ (مسافة <= 540مم من حافة المضلع الملتصق بالجدار)
+                // ربط الأبواب الملاصقة لحدود الفراغ (مسافة <= 560مم من حافة المضلع الملتصق بالجدار)
                 foreach (var door in res.Doors)
                 {
                     Point2d dp = new Point2d(door.Position.X, door.Position.Y);
-                    if (dp.X < sp.MinX - 600.0 || dp.X > sp.MaxX + 600.0 ||
-                        dp.Y < sp.MinY - 600.0 || dp.Y > sp.MaxY + 600.0)
+                    if (dp.X < sp.MinX - 620.0 || dp.X > sp.MaxX + 620.0 ||
+                        dp.Y < sp.MinY - 620.0 || dp.Y > sp.MaxY + 620.0)
                         continue;
 
-                    bool nearEdge = SprinklerPolygonCalculator.DistanceToEdgesMm(dp, sp.Polygon) <= 540.0;
+                    bool nearEdge = SprinklerPolygonCalculator.DistanceToEdgesMm(dp, sp.Polygon) <= 560.0;
                     bool inside = SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(dp, sp.Polygon);
-                    if (nearEdge || inside)
+                    if ((nearEdge || inside) && !sp.ConnectedDoors.Contains(door))
                         sp.ConnectedDoors.Add(door);
                 }
 
@@ -359,6 +441,59 @@ namespace HvacDuctPlugin
             // 6. ربط كل باب بالغرفتين/الممرين على جانبيه (Door-to-Door Connectivity) وتحديد اتجاه الفتح مع الهروب
             LinkDoorsToAdjacentSpaces(res);
 
+            // 7. إعادة تدوير كافة المضلعات والأبواب والأعمدة والجدران إلى زاوية المبنى الأصلية (+domAngleRad)
+            if (isTilted)
+            {
+                foreach (var sp in res.AllSpaces)
+                {
+                    sp.Polygon = sp.Polygon.Select(p => RotatePoint2d(p, pivot, domAngleRad)).ToList();
+                    Point2d c2 = RotatePoint2d(new Point2d(sp.Centroid.X, sp.Centroid.Y), pivot, domAngleRad);
+                    sp.Centroid = new Point3d(c2.X, c2.Y, 0.0);
+                    SprinklerPolygonCalculator.GetBounds(sp.Polygon, out double sx1, out double sy1, out double sx2, out double sy2);
+                    sp.MinX = sx1; sp.MinY = sy1; sp.MaxX = sx2; sp.MaxY = sy2;
+                }
+
+                if (res.OuterFloor != null)
+                {
+                    res.OuterFloor.Polygon = res.OuterFloor.Polygon.Select(p => RotatePoint2d(p, pivot, domAngleRad)).ToList();
+                    Point2d oc2 = RotatePoint2d(new Point2d(res.OuterFloor.Centroid.X, res.OuterFloor.Centroid.Y), pivot, domAngleRad);
+                    res.OuterFloor.Centroid = new Point3d(oc2.X, oc2.Y, 0.0);
+                    SprinklerPolygonCalculator.GetBounds(res.OuterFloor.Polygon, out double ox1, out double oy1, out double ox2, out double oy2);
+                    res.OuterFloor.MinX = ox1; res.OuterFloor.MinY = oy1; res.OuterFloor.MaxX = ox2; res.OuterFloor.MaxY = oy2;
+                }
+
+                foreach (var d in res.Doors)
+                {
+                    Point2d p2 = RotatePoint2d(new Point2d(d.Position.X, d.Position.Y), pivot, domAngleRad);
+                    Point2d h2 = RotatePoint2d(new Point2d(d.HingePoint.X, d.HingePoint.Y), pivot, domAngleRad);
+                    Point2d s2 = RotatePoint2d(new Point2d(d.StrikePoint.X, d.StrikePoint.Y), pivot, domAngleRad);
+                    d.Position = new Point3d(p2.X, p2.Y, 0.0);
+                    d.HingePoint = new Point3d(h2.X, h2.Y, 0.0);
+                    d.StrikePoint = new Point3d(s2.X, s2.Y, 0.0);
+                    d.Rotation += domAngleRad;
+                    d.SwingDirection = RotateVector3d(d.SwingDirection, domAngleRad);
+                }
+
+                foreach (var col in res.Columns)
+                {
+                    col.Polygon = col.Polygon.Select(p => RotatePoint2d(p, pivot, domAngleRad)).ToList();
+                    Point2d c2 = RotatePoint2d(new Point2d(col.Center.X, col.Center.Y), pivot, domAngleRad);
+                    col.Center = new Point3d(c2.X, c2.Y, 0.0);
+                    SprinklerPolygonCalculator.GetBounds(col.Polygon, out double cx1, out double cy1, out double cx2, out double cy2);
+                    col.MinX = cx1; col.MinY = cy1; col.MaxX = cx2; col.MaxY = cy2;
+                }
+
+                for (int i = 0; i < res.WallSegments.Count; i++)
+                {
+                    res.WallSegments[i] = (
+                        RotatePoint2d(res.WallSegments[i].A, pivot, domAngleRad),
+                        RotatePoint2d(res.WallSegments[i].B, pivot, domAngleRad));
+                }
+            }
+
+            foreach (var sp in res.AllSpaces)
+                UpdatePlanBounds(res, sp.MinX, sp.MinY, sp.MaxX, sp.MaxY);
+
             if (res.OuterFloor == null && res.AllSpaces.Count > 0)
             {
                 var outerPoly = new List<Point2d>
@@ -381,6 +516,180 @@ namespace HvacDuctPlugin
             }
 
             return res;
+        }
+
+        private static double DetectDominantBuildingAngleRad(List<Seg2D> segs)
+        {
+            if (segs == null || segs.Count == 0) return 0.0;
+            const int BinCount = 450; // 0.2 deg per bin over [0, 90) deg
+            var bins = new double[BinCount];
+            double halfPi = Math.PI * 0.5;
+
+            foreach (var s in segs)
+            {
+                if (s.Length < 450.0) continue;
+                double ang = Math.Atan2(s.B.Y - s.A.Y, s.B.X - s.A.X) % halfPi;
+                if (ang < 0.0) ang += halfPi;
+                double deg = ang * 180.0 / Math.PI;
+                int idx = ((int)(deg * 5.0)) % BinCount;
+                double w = (s.Length * s.Length) * (s.IsWallLayer ? 2.5 : 1.0);
+                bins[idx] += w;
+            }
+
+            int bestIdx = 0;
+            double bestVal = -1.0;
+            for (int i = 0; i < BinCount; i++)
+            {
+                if (bins[i] > bestVal) { bestVal = bins[i]; bestIdx = i; }
+            }
+            if (bestVal <= 0.0) return 0.0;
+
+            double peakDeg = (bestIdx + 0.5) * 0.2;
+            double sumW = 0.0, sumD = 0.0;
+            for (int i = 0; i < BinCount; i++)
+            {
+                double d = (i + 0.5) * 0.2;
+                double diff = d - peakDeg;
+                if (diff > 45.0) diff -= 90.0;
+                if (diff < -45.0) diff += 90.0;
+                if (Math.Abs(diff) <= 2.2)
+                {
+                    sumW += bins[i];
+                    sumD += bins[i] * (peakDeg + diff);
+                }
+            }
+
+            double refinedDeg = sumW > 0.0 ? (sumD / sumW) : peakDeg;
+            while (refinedDeg > 45.0) refinedDeg -= 90.0;
+            while (refinedDeg <= -45.0) refinedDeg += 90.0;
+            return refinedDeg * Math.PI / 180.0;
+        }
+
+        private static Point2d RotatePoint2d(Point2d pt, Point2d pivot, double angleRad)
+        {
+            double c = Math.Cos(angleRad), s = Math.Sin(angleRad);
+            double dx = pt.X - pivot.X, dy = pt.Y - pivot.Y;
+            return new Point2d(pivot.X + dx * c - dy * s, pivot.Y + dx * s + dy * c);
+        }
+
+        private static Vector3d RotateVector3d(Vector3d v, double angleRad)
+        {
+            double c = Math.Cos(angleRad), s = Math.Sin(angleRad);
+            return new Vector3d(v.X * c - v.Y * s, v.X * s + v.Y * c, v.Z);
+        }
+
+        /// <summary>
+        /// يبحث حول محيط كل فراغ مغلق عن فتحات الأبواب في الجدران (650مم - 2450مم بدون جدار موازٍ)
+        /// </summary>
+        private static void DetectDoorOpeningsOnEnclosedSpaces(
+            List<DetectedArchSpace> spaces,
+            List<(Point2d A, Point2d B)> wallSegs,
+            List<DetectedArchDoor> doors,
+            ArchPlanScanResult res)
+        {
+            if (wallSegs == null || wallSegs.Count == 0) return;
+
+            foreach (var sp in spaces)
+            {
+                var poly = sp.Polygon;
+                int n = poly.Count;
+                if (n < 3) continue;
+
+                for (int i = 0; i < n; i++)
+                {
+                    Point2d a = poly[i];
+                    Point2d b = poly[(i + 1) % n];
+                    double edgeLen = a.GetDistanceTo(b);
+                    if (edgeLen < 680.0) continue;
+
+                    Vector2d u = (b - a) / edgeLen;
+                    // للمضلع CCW، المتجه العمودي للداخل هو (-u.Y, u.X)
+                    Vector3d inward3 = new Vector3d(-u.Y, u.X, 0.0);
+
+                    double startMargin = Math.Min(160.0, edgeLen * 0.15);
+                    double endMargin = edgeLen - startMargin;
+                    if (endMargin - startMargin < 650.0) continue;
+
+                    double step = 45.0;
+                    double gapStartT = -1.0;
+
+                    for (double t = startMargin; t <= endMargin + 1.0; t += step)
+                    {
+                        bool inGap = false;
+                        if (t <= endMargin)
+                        {
+                            Point2d sample = a + u * t;
+                            bool hasWall = HasParallelWallNearPoint(sample, u, wallSegs, maxPerpMm: 260.0);
+                            inGap = !hasWall;
+                        }
+
+                        if (inGap)
+                        {
+                            if (gapStartT < 0.0) gapStartT = t;
+                        }
+                        else if (gapStartT >= 0.0)
+                        {
+                            double gapEndT = t - step;
+                            double gapLen = gapEndT - gapStartT;
+                            if (gapLen >= 650.0 && gapLen <= 2450.0)
+                            {
+                                Point2d pStart = a + u * gapStartT;
+                                Point2d pEnd = a + u * gapEndT;
+                                Point3d gapMid = new Point3d((pStart.X + pEnd.X) * 0.5, (pStart.Y + pEnd.Y) * 0.5, 0.0);
+
+                                var existing = doors.FirstOrDefault(d => d.Position.DistanceTo(gapMid) < 620.0);
+                                if (existing != null)
+                                {
+                                    if (!sp.ConnectedDoors.Contains(existing))
+                                        sp.ConnectedDoors.Add(existing);
+                                }
+                                else
+                                {
+                                    var newDoor = new DetectedArchDoor
+                                    {
+                                        ObjectId = ObjectId.Null,
+                                        Position = gapMid,
+                                        HingePoint = new Point3d(pStart.X, pStart.Y, 0.0),
+                                        StrikePoint = new Point3d(pEnd.X, pEnd.Y, 0.0),
+                                        SwingDirection = inward3,
+                                        WidthMm = gapLen,
+                                        Rotation = Math.Atan2(u.Y, u.X),
+                                        BlockName = "WALL_OPENING_DOOR",
+                                        LayerName = "WALL-OPENING",
+                                        DetectedByGeometry = true
+                                    };
+                                    doors.Add(newDoor);
+                                    sp.ConnectedDoors.Add(newDoor);
+                                    res.GeometricDoorsCount++;
+                                }
+                            }
+                            gapStartT = -1.0;
+                        }
+                    }
+                }
+            }
+        }
+
+        private static bool HasParallelWallNearPoint(
+            Point2d pt, Vector2d edgeDir, List<(Point2d A, Point2d B)> wallSegs, double maxPerpMm)
+        {
+            foreach (var ws in wallSegs)
+            {
+                double wdx = ws.B.X - ws.A.X;
+                double wdy = ws.B.Y - ws.A.Y;
+                double wL = Math.Sqrt(wdx * wdx + wdy * wdy);
+                if (wL < 90.0) continue;
+                double wux = wdx / wL, wuy = wdy / wL;
+                if (Math.Abs(edgeDir.X * wuy - edgeDir.Y * wux) > 0.14) continue;
+
+                double perp = Math.Abs((pt.X - ws.A.X) * (-wuy) + (pt.Y - ws.A.Y) * wux);
+                if (perp > maxPerpMm) continue;
+
+                double along = (pt.X - ws.A.X) * wux + (pt.Y - ws.A.Y) * wuy;
+                if (along >= -65.0 && along <= wL + 65.0)
+                    return true;
+            }
+            return false;
         }
 
         private static void RecordTextItem(
@@ -683,13 +992,13 @@ namespace HvacDuctPlugin
             ArchPlanScanResult res)
         {
             var doorLeafIndices = new HashSet<int>();
-            double minSweep = 58.0 * Math.PI / 180.0;
-            double maxSweep = 128.0 * Math.PI / 180.0;
+            double minSweep = 26.0 * Math.PI / 180.0;
+            double maxSweep = 138.0 * Math.PI / 180.0;
 
             foreach (var arc in arcs)
             {
                 // تجاهل أقواس كابينات دورات المياه الصغيرة (550-700مم) — أبواب الغرف >= 720مم
-                if (arc.Radius < 720.0 || arc.Radius > 1450.0) continue;
+                if (arc.Radius < 640.0 || arc.Radius > 1550.0) continue;
                 if (arc.SweepAngle < minSweep || arc.SweepAngle > maxSweep) continue;
 
                 // 1) رصد ضلفة الباب المفتوحة (خط مفرد أو خطان متوازيان بسمك 20-80مم وطول ~ R) وعزلها من الجدران
@@ -1891,7 +2200,8 @@ namespace HvacDuctPlugin
             }
             return best;
         }
-
+
+
         private static void UpdatePlanBounds(ArchPlanScanResult res, double x1, double y1, double x2, double y2)
         {
             if (x1 < res.PlanMinX) res.PlanMinX = x1;
@@ -1916,15 +2226,16 @@ namespace HvacDuctPlugin
 
         private static bool LooksLikeDoor(string upperBlock, string upperLayer)
         {
-            return upperBlock.Contains("DOOR") || upperBlock.Contains("EXIT") || upperBlock.Contains("باب") ||
-                   upperBlock.StartsWith("DR") || upperBlock.StartsWith("D-") || upperBlock.StartsWith("D_") ||
-                   upperLayer.Contains("DOOR") || upperLayer.Contains("باب");
+            return upperBlock.Contains("DOOR") || upperBlock.Contains("EXIT") || upperBlock.Contains("SWING") ||
+                   upperBlock.Contains("باب") || upperBlock.StartsWith("DR") || upperBlock.StartsWith("D-") ||
+                   upperBlock.StartsWith("D_") || upperBlock.StartsWith("WD") ||
+                   upperLayer.Contains("DOOR") || upperLayer.Contains("OPENING") || upperLayer.Contains("باب") || upperLayer.Contains("ابواب");
         }
 
         private static bool LooksLikeWallLayer(string upperLayer)
         {
-            return upperLayer.Contains("WALL") || upperLayer.Contains("PART") ||
-                   upperLayer.Contains("جدار") || upperLayer.Contains("حوائط") || upperLayer.Contains("حائط");
+            return upperLayer.Contains("WALL") || upperLayer.Contains("PART") || upperLayer.Contains("ARCH") ||
+                   upperLayer.Contains("جدار") || upperLayer.Contains("حوائط") || upperLayer.Contains("حائط") || upperLayer.Contains("معماري");
         }
 
         private static bool LooksLikeColumnLayer(string upperLayer)
@@ -2146,7 +2457,7 @@ namespace HvacDuctPlugin
 
         public ArchPlanScanPreviewDialog(ArchPlanScanResult scan)
         {
-            Title = "Smart Arch Plan Scanner — Wall-Snapped Rooms, Corridors, Stairs & Doors (v9.4)";
+            Title = "Smart Arch Plan Scanner — Wall-Snapped Rooms, Corridors, Stairs & Doors (v9.5)";
             Width = 560;
             SizeToContent = SizeToContent.Height;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
@@ -2489,7 +2800,8 @@ namespace HvacDuctPlugin
             }
         }
 
-        private readonly double _minX, _minY, _dx, _dy;
+        private readonly double _minX, _minY, _dx, _dy, _rotAngle;
+        private readonly Point2d _pivot;
         private readonly int _nx, _ny;
         private readonly byte[,] _blocked;     // 1 = عمود أو سلم أو منور (ممنوع المرور)
         private readonly double[,] _weight;    // 0.55 داخل الطرقة (أولوية عالية)، 1.0 داخل الغرف، 2.8 فوق عتبة باب
@@ -2504,11 +2816,29 @@ namespace HvacDuctPlugin
             var doors = scan.Doors ?? new List<DetectedArchDoor>();
             var wallSegs = scan.WallSegments ?? new List<(Point2d A, Point2d B)>();
 
+            _rotAngle = Math.Abs(scan.DominantAngleRad) > (1.5 * Math.PI / 180.0) ? scan.DominantAngleRad : 0.0;
+            _pivot = new Point2d((scan.PlanMinX + scan.PlanMaxX) * 0.5, (scan.PlanMinY + scan.PlanMaxY) * 0.5);
+
+            double rMinX = scan.PlanMinX, rMinY = scan.PlanMinY, rMaxX = scan.PlanMaxX, rMaxY = scan.PlanMaxY;
+            if (_rotAngle != 0.0 && scan.AllSpaces.Count > 0)
+            {
+                rMinX = double.MaxValue; rMinY = double.MaxValue; rMaxX = double.MinValue; rMaxY = double.MinValue;
+                foreach (var sp in scan.AllSpaces)
+                {
+                    foreach (var v in sp.Polygon)
+                    {
+                        Point2d rv = ToLocal(v);
+                        if (rv.X < rMinX) rMinX = rv.X; if (rv.Y < rMinY) rMinY = rv.Y;
+                        if (rv.X > rMaxX) rMaxX = rv.X; if (rv.Y > rMaxY) rMaxY = rv.Y;
+                    }
+                }
+            }
+
             double pad = 800.0;
-            _minX = scan.PlanMinX - pad;
-            _minY = scan.PlanMinY - pad;
-            double w = Math.Max(2000.0, (scan.PlanMaxX - scan.PlanMinX) + 2.0 * pad);
-            double h = Math.Max(2000.0, (scan.PlanMaxY - scan.PlanMinY) + 2.0 * pad);
+            _minX = rMinX - pad;
+            _minY = rMinY - pad;
+            double w = Math.Max(2000.0, (rMaxX - rMinX) + 2.0 * pad);
+            double h = Math.Max(2000.0, (rMaxY - rMinY) + 2.0 * pad);
 
             double step = Math.Max(160.0, Math.Max(w, h) / 96.0);
             _nx = Math.Max(16, Math.Min(115, (int)Math.Ceiling(w / step)));
@@ -2524,10 +2854,12 @@ namespace HvacDuctPlugin
             {
                 for (int c = 0; c < _nx; c++)
                 {
-                    double cx = _minX + (c + 0.5) * _dx;
-                    double cy = _minY + (r + 0.5) * _dy;
+                    double lx = _minX + (c + 0.5) * _dx;
+                    double ly = _minY + (r + 0.5) * _dy;
+                    Point2d wp2 = ToWorld(new Point2d(lx, ly));
+                    double cx = wp2.X, cy = wp2.Y;
                     _centers[r, c] = new Point3d(cx, cy, 0.0);
-                    Point2d p2 = new Point2d(cx, cy);
+                    Point2d p2 = wp2;
 
                     bool isBlocked = false;
                     foreach (var col in _columns)
@@ -2614,10 +2946,9 @@ namespace HvacDuctPlugin
                     for (int k = 0; k <= steps; k++)
                     {
                         double t = (double)k / steps;
-                        double wx = ws.A.X + wdx * t;
-                        double wy = ws.A.Y + wdy * t;
-                        int cc = (int)((wx - _minX) / _dx);
-                        int rr = (int)((wy - _minY) / _dy);
+                        Point2d lw = ToLocal(new Point2d(ws.A.X + wdx * t, ws.A.Y + wdy * t));
+                        int cc = (int)((lw.X - _minX) / _dx);
+                        int rr = (int)((lw.Y - _minY) / _dy);
                         if (rr >= 0 && rr < _ny && cc >= 0 && cc < _nx)
                             _blocked[rr, cc] = 1;
                     }
@@ -2626,11 +2957,12 @@ namespace HvacDuctPlugin
                 // فتح بوابات عبور عند كل باب مكتشف (عرض 520مم) ليمر الإنسان أو الفرع من الباب فقط!
                 foreach (var d in doors)
                 {
+                    Point2d ld = ToLocal(new Point2d(d.Position.X, d.Position.Y));
                     double portalR = Math.Max(340.0, d.WidthMm * 0.48);
-                    int cMin = Math.Max(0, (int)((d.Position.X - portalR - _minX) / _dx));
-                    int cMax = Math.Min(_nx - 1, (int)((d.Position.X + portalR - _minX) / _dx));
-                    int rMin = Math.Max(0, (int)((d.Position.Y - portalR - _minY) / _dy));
-                    int rMax = Math.Min(_ny - 1, (int)((d.Position.Y + portalR - _minY) / _dy));
+                    int cMin = Math.Max(0, (int)((ld.X - portalR - _minX) / _dx));
+                    int cMax = Math.Min(_nx - 1, (int)((ld.X + portalR - _minX) / _dx));
+                    int rMin = Math.Max(0, (int)((ld.Y - portalR - _minY) / _dy));
+                    int rMax = Math.Min(_ny - 1, (int)((ld.Y + portalR - _minY) / _dy));
                     for (int rr = rMin; rr <= rMax; rr++)
                     {
                         for (int cc = cMin; cc <= cMax; cc++)
@@ -2739,26 +3071,46 @@ namespace HvacDuctPlugin
             }
             rev.Reverse();
 
-            var full = new List<Point3d> { startPt };
+            var localFull = new List<Point2d> { ToLocal(new Point2d(startPt.X, startPt.Y)) };
             foreach (var p in rev)
             {
-                Point3d prev = full[full.Count - 1];
-                if (Math.Abs(p.X - prev.X) > 20.0 && Math.Abs(p.Y - prev.Y) > 20.0)
-                    full.Add(new Point3d(p.X, prev.Y, 0.0));
-                full.Add(p);
+                Point2d lp = ToLocal(new Point2d(p.X, p.Y));
+                Point2d prev = localFull[localFull.Count - 1];
+                if (Math.Abs(lp.X - prev.X) > 20.0 && Math.Abs(lp.Y - prev.Y) > 20.0)
+                    localFull.Add(new Point2d(lp.X, prev.Y));
+                localFull.Add(lp);
             }
-            Point3d last = full[full.Count - 1];
-            if (Math.Abs(endPt.X - last.X) > 20.0 && Math.Abs(endPt.Y - last.Y) > 20.0)
-                full.Add(new Point3d(endPt.X, last.Y, 0.0));
-            full.Add(endPt);
+            Point2d lEnd = ToLocal(new Point2d(endPt.X, endPt.Y));
+            Point2d lLast = localFull[localFull.Count - 1];
+            if (Math.Abs(lEnd.X - lLast.X) > 20.0 && Math.Abs(lEnd.Y - lLast.Y) > 20.0)
+                localFull.Add(new Point2d(lEnd.X, lLast.Y));
+            localFull.Add(lEnd);
 
-            return SimplifyOrthogonal(full);
+            var worldFull = localFull.Select(lp => { var wp = ToWorld(lp); return new Point3d(wp.X, wp.Y, 0.0); }).ToList();
+            return SimplifyOrthogonal(worldFull);
+        }
+
+        private Point2d ToLocal(Point2d wp)
+        {
+            if (_rotAngle == 0.0) return wp;
+            double c = Math.Cos(-_rotAngle), s = Math.Sin(-_rotAngle);
+            double dx = wp.X - _pivot.X, dy = wp.Y - _pivot.Y;
+            return new Point2d(_pivot.X + dx * c - dy * s, _pivot.Y + dx * s + dy * c);
+        }
+
+        private Point2d ToWorld(Point2d lp)
+        {
+            if (_rotAngle == 0.0) return lp;
+            double c = Math.Cos(_rotAngle), s = Math.Sin(_rotAngle);
+            double dx = lp.X - _pivot.X, dy = lp.Y - _pivot.Y;
+            return new Point2d(_pivot.X + dx * c - dy * s, _pivot.Y + dx * s + dy * c);
         }
 
         private (int R, int C) NearestFreeCell(Point3d pt)
         {
-            int c0 = Math.Max(0, Math.Min(_nx - 1, (int)((pt.X - _minX) / _dx)));
-            int r0 = Math.Max(0, Math.Min(_ny - 1, (int)((pt.Y - _minY) / _dy)));
+            Point2d lp = ToLocal(new Point2d(pt.X, pt.Y));
+            int c0 = Math.Max(0, Math.Min(_nx - 1, (int)((lp.X - _minX) / _dx)));
+            int r0 = Math.Max(0, Math.Min(_ny - 1, (int)((lp.Y - _minY) / _dy)));
             if (_blocked[r0, c0] == 0) return (r0, c0);
 
             int bestR = -1, bestC = -1;
