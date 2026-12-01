@@ -1514,16 +1514,24 @@ namespace HvacDuctPlugin
                 sol.MinStairDoorSeparationM = minSep < 1e20 ? minSep : 0.0;
             }
 
-            // 1. بناء شبكة المشي المتعامدة التي تغطي جميع الطرَق والممرات المختارة
-            double step = Math.Max(220.0, Math.Max(w, h) / 56.0);
-            int nx = Math.Max(8, Math.Min(72, (int)Math.Ceiling(w / step)));
-            int ny = Math.Max(8, Math.Min(72, (int)Math.Ceiling(h / step)));
+            // 1. بناء شبكة المشي المتعامدة الدقيقة داخل الطرَق والممرات وعتبات الأبواب فقط (ممنوع اختراق الجدران!)
+            double step = Math.Max(160.0, Math.Max(w, h) / 92.0);
+            int nx = Math.Max(16, Math.Min(110, (int)Math.Ceiling(w / step)));
+            int ny = Math.Max(16, Math.Min(110, (int)Math.Ceiling(h / step)));
             double dx = w / nx;
             double dy = h / ny;
 
             var walkable = new bool[ny, nx];
             var centers = new Point3d[ny, nx];
             var corrPolys = corridors.Select(c => c.Poly).ToList();
+
+            // جمع كل عتبات الأبواب (أبواب الغرف + أبواب السلالم) لفتح بوابات عبور تربط الممرات ببعضها
+            var allDoorThresholds = new List<Point3d>();
+            if (rooms != null)
+                foreach (var rm in rooms)
+                    if (rm.HasDoor) allDoorThresholds.Add(rm.DoorPoint);
+            foreach (var st in stairs)
+                if (st.HasDoor) allDoorThresholds.Add(st.DoorPoint);
 
             for (int r = 0; r < ny; r++)
             {
@@ -1543,12 +1551,27 @@ namespace HvacDuctPlugin
                             break;
                         }
                     }
-                    if (!inAnyCorridor) continue;
 
-                    // استبعاد داخل أقفاص السلالم
+                    // فتح بوابة عبور بقطر 420مم حول كل عتبة باب لربط الغرفة أو السلم بالممر المجاور فقط
+                    bool inDoorPortal = false;
+                    if (!inAnyCorridor)
+                    {
+                        foreach (var dp in allDoorThresholds)
+                        {
+                            if (Math.Abs(cx - dp.X) <= 420.0 && Math.Abs(cy - dp.Y) <= 420.0)
+                            {
+                                inDoorPortal = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (!inAnyCorridor && !inDoorPortal) continue;
+
+                    // استبعاد داخل أقفاص السلالم (ما عدا عتبة باب السلم)
                     bool strictlyInStair = stairs.Any(st =>
                         SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(p2, st.Poly) &&
-                        SprinklerPolygonCalculator.DistanceToEdgesMm(p2, st.Poly) > 55.0);
+                        SprinklerPolygonCalculator.DistanceToEdgesMm(p2, st.Poly) > 95.0);
 
                     if (!strictlyInStair)
                         walkable[r, c] = true;
@@ -1557,8 +1580,9 @@ namespace HvacDuctPlugin
 
             (int R, int C) NearestWalkableCell(Point3d targetPt)
             {
+                // البحث فقط في محيط الباب المجاور (<= 1100مم) حتى لا يقفز المسار عبر جدار إلى ممر بعيد!
                 int bestR = -1, bestC = -1;
-                double bestD = double.MaxValue;
+                double bestD = 1150.0;
                 for (int r = 0; r < ny; r++)
                 {
                     for (int c = 0; c < nx; c++)

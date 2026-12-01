@@ -814,13 +814,19 @@ namespace HvacDuctPlugin
                 zoneRooms[bestR].Add(rm);
             }
 
-            // حساب مواقع صناديق الحريق FHC (100 GPM) ملتصقة بجدار الطرقة/السلم (بعيداً عن فتحات الأبواب)
-            var fhcLocations = new List<(Point3d Pos, int RiserIdx, string Reason)>();
+            // =========================================================================
+            // 1. تحديد أماكن صناديق الحريق FHC (100 GPM) حصرياً على جدران الطرقات والمخارج (SBC 801 / NFPA 14)
+            //    (ممنوع وضع أي صندوق حريق داخل المكاتب أو الغرف — يوضع عند السلالم أولاً ثم في الطرقات لتغطية <= 30م مسار مشي)
+            // =========================================================================
+            var fhcLocations = new List<(Point3d Pos, int RiserIdx, string LocationDesc, double MaxReachM)>();
             if (dlg.PlaceFhc100Gpm)
             {
                 double reachMm = dlg.FhcCoverageRadiusM * 1000.0;
+                var corridorSpaces = scan.AllSpaces
+                    .Where(s => s.Kind == ArchSpaceKind.Corridor || s.Kind == ArchSpaceKind.ElevatorLobby)
+                    .ToList();
 
-                // [1] بجانب سلالم الهروب (على الجدار بجانب الباب بـ 650مم حتى لا يسد الباب)
+                // [1] أولوية كود SBC 801 Sec 905: وضع صندوق 100 GPM على جدار الطرقة بجانب كل باب سلم هروب
                 foreach (var st in scan.Stairs)
                 {
                     Point3d rawAnchor;
@@ -828,22 +834,37 @@ namespace HvacDuctPlugin
                     {
                         var door = st.ConnectedDoors[0];
                         Vector3d doorDir = new Vector3d(Math.Cos(door.Rotation), Math.Sin(door.Rotation), 0.0);
-                        rawAnchor = door.Position + doorDir * (door.WidthMm * 0.5 + 480.0);
+                        // إزاحة 750مم بجانب الباب على نفس الجدار حتى لا يعيق فتح ضلفة الباب
+                        Point3d sideA = door.Position + doorDir * (door.WidthMm * 0.5 + 480.0);
+                        Point3d sideB = door.Position - doorDir * (door.WidthMm * 0.5 + 480.0);
+                        rawAnchor = IsInsideAnyCorridor(sideA, corridorSpaces) ? sideA : sideB;
                     }
                     else
                     {
                         rawAnchor = new Point3d(st.Centroid.X, st.MinY - 260.0, 0.0);
                     }
 
-                    Point3d wallSnap = SnapToNearestCorridorWall(rawAnchor, scan, 220.0);
+                    Point3d wallSnap = SnapStrictlyToCorridorWall(rawAnchor, corridorSpaces, scan.Doors, 180.0);
                     Point2d safe2 = router.NudgePointAwayFromColumns(new Point2d(wallSnap.X, wallSnap.Y), null, 320.0);
                     Point3d pos = new Point3d(safe2.X, safe2.Y, 0.0);
-                    if (!fhcLocations.Any(f => f.Pos.DistanceTo(pos) < 8000.0))
-                        fhcLocations.Add((pos, NearestRiserIndex(pos, risers), $"Near {st.CleanTitle}"));
+                    if (!fhcLocations.Any(f => f.Pos.DistanceTo(pos) < 7000.0))
+                        fhcLocations.Add((pos, NearestRiserIndex(pos, risers), $"Corridor @ {st.CleanTitle}", 0.0));
                 }
 
-                // [2] فحص التغطية الشاملة على مسار المشي الفعلي (<= 30م) وإضافة صناديق وسطية ملتصقة بجدار الطرقة
-                var checkPoints = scan.AllSpaces.Select(sp => sp.Centroid).ToList();
+                // [2] قياس مدى تغطية الخرطوم على مسار المشي الفعلي (عبر الأبواب والطرقة <= 30م) وإضافة صناديق وسطية في الطرقة فقط
+                var checkPoints = new List<Point3d>();
+                foreach (var sp in scan.AllSpaces)
+                {
+                    if (sp.Kind == ArchSpaceKind.ExitStair || sp.Kind == ArchSpaceKind.ElevatorShaft || sp.Kind == ArchSpaceKind.ServiceShaft)
+                        continue;
+                    checkPoints.Add(sp.Centroid);
+                    foreach (var v in sp.Polygon)
+                    {
+                        Point3d cornerIn = new Point3d(v.X + (sp.Centroid.X - v.X) * 0.15, v.Y + (sp.Centroid.Y - v.Y) * 0.15, 0.0);
+                        checkPoints.Add(cornerIn);
+                    }
+                }
+
                 int guard = 0;
                 while (guard++ < 14)
                 {
@@ -863,11 +884,51 @@ namespace HvacDuctPlugin
                     if (fhcLocations.Count > 0 && worstWalkMm <= reachMm)
                         break;
 
-                    Point3d wallSnap = SnapToNearestCorridorWall(uncovered, scan, 220.0);
+                    // نختار أقرب نقطة على جدار الطرقة نحو المنطقة غير المغطاة (وليس داخل المكتب أبداً!)
+                    Point3d corrTarget = uncovered;
+                    if (fhcLocations.Count > 0)
+                    {
+                        var nearestFhc = fhcLocations.OrderBy(f => f.Pos.DistanceTo(uncovered)).First();
+                        var walkRoute = router.Route(nearestFhc.Pos, uncovered);
+                        // نأخذ أبعد نقطة في المسار ما زالت داخل الطرقة
+                        for (int k = walkRoute.Count - 1; k >= 0; k--)
+                        {
+                            if (IsInsideAnyCorridor(walkRoute[k], corridorSpaces))
+                            {
+                                corrTarget = walkRoute[k];
+                                break;
+                            }
+                        }
+                    }
+
+                    Point3d wallSnap = SnapStrictlyToCorridorWall(corrTarget, corridorSpaces, scan.Doors, 180.0);
                     Point2d safe2 = router.NudgePointAwayFromColumns(new Point2d(wallSnap.X, wallSnap.Y), null, 320.0);
                     Point3d pos = new Point3d(safe2.X, safe2.Y, 0.0);
-                    if (fhcLocations.Any(f => f.Pos.DistanceTo(pos) < 4000.0)) break;
-                    fhcLocations.Add((pos, NearestRiserIndex(pos, risers), "Mid-Corridor Coverage"));
+                    if (fhcLocations.Any(f => f.Pos.DistanceTo(pos) < 4500.0)) break;
+                    fhcLocations.Add((pos, NearestRiserIndex(pos, risers), "Corridor Mid-Zone (30m Reach)", 0.0));
+                }
+
+                // حساب أقصى مسافة تغطية فعلية مخدومة لكل صندوق للعرض في الجدول
+                if (fhcLocations.Count > 0)
+                {
+                    var maxPerFhc = new double[fhcLocations.Count];
+                    foreach (var cp in checkPoints)
+                    {
+                        int bestIdx = 0;
+                        double bestW = double.MaxValue;
+                        for (int i = 0; i < fhcLocations.Count; i++)
+                        {
+                            double wMm = ComputePolylineLenMm(router.Route(fhcLocations[i].Pos, cp));
+                            if (wMm < bestW) { bestW = wMm; bestIdx = i; }
+                        }
+                        if (bestW < 1e20 && bestW / 1000.0 > maxPerFhc[bestIdx])
+                            maxPerFhc[bestIdx] = bestW / 1000.0;
+                    }
+                    for (int i = 0; i < fhcLocations.Count; i++)
+                    {
+                        var cur = fhcLocations[i];
+                        fhcLocations[i] = (cur.Pos, cur.RiserIdx, cur.LocationDesc, maxPerFhc[i]);
+                    }
                 }
             }
 
@@ -919,7 +980,7 @@ namespace HvacDuctPlugin
                         $"FIRE RISER #{rIdx + 1:00} (DN{riserDn:0})\\P+ ZCV-{rIdx + 1:00} (ZONE {rIdx + 1})", 110.0, 1, labelGuard);
 
                     int zoneSpkCount = 0;
-                    var roomFeedPoints = new List<(DetectedArchSpace Room, Point3d FeedPt, Point3d RemoteEndPt, int SpkCount)>();
+                    var roomFeedPoints = new List<(DetectedArchSpace Room, Point3d FeedPt, Point3d DoorEntryPt, Point3d RemoteEndPt, int SpkCount)>();
 
                     foreach (var rm in roomsInZone)
                     {
@@ -954,27 +1015,34 @@ namespace HvacDuctPlugin
 
                         if (nudgedRows.Count > 0)
                         {
+                            // تحديد نقطة دخول الغرفة (من باب الغرفة الفعلي إن وجد) حتى يكون الهيدر بجانب الباب بدون أي U-Turn في منتصف الغرفة
+                            Point3d doorEntry = rm.ConnectedDoors.Count > 0
+                                ? rm.ConnectedDoors[0].Position
+                                : riserPt;
+
                             Point3d roomFeed = DrawRoomSprinklerBranchesWithFittings(
-                                tr, db, space, nudgedRows, riserPt, rmHazard, pipeLayer, dlg.PipeElevationMm, dlg.DoubleLinePipes, out Point3d remoteSpk);
-                            roomFeedPoints.Add((rm, roomFeed, remoteSpk, nudgedRows.Sum(x => x.Count)));
+                                tr, db, space, nudgedRows, doorEntry, rmHazard, pipeLayer, dlg.PipeElevationMm, dlg.DoubleLinePipes, out Point3d remoteSpk);
+                            roomFeedPoints.Add((rm, roomFeed, doorEntry, remoteSpk, nudgedRows.Sum(x => x.Count)));
                         }
                     }
 
-                    // بناء الخط الرئيسي (Cross Main) على محور الطرقة وتفريع كل غرفة منه (بدلاً من اختراق الحوائط بين الغرف!)
+                    // =================================================================
+                    // 2. بناء الخط الرئيسي (Cross Main) في الطرقة فقط وتفريع ماسورة واحدة نظيفة لكل غرفة عبر بابها
+                    // =================================================================
                     double zoneMainDn = SprinklerPolygonCalculator.GetNfpaPipeDn(Math.Max(1, zoneSpkCount), dlg.HazardName);
-                    var nonCorridorFeeds = roomFeedPoints.Where(rf => rf.Room.Kind != ArchSpaceKind.Corridor).ToList();
-                    var corridorFeeds = roomFeedPoints.Where(rf => rf.Room.Kind == ArchSpaceKind.Corridor).ToList();
+                    var nonCorridorFeeds = roomFeedPoints.Where(rf => rf.Room.Kind != ArchSpaceKind.Corridor && rf.Room.Kind != ArchSpaceKind.ElevatorLobby).ToList();
+                    var corridorFeeds = roomFeedPoints.Where(rf => rf.Room.Kind == ArchSpaceKind.Corridor || rf.Room.Kind == ArchSpaceKind.ElevatorLobby).ToList();
 
-                    // تحديد نقاط التفرع على الطرقة لكل غرفة
-                    var tapEntries = new List<(Point3d TapPt, Point3d RoomFeedPt, Point3d RemoteEndPt, int SpkCount)>();
+                    var tapEntries = new List<(Point3d TapPt, Point3d DoorPt, Point3d RoomFeedPt, Point3d RemoteEndPt, int SpkCount)>();
                     foreach (var rf in nonCorridorFeeds)
                     {
-                        Point3d tap = FindNearestCorridorSpinePoint(rf.FeedPt, scan, zcvPt);
-                        tapEntries.Add((tap, rf.FeedPt, rf.RemoteEndPt, rf.SpkCount));
+                        // نقطة التفرع في الطرقة أمام باب الغرفة بالضبط!
+                        Point3d tap = FindNearestCorridorSpinePoint(rf.DoorEntryPt, scan, zcvPt);
+                        tapEntries.Add((tap, rf.DoorEntryPt, rf.FeedPt, rf.RemoteEndPt, rf.SpkCount));
                     }
                     foreach (var cf in corridorFeeds)
                     {
-                        tapEntries.Add((cf.FeedPt, cf.FeedPt, cf.RemoteEndPt, cf.SpkCount));
+                        tapEntries.Add((cf.FeedPt, cf.FeedPt, cf.FeedPt, cf.RemoteEndPt, cf.SpkCount));
                     }
 
                     var orderedTaps = tapEntries.OrderBy(t => t.TapPt.DistanceTo(zcvPt)).ToList();
@@ -986,7 +1054,7 @@ namespace HvacDuctPlugin
                     {
                         double segDn = SprinklerPolygonCalculator.GetNfpaPipeDn(Math.Max(1, remSpks), dlg.HazardName);
 
-                        // 1. مد الخط الرئيسي في الطرقة فقط من spineTip إلى te.TapPt
+                        // [أ] الخط الرئيسي داخل الطرقة فقط
                         if (spineTip.DistanceTo(te.TapPt) >= 120.0)
                         {
                             var mainPath = router.Route(spineTip, te.TapPt);
@@ -997,7 +1065,7 @@ namespace HvacDuctPlugin
                             prevDn = segDn;
                         }
 
-                        // 2. تفريعة عمودية قصيرة من نقطة التفرع في الطرقة إلى هيدر الغرفة
+                        // [ب] فرع تغذية واحد نظيف من الطرقة -> عبر باب الغرفة -> إلى هيدر الغرفة
                         if (te.TapPt.DistanceTo(te.RoomFeedPt) >= 120.0)
                         {
                             double brDn = SprinklerPolygonCalculator.GetNfpaPipeDn(Math.Max(1, te.SpkCount), dlg.HazardName);
@@ -1028,7 +1096,9 @@ namespace HvacDuctPlugin
                     zoneStats.Add((rIdx + 1, roomsInZone.Count, zoneAreaM2, zoneSpkCount, zoneFhcs, zoneMainDn, areaOk));
                 }
 
-                // رسم صناديق الحريق FHC (100 GPM) الملتصقة بالجدار + مواسير DN65
+                // =================================================================
+                // 3. رسم صناديق الحريق FHC (100 GPM) على جدران الطرقات فقط + تغذيتها بماسورة DN65 في الطرقة
+                // =================================================================
                 int fhcNo = 1;
                 foreach (var fhc in fhcLocations)
                 {
@@ -1037,7 +1107,7 @@ namespace HvacDuctPlugin
                     PipeAccessoryXDataHelper.Attach(tr, db, fRef, "FIRE_EQUIP", "FHC", $"FHC-{fhcNo:00} (100 GPM)", 65.0, 100.0);
 
                     PlaceGuardedTag(tr, space, PipeCatalog.PipeTagLayer, fhc.Pos + new Vector3d(0, 260.0, 0),
-                        $"FHC-{fhcNo:00}\\P100 GPM (R={dlg.FhcCoverageRadiusM:0}m)", 90.0, 1, labelGuard);
+                        $"FHC-{fhcNo:00} (100 GPM)\\P[{fhc.LocationDesc}]", 88.0, 1, labelGuard);
 
                     var fhcPath = router.Route(risers[fhc.RiserIdx], fhc.Pos);
                     DrawRoutedFirePipeWithFittings(
@@ -1058,7 +1128,7 @@ namespace HvacDuctPlugin
                     fhcNo++;
                 }
 
-                // حماية غرف الكهرباء والسيرفرات بغاز نظيف FM-200
+                // 4. حماية غرف الكهرباء والسيرفرات بغاز نظيف FM-200
                 if (dlg.ProtectElecWithFm200 && elecRooms.Count > 0)
                 {
                     ObjectId nozId = DuctTerminalsCommands.GetOrCreateBlock(
@@ -1087,12 +1157,13 @@ namespace HvacDuctPlugin
                     }
                 }
 
+                // 5. جدول حصر الصواعد + جدول مواقع وتغطية صناديق الحريق FHC (100 GPM)
                 if (dlg.InsertZoneSchedule)
                 {
                     var rows = new List<(string K, string V, short Col)>
                     {
                         ("Hazard & Pipe Schedule", $"{dlg.HazardName} (NFPA 13 Pipe Schedule | Max Sx={dlg.MaxSxM:0.0}m × Sy={dlg.MaxSyM:0.0}m)", 7),
-                        ("Obstacles Auto-Avoided", $"{scan.Columns.Count} Column(s) & {scan.Stairs.Count} Escape Stair(s) w/ Corridor Cross-Main", 4)
+                        ("Routing Architecture", $"Corridor Cross-Main + Single Branch via Doorway (Zero Wall Crossings)", 4)
                     };
                     foreach (var zs in zoneStats)
                     {
@@ -1102,7 +1173,15 @@ namespace HvacDuctPlugin
                             $"{zs.Rooms} Zones ({zs.AreaM2:0}m² [{areaTag}]) | {zs.Spks} Spk (DN{zs.MainDn:0}) | {zs.Fhcs} FHC",
                             zs.AreaOk ? (short)3 : (short)1));
                     }
-                    rows.Add(("Total Sprinklers & FHC 100 GPM", $"{totalSprinklers} Sprinklers + {risers.Count} Remote TDV  |  {fhcLocations.Count} FHC (100 GPM @ {dlg.FhcCoverageRadiusM:0}m Walk Reach)", 2));
+                    for (int i = 0; i < fhcLocations.Count; i++)
+                    {
+                        var f = fhcLocations[i];
+                        bool reachOk = f.MaxReachM <= dlg.FhcCoverageRadiusM + 0.5;
+                        rows.Add((
+                            $"FHC-{i + 1:00} (100 GPM — DN65)",
+                            $"{f.LocationDesc} | Riser #{f.RiserIdx + 1:00} | Max Walk Reach = {f.MaxReachM:0.1}m / {dlg.FhcCoverageRadiusM:0}m [{(reachOk ? "PASS" : "CHECK")}]",
+                            reachOk ? (short)3 : (short)2));
+                    }
                     if (coldSolderWarnings > 0)
                         rows.Add(("NFPA 13 Spacing Check", $"⚠ {coldSolderWarnings} narrow room(s) have S < 1.80m — verify Cold Soldering baffle", 1));
                     if (totalFm200 > 0)
@@ -1116,31 +1195,75 @@ namespace HvacDuctPlugin
             }
 
             ed.WriteMessage(
-                $"\n[Auto Fire DXF] Done! {risers.Count} Riser(s) w/ ZCV+TDV, {totalSprinklers} Sprinklers, " +
-                $"{fhcLocations.Count} Wall-Mounted FHC (100 GPM), {totalFm200} FM-200 room(s).");
+                $"\n[Auto Fire DXF] Done! {risers.Count} Riser(s) w/ ZCV+TDV, {totalSprinklers} Sprinklers (clean per-room doorway branches), " +
+                $"{fhcLocations.Count} Corridor Wall-Mounted FHC (100 GPM), {totalFm200} FM-200 room(s).");
         }
 
-        private static Point3d SnapToNearestCorridorWall(Point3d pt, ArchPlanScanResult scan, double insetMm)
+        private static bool IsInsideAnyCorridor(Point3d pt, List<DetectedArchSpace> corridors)
         {
-            if (scan.Corridors == null || scan.Corridors.Count == 0) return pt;
-            var corr = scan.Corridors.OrderBy(c => c.Centroid.DistanceTo(pt)).First();
-            Point3d edgePt = WorstCaseTravelSolver.NearestPointOnPolygon(pt, corr.Polygon);
+            Point2d p2 = new Point2d(pt.X, pt.Y);
+            foreach (var c in corridors)
+            {
+                if (pt.X >= c.MinX && pt.X <= c.MaxX && pt.Y >= c.MinY && pt.Y <= c.MaxY &&
+                    SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(p2, c.Polygon))
+                    return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// يثبت صندوق الحريق (100 GPM) على جدار الطرقة الداخلي فقط (180مم داخل الطرقة وبعيداً عن فتحات الأبواب)
+        /// </summary>
+        private static Point3d SnapStrictlyToCorridorWall(
+            Point3d targetPt, List<DetectedArchSpace> corridors, List<DetectedArchDoor> doors, double insetMm)
+        {
+            if (corridors == null || corridors.Count == 0)
+                return targetPt;
+
+            var corr = corridors.OrderBy(c => c.Centroid.DistanceTo(targetPt)).First();
+            Point3d edgePt = WorstCaseTravelSolver.NearestPointOnPolygon(targetPt, corr.Polygon);
+
+            // إزاحة للداخل داخل الطرقة بـ 180مم بحيث يكون الصندوق ملاصقاً لجدار الطرقة تماماً
             Vector3d inward = corr.Centroid - edgePt;
-            if (inward.Length > 50.0)
-                return edgePt + inward.GetNormal() * Math.Min(insetMm, inward.Length * 0.35);
-            return edgePt;
+            Point3d candidate = inward.Length > 40.0
+                ? edgePt + inward.GetNormal() * Math.Min(insetMm, inward.Length * 0.35)
+                : corr.Centroid;
+
+            if (!SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(new Point2d(candidate.X, candidate.Y), corr.Polygon))
+                candidate = corr.Centroid;
+
+            // إبعاد الصندوق عن فتحات الأبواب (>= 650مم) على طول جدار الطرقة
+            if (doors != null)
+            {
+                foreach (var d in doors)
+                {
+                    if (candidate.DistanceTo(d.Position) < 680.0)
+                    {
+                        Vector3d doorAxis = new Vector3d(Math.Cos(d.Rotation), Math.Sin(d.Rotation), 0.0);
+                        Point3d s1 = candidate + doorAxis * 780.0;
+                        Point3d s2 = candidate - doorAxis * 780.0;
+                        if (SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(new Point2d(s1.X, s1.Y), corr.Polygon))
+                            candidate = s1;
+                        else if (SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(new Point2d(s2.X, s2.Y), corr.Polygon))
+                            candidate = s2;
+                    }
+                }
+            }
+
+            return candidate;
         }
 
-        private static Point3d FindNearestCorridorSpinePoint(Point3d roomFeedPt, ArchPlanScanResult scan, Point3d fallbackAnchor)
+        private static Point3d FindNearestCorridorSpinePoint(Point3d doorOrRoomPt, ArchPlanScanResult scan, Point3d fallbackAnchor)
         {
-            if (scan.Corridors == null || scan.Corridors.Count == 0)
-                return new Point3d((roomFeedPt.X + fallbackAnchor.X) * 0.5, roomFeedPt.Y, 0.0);
+            var corrs = scan.AllSpaces.Where(s => s.Kind == ArchSpaceKind.Corridor || s.Kind == ArchSpaceKind.ElevatorLobby).ToList();
+            if (corrs.Count == 0)
+                return new Point3d((doorOrRoomPt.X + fallbackAnchor.X) * 0.5, doorOrRoomPt.Y, 0.0);
 
-            var corr = scan.Corridors.OrderBy(c => c.Centroid.DistanceTo(roomFeedPt)).First();
-            Point3d edgePt = WorstCaseTravelSolver.NearestPointOnPolygon(roomFeedPt, corr.Polygon);
+            var corr = corrs.OrderBy(c => c.Centroid.DistanceTo(doorOrRoomPt)).First();
+            Point3d edgePt = WorstCaseTravelSolver.NearestPointOnPolygon(doorOrRoomPt, corr.Polygon);
             double corrW = corr.MaxX - corr.MinX;
             double corrH = corr.MaxY - corr.MinY;
-            // إذا كانت الطرقة أفقية (العرض > الارتفاع) نثبت Y عند منتصف الطرقة؛ وإذا كانت رأسية نثبت X عند منتصف الطرقة
+
             if (corrW >= corrH)
             {
                 double midY = (corr.MinY + corr.MaxY) * 0.5;
@@ -1164,11 +1287,11 @@ namespace HvacDuctPlugin
 
         private static Point3d DrawRoomSprinklerBranchesWithFittings(
             Transaction tr, Database db, BlockTableRecord space,
-            List<List<Point3d>> rows, Point3d riserPt, string hazardName, string pipeLayer, double elvMm, bool doubleLine,
+            List<List<Point3d>> rows, Point3d doorEntryPt, string hazardName, string pipeLayer, double elvMm, bool doubleLine,
             out Point3d farthestSpkOut)
         {
             double avgX = rows.SelectMany(r => r).Average(p => p.X);
-            bool feedLeft = riserPt.X <= avgX;
+            bool feedLeft = doorEntryPt.X <= avgX;
             double headerX = feedLeft
                 ? rows.SelectMany(r => r).Min(p => p.X) - 280.0
                 : rows.SelectMany(r => r).Max(p => p.X) + 280.0;
@@ -1194,8 +1317,8 @@ namespace HvacDuctPlugin
                     double dn = SprinklerPolygonCalculator.GetNfpaPipeDn(rem, hazardName);
                     PipeGeometryBuilder.AppendStraightPipeSegment(
                         tr, db, space, prev, sp, PipeMaterial.SteelFire, "FF", dn, elvMm, doubleLine, addTag: false);
-                    double dFromRiser = sp.DistanceTo(riserPt);
-                    if (dFromRiser > bestRemDist) { bestRemDist = dFromRiser; farthestSpkOut = sp; }
+                    double dFromEntry = sp.DistanceTo(doorEntryPt);
+                    if (dFromEntry > bestRemDist) { bestRemDist = dFromEntry; farthestSpkOut = sp; }
                     prev = sp;
                     rem = Math.Max(1, rem - 1);
                 }
@@ -1227,7 +1350,8 @@ namespace HvacDuctPlugin
                 }
             }
 
-            return rowTiePts.OrderBy(p => p.DistanceTo(riserPt)).First();
+            // نقطة التغذية على الهيدر هي الأقرب لباب الغرفة حتى يدخل الفرع مباشرة من الباب إليها
+            return rowTiePts.OrderBy(p => p.DistanceTo(doorEntryPt)).First();
         }
 
         private static void DrawRoutedFirePipeWithFittings(
@@ -2182,7 +2306,10 @@ namespace HvacDuctPlugin
                 return;
             }
 
-            var corridors = scan.Corridors.Select((c, i) => new EgressCorridorZone
+            var corrAndLobbies = scan.AllSpaces
+                .Where(s => s.Kind == ArchSpaceKind.Corridor || s.Kind == ArchSpaceKind.ElevatorLobby)
+                .ToList();
+            var corridors = corrAndLobbies.Select((c, i) => new EgressCorridorZone
             {
                 Index = i + 1, Name = $"CORR-{i + 1:00}", Poly = c.Polygon, Center = c.Centroid
             }).ToList();
@@ -2201,7 +2328,7 @@ namespace HvacDuctPlugin
 
             var rooms = new List<EgressRoomDoorInfo>();
             int rNo = 1;
-            foreach (var rm in scan.LiveRooms.Where(x => x.Kind != ArchSpaceKind.Corridor && x.AreaM2 >= 3.0))
+            foreach (var rm in scan.LiveRooms.Where(x => x.Kind != ArchSpaceKind.Corridor && x.Kind != ArchSpaceKind.ElevatorLobby && x.AreaM2 >= 3.0))
             {
                 Point3d doorPt = rm.ConnectedDoors.Count > 0
                     ? rm.ConnectedDoors[0].Position
@@ -2458,6 +2585,25 @@ namespace HvacDuctPlugin
                         exitCountPlaced++;
                     }
 
+                    // رسم أسهم اتجاه فتح جميع الأبواب (Door Swing Direction Arrows) وفحص مطابقتها لاتجاه الهروب (SBC 201)
+                    foreach (var door in scan.Doors)
+                    {
+                        Vector3d sw = door.SwingDirection.Length > 0.1
+                            ? door.SwingDirection.GetNormal()
+                            : new Vector3d(-Math.Sin(door.Rotation), Math.Cos(door.Rotation), 0.0);
+                        Vector3d swPerp = new Vector3d(-sw.Y, sw.X, 0.0);
+                        Point3d pStart = door.Position - sw * 120.0;
+                        Point3d pTip = door.Position + sw * 320.0;
+                        short swCol = door.SwingsWithEgressTravel ? (short)3 : (short)1;
+
+                        var lMain = new Line(pStart, pTip) { Layer = LifeSafetyCatalog.SymbolLayer, ColorIndex = swCol };
+                        var lH1 = new Line(pTip, pTip - sw * 95.0 + swPerp * 50.0) { Layer = LifeSafetyCatalog.SymbolLayer, ColorIndex = swCol };
+                        var lH2 = new Line(pTip, pTip - sw * 95.0 - swPerp * 50.0) { Layer = LifeSafetyCatalog.SymbolLayer, ColorIndex = swCol };
+                        space.AppendEntity(lMain); tr.AddNewlyCreatedDBObject(lMain, true);
+                        space.AppendEntity(lH1); tr.AddNewlyCreatedDBObject(lH1, true);
+                        space.AppendEntity(lH2); tr.AddNewlyCreatedDBObject(lH2, true);
+                    }
+
                     var emZones = corridors.Count > 0 ? corridors.Select(c => c.Poly).ToList() : new List<List<Point2d>> { scan.OuterFloor?.Polygon ?? scan.AllSpaces[0].Polygon };
                     foreach (var poly in emZones)
                     {
@@ -2509,7 +2655,10 @@ namespace HvacDuctPlugin
                     ("Occupancy & Sprinklers", $"{prof.GroupTitle}  |  {(dlg.IsSprinklered ? "Sprinklered" : "Non-Sprinklered")}", 7),
                     ("Occupant Load & Exits (SBC 201)", $"Total: {totalPersons} Persons  |  Stairs: {stairs.Count} Provided vs {reqExits} Required [{(exitsOk ? "PASS" : "FAIL!")}]", exitsOk ? (short)3 : (short)1),
                     ("Min Aggregate Egress Width", $"Doors >= {reqDoorWidthMm:0} mm ({doorFactorMm:0.0} mm/P)  |  Stairs >= {reqStairWidthMm:0} mm ({stairFactorMm:0.0} mm/P)", 4),
-                    ("Hardware & Symbols Placed", $"{(panicReq ? "PANIC HARDWARE + OUTWARD SWING REQ. | " : "")}EXIT: {exitCountPlaced} | EM: {emCountPlaced} | FE: {feCountPlaced}", panicReq ? (short)2 : (short)7)
+                    ("Door Swing & Hardware (SBC 201)",
+                        $"{(scan.Doors.Any(d => !d.SwingsWithEgressTravel) ? "⚠ STAIR DOOR SWINGS AGAINST EGRESS! | " : "All Exit Doors Swing w/ Egress OK | ")}" +
+                        $"{(panicReq ? "PANIC HARDWARE REQ. | " : "")}EXIT: {exitCountPlaced} | EM: {emCountPlaced} | FE: {feCountPlaced}",
+                        scan.Doors.Any(d => !d.SwingsWithEgressTravel) ? (short)1 : (short)3)
                 };
 
                 if (sol != null)

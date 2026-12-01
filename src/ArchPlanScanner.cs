@@ -70,11 +70,15 @@ namespace HvacDuctPlugin
         public Point3d Position { get; set; }
         public Point3d HingePoint { get; set; }
         public Point3d StrikePoint { get; set; }
+        public Vector3d SwingDirection { get; set; } = Vector3d.XAxis;
         public double WidthMm { get; set; } = 900.0;
         public double Rotation { get; set; }
         public string BlockName { get; set; }
         public string LayerName { get; set; }
         public bool DetectedByGeometry { get; set; }
+        public DetectedArchSpace SwingsIntoSpace { get; set; }
+        public DetectedArchSpace ApproachFromSpace { get; set; }
+        public bool SwingsWithEgressTravel { get; set; } = true;
     }
 
     public class DetectedArchColumn
@@ -112,6 +116,7 @@ namespace HvacDuctPlugin
         public List<DetectedArchSpace> LiveRooms { get; } = new List<DetectedArchSpace>();
         public List<DetectedArchDoor> Doors { get; } = new List<DetectedArchDoor>();
         public List<ArchTextRect> ExistingTextBoxes { get; } = new List<ArchTextRect>();
+        public List<(Point2d A, Point2d B)> WallSegments { get; } = new List<(Point2d A, Point2d B)>();
         public int WallEntityCount { get; set; }
         public bool ExtractedFromLooseLines { get; set; }
         public int GeometricDoorsCount { get; set; }
@@ -124,7 +129,7 @@ namespace HvacDuctPlugin
     }
 
     /// <summary>
-    /// قارئ المخطط المعماري الذكي (v9.3):
+    /// قارئ المخطط المعماري الذكي (v9.4):
     /// يستخرج الغرف والطرقة والسلالم والأبواب من الخطوط المفككة أو البلوكات ويلصق الحدود بدقة ملليمترية على الجدران الداخلية!
     /// </summary>
     public static class ArchPlanScanner
@@ -257,10 +262,15 @@ namespace HvacDuctPlugin
                 activeSpaces = interiorClosedSpaces;
                 res.OuterFloor = existingOuter;
                 res.ExtractedFromLooseLines = false;
+                for (int i = 0; i < allSegments.Count; i++)
+                {
+                    if (!doorLeafIndices.Contains(i) && (allSegments[i].IsWallLayer || LooksLikeWindowOrGlazingLayer(allSegments[i].Layer)))
+                        res.WallSegments.Add((allSegments[i].A, allSegments[i].B));
+                }
             }
             else
             {
-                var extracted = ExtractSpacesFromLooseLines(allSegments, doorLeafIndices, doorSealSegments, res.Doors.Count, out DetectedArchSpace outerExtracted);
+                var extracted = ExtractSpacesFromLooseLines(allSegments, doorLeafIndices, doorSealSegments, res.Doors.Count, res, out DetectedArchSpace outerExtracted);
                 if (extracted.Count > 0)
                 {
                     activeSpaces = extracted;
@@ -345,6 +355,9 @@ namespace HvacDuctPlugin
                     res.LiveRooms.Add(sp);
                 }
             }
+
+            // 6. ربط كل باب بالغرفتين/الممرين على جانبيه (Door-to-Door Connectivity) وتحديد اتجاه الفتح مع الهروب
+            LinkDoorsToAdjacentSpaces(res);
 
             if (res.OuterFloor == null && res.AllSpaces.Count > 0)
             {
@@ -747,7 +760,26 @@ namespace HvacDuctPlugin
                 Point3d doorMid = new Point3d((arc.Center.X + strike.X) * 0.5, (arc.Center.Y + strike.Y) * 0.5, 0.0);
                 double rot = Math.Atan2(strike.Y - arc.Center.Y, strike.X - arc.Center.X);
 
-                // إغلاق عتبة الباب ممددة 150مم من كل طرف لإغلاق الجدار المزدوج تماماً
+                // حساب اتجاه فتح الباب (SwingDirection) من منتصف قوس حركة الباب
+                double midAng = arc.StartAngle + (arc.SweepAngle * 0.5);
+                Point2d arcMid = new Point2d(
+                    arc.Center.X + arc.Radius * Math.Cos(midAng),
+                    arc.Center.Y + arc.Radius * Math.Sin(midAng));
+                // التحقق أن arcMid يقع فعلاً بين StartPt و EndPt وليس في الاتجاه المعاكس
+                Point2d chordMid = new Point2d((arc.StartPt.X + arc.EndPt.X) * 0.5, (arc.StartPt.Y + arc.EndPt.Y) * 0.5);
+                Vector2d swingVec2 = chordMid - arc.Center;
+                if (swingVec2.Length < 10.0) swingVec2 = arcMid - new Point2d(doorMid.X, doorMid.Y);
+                Vector2d threshDir = strike - arc.Center;
+                Vector3d swingDir3 = Vector3d.XAxis;
+                if (threshDir.Length > 10.0)
+                {
+                    Vector2d tu = threshDir.GetNormal();
+                    Vector2d perpA = new Vector2d(-tu.Y, tu.X);
+                    Vector2d perpB = new Vector2d(tu.Y, -tu.X);
+                    Vector2d chosenPerp = swingVec2.DotProduct(perpA) >= swingVec2.DotProduct(perpB) ? perpA : perpB;
+                    swingDir3 = new Vector3d(chosenPerp.X, chosenPerp.Y, 0.0);
+                }
+
                 Vector2d dir = strike - arc.Center;
                 double dLen = dir.Length;
                 if (dLen > 100.0)
@@ -766,6 +798,7 @@ namespace HvacDuctPlugin
                         Position = doorMid,
                         HingePoint = new Point3d(arc.Center.X, arc.Center.Y, 0.0),
                         StrikePoint = new Point3d(strike.X, strike.Y, 0.0),
+                        SwingDirection = swingDir3,
                         WidthMm = arc.Radius,
                         Rotation = rot,
                         BlockName = "GEOM_DOOR_ARC",
@@ -838,6 +871,7 @@ namespace HvacDuctPlugin
             HashSet<int> doorLeafIndices,
             List<(Point2d A, Point2d B)> doorSeals,
             int knownDoorsCount,
+            ArchPlanScanResult scanResultOut,
             out DetectedArchSpace outerFloorOut)
         {
             outerFloorOut = null;
@@ -974,6 +1008,11 @@ namespace HvacDuctPlugin
 
             // 3. دمج الجدران على استقامة واحدة قبل اللصق لضمان استقامة حواف الغرف الطويلة 100%
             var mergedWalls = MergeCollinearWallSegments(barrierSegs);
+            if (scanResultOut != null)
+            {
+                foreach (var mw in mergedWalls)
+                    scanResultOut.WallSegments.Add((mw.A, mw.B));
+            }
 
             // 4. استخراج الغرف الحقيقية فقط (رفض أي تجويف جداري أو شريط خارجي عرضه الصافي < 800مم)
             int curId = 0;
@@ -1750,8 +1789,8 @@ namespace HvacDuctPlugin
 
             int doors = sp.ConnectedDoors.Count;
             if (doors >= 4) return true;
-            if (doors >= 3 && (aspect >= 1.8 || avgWidthM <= 4.5)) return true;
-            if (doors >= 2 && aspect >= 3.2 && minSide >= 1.0 && minSide <= 3.8) return true;
+            if (doors >= 3 && (aspect >= 1.65 || avgWidthM <= 4.6)) return true;
+            if (doors >= 2 && aspect >= 2.2 && minSide >= 1.0 && minSide <= 4.2) return true;
             return false;
         }
 
@@ -1801,6 +1840,58 @@ namespace HvacDuctPlugin
             return blk.Name ?? "";
         }
 
+
+        private static void LinkDoorsToAdjacentSpaces(ArchPlanScanResult res)
+        {
+            foreach (var door in res.Doors)
+            {
+                Vector3d sDir = door.SwingDirection.Length > 0.1
+                    ? door.SwingDirection.GetNormal()
+                    : new Vector3d(-Math.Sin(door.Rotation), Math.Cos(door.Rotation), 0.0);
+
+                Point2d pSwing = new Point2d(door.Position.X + sDir.X * 320.0, door.Position.Y + sDir.Y * 320.0);
+                Point2d pBack = new Point2d(door.Position.X - sDir.X * 320.0, door.Position.Y - sDir.Y * 320.0);
+
+                DetectedArchSpace intoSp = FindSpaceContainingPoint(pSwing, res.AllSpaces);
+                DetectedArchSpace backSp = FindSpaceContainingPoint(pBack, res.AllSpaces);
+
+                door.SwingsIntoSpace = intoSp;
+                door.ApproachFromSpace = backSp;
+
+                if (intoSp != null && !intoSp.ConnectedDoors.Contains(door))
+                    intoSp.ConnectedDoors.Add(door);
+                if (backSp != null && !backSp.ConnectedDoors.Contains(door))
+                    backSp.ConnectedDoors.Add(door);
+
+                // فحص مطابقة اتجاه فتح الباب مع اتجاه الهروب (SBC 201 Section 1010.1.2.1):
+                // باب سلم الهروب يجب أن يفتح لداخل السلم، وباب المخرج النهائي يفتح للخارج
+                if (intoSp != null && intoSp.Kind == ArchSpaceKind.ExitStair)
+                    door.SwingsWithEgressTravel = true;
+                else if (backSp != null && backSp.Kind == ArchSpaceKind.ExitStair)
+                    door.SwingsWithEgressTravel = false; // يفتح عكس اتجاه الهروب نحو الممر!
+                else
+                    door.SwingsWithEgressTravel = true;
+            }
+        }
+
+        private static DetectedArchSpace FindSpaceContainingPoint(Point2d pt, List<DetectedArchSpace> spaces)
+        {
+            DetectedArchSpace best = null;
+            double bestArea = double.MaxValue;
+            foreach (var sp in spaces)
+            {
+                if (pt.X < sp.MinX - 80.0 || pt.X > sp.MaxX + 80.0 ||
+                    pt.Y < sp.MinY - 80.0 || pt.Y > sp.MaxY + 80.0)
+                    continue;
+                if (SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(pt, sp.Polygon) && sp.AreaM2 < bestArea)
+                {
+                    bestArea = sp.AreaM2;
+                    best = sp;
+                }
+            }
+            return best;
+        }
+
         private static void UpdatePlanBounds(ArchPlanScanResult res, double x1, double y1, double x2, double y2)
         {
             if (x1 < res.PlanMinX) res.PlanMinX = x1;
@@ -1974,14 +2065,34 @@ namespace HvacDuctPlugin
                         space.AppendEntity(c);
                         tr.AddNewlyCreatedDBObject(c, true);
 
+                        // رسم سهم اتجاه فتح الباب (Door Swing Direction Arrow)
+                        Vector3d sw = door.SwingDirection.Length > 0.1
+                            ? door.SwingDirection.GetNormal()
+                            : new Vector3d(-Math.Sin(door.Rotation), Math.Cos(door.Rotation), 0.0);
+                        Vector3d swPerp = new Vector3d(-sw.Y, sw.X, 0.0);
+                        Point3d aStart = door.Position - sw * 130.0;
+                        Point3d aTip = door.Position + sw * 290.0;
+                        short swCol = door.SwingsWithEgressTravel ? (short)3 : (short)1;
+
+                        var shaft = new Line(aStart, aTip) { Layer = ScanDoorLayer, ColorIndex = swCol };
+                        var head1 = new Line(aTip, aTip - sw * 85.0 + swPerp * 45.0) { Layer = ScanDoorLayer, ColorIndex = swCol };
+                        var head2 = new Line(aTip, aTip - sw * 85.0 - swPerp * 45.0) { Layer = ScanDoorLayer, ColorIndex = swCol };
+                        space.AppendEntity(shaft); tr.AddNewlyCreatedDBObject(shaft, true);
+                        space.AppendEntity(head1); tr.AddNewlyCreatedDBObject(head1, true);
+                        space.AppendEntity(head2); tr.AddNewlyCreatedDBObject(head2, true);
+
+                        string swingTag = door.SwingsIntoSpace != null
+                            ? (door.SwingsIntoSpace.Kind == ArchSpaceKind.ExitStair ? "→STAIR" : (door.SwingsIntoSpace.Kind == ArchSpaceKind.Corridor ? "→CORR" : "→IN"))
+                            : "";
+
                         var lbl = new MText
                         {
                             Layer = ScanTagLayer,
-                            Location = door.Position + new Vector3d(0, 190.0, 0),
-                            TextHeight = 72.0,
+                            Location = door.Position + new Vector3d(0, 210.0, 0),
+                            TextHeight = 68.0,
                             Attachment = AttachmentPoint.BottomCenter,
-                            ColorIndex = 1,
-                            Contents = $"D-{dNo:00}"
+                            ColorIndex = swCol,
+                            Contents = $"D-{dNo:00}{swingTag}"
                         };
                         space.AppendEntity(lbl);
                         tr.AddNewlyCreatedDBObject(lbl, true);
@@ -2035,7 +2146,7 @@ namespace HvacDuctPlugin
 
         public ArchPlanScanPreviewDialog(ArchPlanScanResult scan)
         {
-            Title = "Smart Arch Plan Scanner — Wall-Snapped Rooms, Corridors, Stairs & Doors (v9.3)";
+            Title = "Smart Arch Plan Scanner — Wall-Snapped Rooms, Corridors, Stairs & Doors (v9.4)";
             Width = 560;
             SizeToContent = SizeToContent.Height;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
@@ -2386,11 +2497,12 @@ namespace HvacDuctPlugin
         private readonly List<DetectedArchColumn> _columns;
         private readonly List<DetectedArchSpace> _stairs;
 
-        public ObstacleAwareOrthogonalRouter(ArchPlanScanResult scan, double columnClearanceMm = 180.0)
+        public ObstacleAwareOrthogonalRouter(ArchPlanScanResult scan, double columnClearanceMm = 180.0, bool respectWallsAndDoors = true)
         {
             _columns = scan.Columns ?? new List<DetectedArchColumn>();
             _stairs = scan.Stairs ?? new List<DetectedArchSpace>();
             var doors = scan.Doors ?? new List<DetectedArchDoor>();
+            var wallSegs = scan.WallSegments ?? new List<(Point2d A, Point2d B)>();
 
             double pad = 800.0;
             _minX = scan.PlanMinX - pad;
@@ -2398,9 +2510,9 @@ namespace HvacDuctPlugin
             double w = Math.Max(2000.0, (scan.PlanMaxX - scan.PlanMinX) + 2.0 * pad);
             double h = Math.Max(2000.0, (scan.PlanMaxY - scan.PlanMinY) + 2.0 * pad);
 
-            double step = Math.Max(200.0, Math.Max(w, h) / 68.0);
-            _nx = Math.Max(12, Math.Min(82, (int)Math.Ceiling(w / step)));
-            _ny = Math.Max(12, Math.Min(82, (int)Math.Ceiling(h / step)));
+            double step = Math.Max(160.0, Math.Max(w, h) / 96.0);
+            _nx = Math.Max(16, Math.Min(115, (int)Math.Ceiling(w / step)));
+            _ny = Math.Max(16, Math.Min(115, (int)Math.Ceiling(h / step)));
             _dx = w / _nx;
             _dy = h / _ny;
 
@@ -2485,7 +2597,48 @@ namespace HvacDuctPlugin
                         }
                     }
 
-                    _weight[r, c] = nearDoor ? 2.6 : (inCorr ? 0.55 : 1.0);
+                    _weight[r, c] = nearDoor ? 1.85 : (inCorr ? 0.50 : 1.0);
+                }
+            }
+
+            // حظر جميع الجدران المعمارية (حتى لا تخترق المواسير أو الصاج أو مسارات الهروب الغرف) وفتح ممرات عند الأبواب فقط!
+            if (respectWallsAndDoors && wallSegs.Count > 0)
+            {
+                foreach (var ws in wallSegs)
+                {
+                    double wdx = ws.B.X - ws.A.X;
+                    double wdy = ws.B.Y - ws.A.Y;
+                    double wL = Math.Sqrt(wdx * wdx + wdy * wdy);
+                    if (wL < 80.0) continue;
+                    int steps = Math.Max(1, (int)Math.Ceiling(wL / (Math.Min(_dx, _dy) * 0.45)));
+                    for (int k = 0; k <= steps; k++)
+                    {
+                        double t = (double)k / steps;
+                        double wx = ws.A.X + wdx * t;
+                        double wy = ws.A.Y + wdy * t;
+                        int cc = (int)((wx - _minX) / _dx);
+                        int rr = (int)((wy - _minY) / _dy);
+                        if (rr >= 0 && rr < _ny && cc >= 0 && cc < _nx)
+                            _blocked[rr, cc] = 1;
+                    }
+                }
+
+                // فتح بوابات عبور عند كل باب مكتشف (عرض 520مم) ليمر الإنسان أو الفرع من الباب فقط!
+                foreach (var d in doors)
+                {
+                    double portalR = Math.Max(340.0, d.WidthMm * 0.48);
+                    int cMin = Math.Max(0, (int)((d.Position.X - portalR - _minX) / _dx));
+                    int cMax = Math.Min(_nx - 1, (int)((d.Position.X + portalR - _minX) / _dx));
+                    int rMin = Math.Max(0, (int)((d.Position.Y - portalR - _minY) / _dy));
+                    int rMax = Math.Min(_ny - 1, (int)((d.Position.Y + portalR - _minY) / _dy));
+                    for (int rr = rMin; rr <= rMax; rr++)
+                    {
+                        for (int cc = cMin; cc <= cMax; cc++)
+                        {
+                            if (_centers[rr, cc].DistanceTo(d.Position) <= portalR)
+                                _blocked[rr, cc] = 0;
+                        }
+                    }
                 }
             }
         }
