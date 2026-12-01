@@ -1667,7 +1667,12 @@ namespace HvacDuctPlugin
                 pl.ColorIndex = 10;
                 space.AppendEntity(pl);
                 tr.AddNewlyCreatedDBObject(pl, true);
-                PipeXDataHelper.AttachPipeData(tr, db, pl, PipeMaterial.SteelFire, "FF", dn, PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, dn), elvMm, (p2 - p1).GetNormal());
+                PipeXDataHelper.EnsureRegApp(tr, db);
+                string plHandle = pl.Handle.ToString();
+                PipeXDataHelper.AttachToEntity(
+                    pl, PipeMaterial.SteelFire, "FF", dn,
+                    PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, dn),
+                    elvMm, 0.0, false, (p2 - p1).GetNormal(), plHandle, "0", "0");
 
                 if (addInchLabel && len >= 550.0)
                 {

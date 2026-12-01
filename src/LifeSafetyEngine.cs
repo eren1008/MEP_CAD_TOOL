@@ -2427,7 +2427,6 @@ namespace HvacDuctPlugin
     // =========================================================================
     public class LifeSafetyCommands
     {
-        private static int _personCounter = 1;
         private static int _commonPathCounter = 1;
         private static LifeSafetySymbolType _symType = LifeSafetySymbolType.EXIT;
         private static double _symRot = 0.0;
