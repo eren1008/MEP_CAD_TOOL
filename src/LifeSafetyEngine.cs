@@ -325,27 +325,53 @@ namespace HvacDuctPlugin
             }
         };
 
+        public const string DashedWallLinetype = "LS_DASHED2";
+        public const string HiddenTravelLinetype = "LS_HIDDEN2";
+
         public static void EnsureLayersExist(Database db)
         {
             using (Transaction tr = db.TransactionManager.StartTransaction())
             {
+                LinetypeTable ltt = (LinetypeTable)tr.GetObject(db.LinetypeTableId, OpenMode.ForRead);
+                ObjectId dashId = EnsureCustomLinetype(tr, ltt, DashedWallLinetype, "MODON Fire Wall Dashed _ _ _", 250.0, 125.0);
+                ObjectId hidId = EnsureCustomLinetype(tr, ltt, HiddenTravelLinetype, "MODON Travel Path Hidden _ _ _", 180.0, 90.0);
+
                 LayerTable lt = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
-                CreateLayer(tr, lt, Wall1HrLayer, 4);        // سماوي/أزرق - 1 ساعة
-                CreateLayer(tr, lt, Wall2HrLayer, 5);        // أزرق - 2 ساعة (مطابق لمخطط السلامة المعتمد)
-                CreateLayer(tr, lt, Wall3HrLayer, 6);        // ماجنتا - 3 ساعات
-                CreateLayer(tr, lt, Wall4HrLayer, 1);        // أحمر - 4 ساعات
-                CreateLayer(tr, lt, SmokeBarrierLayer, 2);   // أصفر - حاجز دخان / ممر محمي
-                CreateLayer(tr, lt, OccLoadLayer, 1);        // أحمر - دائرة حمل الإشغال المقسمة
-                CreateLayer(tr, lt, TravelPassLayer, 3);     // أخضر - مسار هروب محقق
-                CreateLayer(tr, lt, TravelFailLayer, 1);     // أحمر - مسار هروب متجاوز
-                CreateLayer(tr, lt, StairLayer, 2);          // أصفر - سلالم الهروب
-                CreateLayer(tr, lt, SymbolLayer, 3);         // أخضر - علامات الخروج
-                CreateLayer(tr, lt, TagLayer, 7);            // أبيض - الكتابات
+                CreateLayer(tr, lt, Wall1HrLayer, 1, dashId);        // أحمر متقطع - عزل 1 ساعة (مطابق لـ MODON DXF)
+                CreateLayer(tr, lt, Wall2HrLayer, 1, dashId);        // أحمر متقطع - عزل 2 ساعة (Color=1, DASHED2, W=100mm)
+                CreateLayer(tr, lt, Wall3HrLayer, 6, dashId);        // ماجنتا متقطع - 3 ساعات
+                CreateLayer(tr, lt, Wall4HrLayer, 1, dashId);        // أحمر متقطع - 4 ساعات
+                CreateLayer(tr, lt, SmokeBarrierLayer, 114);         // أخضر هادئ - تهشير السلالم والممر المحمي
+                CreateLayer(tr, lt, OccLoadLayer, 1);                // أحمر - دائرة حمل الإشغال المقسمة
+                CreateLayer(tr, lt, TravelPassLayer, 116, hidId);    // أخضر زمردي متقطع (Color=116, HIDDEN2, W=125mm)
+                CreateLayer(tr, lt, TravelFailLayer, 1, hidId);      // أحمر متقطع - مسار هروب متجاوز
+                CreateLayer(tr, lt, StairLayer, 114);                // أخضر فاتح (Color=114) - سلالم الهروب
+                CreateLayer(tr, lt, SymbolLayer, 114);               // أخضر - علامات الخروج
+                CreateLayer(tr, lt, TagLayer, 7);                    // أبيض - الكتابات
                 tr.Commit();
             }
         }
 
-        private static void CreateLayer(Transaction tr, LayerTable lt, string name, short colorIdx)
+        private static ObjectId EnsureCustomLinetype(
+            Transaction tr, LinetypeTable ltt, string name, string desc, double dashMm, double gapMm)
+        {
+            if (ltt.Has(name)) return ltt[name];
+            ltt.UpgradeOpen();
+            var rec = new LinetypeTableRecord
+            {
+                Name = name,
+                AsciiDescription = desc,
+                PatternLength = dashMm + gapMm,
+                NumDashes = 2
+            };
+            rec.SetDashLengthAt(0, dashMm);
+            rec.SetDashLengthAt(1, -gapMm);
+            ObjectId id = ltt.Add(rec);
+            tr.AddNewlyCreatedDBObject(rec, true);
+            return id;
+        }
+
+        private static void CreateLayer(Transaction tr, LayerTable lt, string name, short colorIdx, ObjectId? linetypeId = null)
         {
             if (lt.Has(name)) return;
             lt.UpgradeOpen();
@@ -354,6 +380,8 @@ namespace HvacDuctPlugin
                 Name = name,
                 Color = AcadColor.FromColorIndex(ColorMethod.ByAci, colorIdx)
             };
+            if (linetypeId.HasValue && !linetypeId.Value.IsNull)
+                ltr.LinetypeObjectId = linetypeId.Value;
             lt.Add(ltr);
             tr.AddNewlyCreatedDBObject(ltr, true);
         }
@@ -374,11 +402,11 @@ namespace HvacDuctPlugin
         {
             switch (rating)
             {
-                case FireWallRating.Hour1: return 4;
-                case FireWallRating.Hour2: return 5;
-                case FireWallRating.Hour3: return 6;
-                case FireWallRating.Hour4: return 1;
-                default: return 2;
+                case FireWallRating.Hour1: return 1;    // أحمر متقطع (مطابق لـ MODON DXF)
+                case FireWallRating.Hour2: return 1;    // أحمر متقطع (Color=1, DASHED2, W=100mm)
+                case FireWallRating.Hour3: return 6;    // ماجنتا
+                case FireWallRating.Hour4: return 1;    // أحمر
+                default: return 114;                    // أخضر هادئ
             }
         }
 
@@ -1514,71 +1542,18 @@ namespace HvacDuctPlugin
                 sol.MinStairDoorSeparationM = minSep < 1e20 ? minSep : 0.0;
             }
 
-            // 1. كشف زاوية ميل الممرات (1° إلى 180°) وبناء شبكة المشي محاذية لها تماماً
-            double corrAngleRad = 0.0;
-            Point2d corrPivot = new Point2d((minX + maxX) * 0.5, (minY + maxY) * 0.5);
-            if (corridors.Count > 0 && corridors[0].Poly != null && corridors[0].Poly.Count >= 2)
-            {
-                double bestEdgeL = 0.0;
-                foreach (var cz in corridors)
-                {
-                    if (cz.Poly == null) continue;
-                    for (int i = 0; i < cz.Poly.Count; i++)
-                    {
-                        Point2d a = cz.Poly[i];
-                        Point2d b = cz.Poly[(i + 1) % cz.Poly.Count];
-                        double eL = a.GetDistanceTo(b);
-                        if (eL > bestEdgeL)
-                        {
-                            bestEdgeL = eL;
-                            double deg = (Math.Atan2(b.Y - a.Y, b.X - a.X) * 180.0 / Math.PI) % 90.0;
-                            if (deg < 0.0) deg += 90.0;
-                            if (deg > 45.0) deg -= 90.0;
-                            corrAngleRad = deg * Math.PI / 180.0;
-                        }
-                    }
-                }
-            }
-
-            Point2d ToLocalPt(Point2d wp)
-            {
-                if (Math.Abs(corrAngleRad) < 0.007) return wp;
-                double c = Math.Cos(-corrAngleRad), s = Math.Sin(-corrAngleRad);
-                double vx = wp.X - corrPivot.X, vy = wp.Y - corrPivot.Y;
-                return new Point2d(corrPivot.X + vx * c - vy * s, corrPivot.Y + vx * s + vy * c);
-            }
-            Point2d ToWorldPt(Point2d lp)
-            {
-                if (Math.Abs(corrAngleRad) < 0.007) return lp;
-                double c = Math.Cos(corrAngleRad), s = Math.Sin(corrAngleRad);
-                double vx = lp.X - corrPivot.X, vy = lp.Y - corrPivot.Y;
-                return new Point2d(corrPivot.X + vx * c - vy * s, corrPivot.Y + vx * s + vy * c);
-            }
-
-            double lMinX = minX, lMinY = minY, lMaxX = maxX, lMaxY = maxY;
-            if (Math.Abs(corrAngleRad) >= 0.007)
-            {
-                lMinX = double.MaxValue; lMinY = double.MaxValue; lMaxX = double.MinValue; lMaxY = double.MinValue;
-                foreach (var fp in floorPoly)
-                {
-                    Point2d lp = ToLocalPt(fp);
-                    if (lp.X < lMinX) lMinX = lp.X; if (lp.Y < lMinY) lMinY = lp.Y;
-                    if (lp.X > lMaxX) lMaxX = lp.X; if (lp.Y > lMaxY) lMaxY = lp.Y;
-                }
-            }
-            double lwSpan = Math.Max(300.0, lMaxX - lMinX);
-            double lhSpan = Math.Max(300.0, lMaxY - lMinY);
-
-            double step = Math.Max(160.0, Math.Max(lwSpan, lhSpan) / 92.0);
-            int nx = Math.Max(16, Math.Min(110, (int)Math.Ceiling(lwSpan / step)));
-            int ny = Math.Max(16, Math.Min(110, (int)Math.Ceiling(lhSpan / step)));
-            double dx = lwSpan / nx;
-            double dy = lhSpan / ny;
+            // 1. بناء شبكة المشي المتعامدة الدقيقة داخل الطرَق والممرات وعتبات الأبواب فقط (ممنوع اختراق الجدران!)
+            double step = Math.Max(160.0, Math.Max(w, h) / 92.0);
+            int nx = Math.Max(16, Math.Min(110, (int)Math.Ceiling(w / step)));
+            int ny = Math.Max(16, Math.Min(110, (int)Math.Ceiling(h / step)));
+            double dx = w / nx;
+            double dy = h / ny;
 
             var walkable = new bool[ny, nx];
             var centers = new Point3d[ny, nx];
             var corrPolys = corridors.Select(c => c.Poly).ToList();
 
+            // جمع كل عتبات الأبواب (أبواب الغرف + أبواب السلالم) لفتح بوابات عبور تربط الممرات ببعضها
             var allDoorThresholds = new List<Point3d>();
             if (rooms != null)
                 foreach (var rm in rooms)
@@ -1590,11 +1565,10 @@ namespace HvacDuctPlugin
             {
                 for (int c = 0; c < nx; c++)
                 {
-                    double lx = lMinX + (c + 0.5) * dx;
-                    double ly = lMinY + (r + 0.5) * dy;
-                    Point2d p2 = ToWorldPt(new Point2d(lx, ly));
-                    double cx = p2.X, cy = p2.Y;
+                    double cx = minX + (c + 0.5) * dx;
+                    double cy = minY + (r + 0.5) * dy;
                     centers[r, c] = new Point3d(cx, cy, 0.0);
+                    Point2d p2 = new Point2d(cx, cy);
 
                     bool inAnyCorridor = false;
                     foreach (var cp in corrPolys)
@@ -2451,7 +2425,8 @@ namespace HvacDuctPlugin
 
             pl.Layer = layer;
             pl.ColorIndex = color;
-            pl.ConstantWidth = 45.0;
+            pl.ConstantWidth = 100.0;
+            pl.Linetype = LifeSafetyCatalog.DashedWallLinetype;
 
             double totalLenMm = pl.Length;
             double totalLenM = totalLenMm / 1000.0;
@@ -3157,9 +3132,10 @@ namespace HvacDuctPlugin
 
                     var cpPl = new DbPolyline(sol.CommonPathPoints.Count);
                     for (int k = 0; k < sol.CommonPathPoints.Count; k++)
-                        cpPl.AddVertexAt(k, new Point2d(sol.CommonPathPoints[k].X, sol.CommonPathPoints[k].Y), 0.0, 50.0, 50.0);
+                        cpPl.AddVertexAt(k, new Point2d(sol.CommonPathPoints[k].X, sol.CommonPathPoints[k].Y), 0.0, 65.0, 65.0);
                     cpPl.Layer = cpLayer;
                     cpPl.ColorIndex = cpCol;
+                    cpPl.Linetype = LifeSafetyCatalog.HiddenTravelLinetype;
                     space.AppendEntity(cpPl);
                     tr.AddNewlyCreatedDBObject(cpPl, true);
 
@@ -3180,7 +3156,7 @@ namespace HvacDuctPlugin
                     }
                     PlaceBoxedInlineTravelLabel(
                         tr, space, sol.CommonPathPoints[bestSeg], sol.CommonPathPoints[bestSeg + 1],
-                        $"CPT= {sol.MaxCommonPathM:0.00} M", 92.0, cpCol);
+                        $"C.P:{sol.MaxCommonPathM:0.00} M", 92.0, cpCol);
                 }
 
                 // 3. رسم مسارات Travel Distance المتعامدة باللون الأخضر مع أسهم الاتجاه وصناديق القياس [TD1 = XX.XX M]
@@ -3190,7 +3166,7 @@ namespace HvacDuctPlugin
                     if (rt.PathPoints.Count < 2) continue;
 
                     bool pass = rt.TotalLengthM <= maxTravelM + 0.05;
-                    short greenCol = pass ? (short)3 : (short)1;
+                    short greenCol = pass ? (short)116 : (short)1;
                     string layer = pass ? LifeSafetyCatalog.TravelPassLayer : LifeSafetyCatalog.TravelFailLayer;
 
                     // إذا وُجد مسار مشترك بنفسجي، نرسم الذراع الأخضر بدءاً من نقطة التفرع (splitPt) لمنع التراكب البصري مع الاحتفاظ بالطول الكامل TD1/TD2
@@ -3212,9 +3188,10 @@ namespace HvacDuctPlugin
 
                     var pl = new DbPolyline(drawPts.Count);
                     for (int k = 0; k < drawPts.Count; k++)
-                        pl.AddVertexAt(k, new Point2d(drawPts[k].X, drawPts[k].Y), 0.0, idx == 0 ? 55.0 : 45.0, idx == 0 ? 55.0 : 45.0);
+                        pl.AddVertexAt(k, new Point2d(drawPts[k].X, drawPts[k].Y), 0.0, 125.0, 125.0);
                     pl.Layer = layer;
                     pl.ColorIndex = greenCol;
+                    pl.Linetype = LifeSafetyCatalog.HiddenTravelLinetype;
                     space.AppendEntity(pl);
                     tr.AddNewlyCreatedDBObject(pl, true);
 
@@ -3235,13 +3212,13 @@ namespace HvacDuctPlugin
 
                         if (s == segCount - 1)
                         {
-                            string boxLbl = $"{tdPrefix}= {rt.TotalLengthM:0.00} M";
+                            string boxLbl = $"TD:{rt.TotalLengthM:0.00} M";
                             PlaceBoxedInlineTravelLabel(tr, space, a, b, boxLbl, 95.0, greenCol);
                             DrawEndpointArrow(tr, space, a, b, layer, greenCol);
                         }
                         else if (segM >= 2.2)
                         {
-                            string legLbl = $"{tdPrefix}= {segM:0.00} M";
+                            string legLbl = $"TD:{segM:0.00} M";
                             PlaceBoxedInlineTravelLabel(tr, space, a, b, legLbl, 88.0, greenCol);
                         }
                     }
@@ -3535,9 +3512,9 @@ namespace HvacDuctPlugin
         public static List<Entity> BuildSymbolLocal(LifeSafetySymbolType type, bool isPreview)
         {
             var ents = new List<Entity>();
-            short grn = 3;
+            short grn = 116;
             short red = 1;
-            short cyan = 4;
+            short cyan = 5;
 
             if (type == LifeSafetySymbolType.EXIT)
             {
@@ -3563,7 +3540,7 @@ namespace HvacDuctPlugin
                 ents.Add(MakeLocalThickLine(-85, -85, 85, 85, 14.0, isPreview, red));
                 ents.Add(MakeLocalThickLine(-85, 85, 85, -85, 14.0, isPreview, red));
                 if (!isPreview)
-                    ents.Add(new MText { Layer = "0", Location = new Point3d(0, -165, 0), TextHeight = 75.0, Attachment = AttachmentPoint.TopCenter, ColorIndex = red, Contents = "FE" });
+                    ents.Add(new MText { Layer = "0", Location = new Point3d(0, -165, 0), TextHeight = 75.0, Attachment = AttachmentPoint.TopCenter, ColorIndex = red, Contents = "FE-1" });
             }
             else if (type == LifeSafetySymbolType.AOR)
             {
@@ -3623,19 +3600,24 @@ namespace HvacDuctPlugin
             if (len < 700.0) return;
             Vector3d dir = (b - a).GetNormal();
             Vector3d perp = new Vector3d(-dir.Y, dir.X, 0.0);
-            double step = 2400.0;
-            double hs = 135.0;
+            double step = 2500.0;
+            double hs = 220.0;
+            // مطابق لـ New Arrow في مخطط MODON المعتمد (سهم ممتلئ Solid باللون الأخضر 84 أو الماجنتا 6)
+            short arrowCol = (color == 116 || color == 3) ? (short)84 : color;
 
-            for (double d = Math.Min(1100.0, len * 0.35); d < len - 450.0; d += step)
+            for (double d = Math.Min(1200.0, len * 0.38); d < len - 450.0; d += step)
             {
                 Point3d tip = a + dir * d;
                 Point3d basePt = tip - dir * hs;
-                var l1 = new Line(tip, basePt + perp * (hs * 0.48)) { Layer = layer, ColorIndex = color };
-                var l2 = new Line(tip, basePt - perp * (hs * 0.48)) { Layer = layer, ColorIndex = color };
-                var l3 = new Line(basePt + perp * (hs * 0.48), basePt - perp * (hs * 0.48)) { Layer = layer, ColorIndex = color };
-                space.AppendEntity(l1); tr.AddNewlyCreatedDBObject(l1, true);
-                space.AppendEntity(l2); tr.AddNewlyCreatedDBObject(l2, true);
-                space.AppendEntity(l3); tr.AddNewlyCreatedDBObject(l3, true);
+                Point3d w1 = basePt + perp * (hs * 0.46);
+                Point3d w2 = basePt - perp * (hs * 0.46);
+                var solid = new Solid(tip, w1, w2, w2)
+                {
+                    Layer = layer,
+                    ColorIndex = arrowCol
+                };
+                space.AppendEntity(solid);
+                tr.AddNewlyCreatedDBObject(solid, true);
             }
         }
 

@@ -138,7 +138,7 @@ namespace HvacDuctPlugin
         public double MaxSyM { get; private set; } = 3.40;
         public double FhcCoverageRadiusM { get; private set; } = 30.0;
         public double PipeElevationMm { get; private set; } = 3100.0;
-        public bool DoubleLinePipes { get; private set; } = true;
+        public bool DoubleLinePipes { get; private set; } = false;
         public bool PlaceFhc100Gpm { get; private set; } = true;
         public bool ShowFhcCoverageCircles { get; private set; } = false;
         public bool ProtectElecWithFm200 { get; private set; } = true;
@@ -202,7 +202,7 @@ namespace HvacDuctPlugin
 
             root.Children.Add(grid);
 
-            _chkDoubleLine = MakeChk("Draw Corridor Cross-Main & Branches w/ Elbows, Tees, Reducers & Remote TDV", true);
+            _chkDoubleLine = MakeChk("Use Double-Line Pipe Mode (إلغاء التحديد = أسلوب MODON/الدفاع المدني Single-Line أحمر نظيف بالأقطار بالبوصة Ø1\"..Ø6\")", false);
             _chkFhc100Gpm = MakeChk("Auto-Place Wall-Mounted FHC (100 GPM) w/ True 30m Hose Reach & DN65 Feed", true);
             _chkFhcCoverageCircles = MakeChk("Show 30m Hose Coverage Verification Circles around FHC Cabinets", false);
             _chkFm200Elec = MakeChk("Protect Electrical / Server Rooms with FM-200 Clean Agent (No Water)", true);
@@ -1102,9 +1102,9 @@ namespace HvacDuctPlugin
                     PipeAccessoryXDataHelper.Attach(tr, db, zRef, "ZCV", "ZCV", $"ZCV-{rIdx + 1:00} (DN{riserDn:0})", riserDn, 0.0);
 
                     PlaceGuardedTag(tr, space, PipeCatalog.PipeTagLayer, riserPt + new Vector3d(0, 360.0, 0),
-                        $"FIRE RISER #{rIdx + 1:00} (DN{riserDn:0})\\P[FHC DN65 BEFORE ZCV]", 105.0, 1, labelGuard);
+                        $"%%C{(riserDn >= 140 ? "6" : (riserDn >= 95 ? "4" : "3"))}\" FIRE RISER #{rIdx + 1:00}\\PTO SPRINKLER SYSTEM", 105.0, 1, labelGuard);
                     PlaceGuardedTag(tr, space, PipeCatalog.PipeTagLayer, zcvPt - nSpine * 360.0,
-                        $"ZCV-{rIdx + 1:00} (DN{riserDn:0})\\PZONE CONTROL VALVE", 95.0, 2, labelGuard);
+                        $"ZONE CONTROL VALVE (ZCV-{rIdx + 1:00})\\P{FormatDnAsModonInch(riserDn)} B.S. SCH40", 95.0, 2, labelGuard);
 
                     // 3) تقسيم الغرف إلى جناحين رتيبين (أمامي +uSpine وخلفي -uSpine) بدءاً من مخرج الـ ZCV
                     //    بدون أي تراجع أو مواسير مكررة متراكبة!
@@ -1171,7 +1171,7 @@ namespace HvacDuctPlugin
                         space.AppendEntity(tdvRef); tr.AddNewlyCreatedDBObject(tdvRef, true);
                         PipeAccessoryXDataHelper.Attach(tr, db, tdvRef, "FIRE_VALVE", "TDV", $"TDV-Z{rIdx + 1:00} (DN25)", 25.0, dlg.PipeElevationMm);
                         PlaceGuardedTag(tr, space, PipeCatalog.PipeTagLayer, tdvPt + new Vector3d(0, 220.0, 0),
-                            $"TDV-Z{rIdx + 1:00}\\P(TEST & DRAIN DN25)", 80.0, 2, labelGuard);
+                            $"INSPECTOR TEST (TDV-Z{rIdx + 1:00})\\PDN To Nearest Drain Point", 80.0, 2, labelGuard);
                     }
 
                     double zoneMainDn = SprinklerPolygonCalculator.GetNfpaPipeDn(Math.Max(1, zoneSpkCount), dlg.HazardName);
@@ -1504,7 +1504,7 @@ namespace HvacDuctPlugin
                 space.AppendEntity(fRef); tr.AddNewlyCreatedDBObject(fRef, true);
                 PipeAccessoryXDataHelper.Attach(tr, db, fRef, "FIRE_EQUIP", "FHC", $"FHC-{fNo:00} (100 GPM)", 65.0, 100.0);
                 PlaceGuardedTag(tr, space, PipeCatalog.PipeTagLayer, f.Pos + new Vector3d(0, 270.0, 0),
-                    $"FHC-{fNo:00} (100 GPM)\\P[DN65 PRE-ZCV | {f.LocationDesc}]", 84.0, 1, labelGuard);
+                    $"FHC-{fNo:00} (%%C2.5\" PRE-ZCV)\\P{f.LocationDesc}", 84.0, 1, labelGuard);
                 fNo++;
             }
         }
@@ -1537,8 +1537,8 @@ namespace HvacDuctPlugin
                 for (int k = 0; k < ordered.Count - 1; k++)
                 {
                     double dn = SprinklerPolygonCalculator.GetNfpaPipeDn(rem, hazardName);
-                    PipeGeometryBuilder.AppendStraightPipeSegment(
-                        tr, db, space, ordered[k], ordered[k + 1], PipeMaterial.SteelFire, "FF", dn, elvMm, doubleLine, addTag: false);
+                    AppendModonFireSegment(
+                        tr, db, space, ordered[k], ordered[k + 1], dn, elvMm, doubleLine, addInchLabel: true);
                     rem = Math.Max(1, rem - 1);
                 }
                 farthestSpkOut = ordered[ordered.Count - 1];
@@ -1592,8 +1592,8 @@ namespace HvacDuctPlugin
                     double dn = SprinklerPolygonCalculator.GetNfpaPipeDn(rem, hazardName);
                     if (prev.DistanceTo(sp) > 25.0)
                     {
-                        PipeGeometryBuilder.AppendStraightPipeSegment(
-                            tr, db, space, prev, sp, PipeMaterial.SteelFire, "FF", dn, elvMm, doubleLine, addTag: false);
+                        AppendModonFireSegment(
+                            tr, db, space, prev, sp, dn, elvMm, doubleLine, addInchLabel: true);
                     }
                     double dFromAnchor = sp.DistanceTo(corridorAnchor);
                     if (dFromAnchor > bestRemDist) { bestRemDist = dFromAnchor; farthestSpkOut = sp; }
@@ -1614,8 +1614,8 @@ namespace HvacDuctPlugin
                 Point3d pB = rowTiePts[i + 1] - Vector3d.YAxis * trimTop;
                 if (pB.Y > pA.Y + 25.0)
                 {
-                    PipeGeometryBuilder.AppendStraightPipeSegment(
-                        tr, db, space, pA, pB, PipeMaterial.SteelFire, "FF", hdrDn, elvMm, doubleLine, addTag: false);
+                    AppendModonFireSegment(
+                        tr, db, space, pA, pB, hdrDn, elvMm, doubleLine, addInchLabel: true);
                 }
             }
 
@@ -1634,15 +1634,75 @@ namespace HvacDuctPlugin
             return pts;
         }
 
-        private static void AppendPipeWithGuardedTag(
+        public static string FormatDnAsModonInch(double dnMm)
+        {
+            if (dnMm <= 26.0) return "%%C1\"";
+            if (dnMm <= 34.0) return "%%C1.25\"";
+            if (dnMm <= 42.0) return "%%C1.5\"";
+            if (dnMm <= 54.0) return "%%C2\"";
+            if (dnMm <= 68.0) return "%%C2.5\"";
+            if (dnMm <= 85.0) return "%%C3\"";
+            if (dnMm <= 105.0) return "%%C4\"";
+            if (dnMm <= 130.0) return "%%C5\"";
+            return "%%C6\"";
+        }
+
+        private static void AppendModonFireSegment(
             Transaction tr, Database db, BlockTableRecord space,
-            Point3d p1, Point3d p2, double dn, double elvMm, bool doubleLine, LabelCollisionGuard labelGuard)
+            Point3d p1, Point3d p2, double dn, double elvMm, bool doubleLine,
+            bool addInchLabel, LabelCollisionGuard labelGuard = null)
         {
             double len = p1.DistanceTo(p2);
             if (len < 30.0) return;
 
+            if (!doubleLine)
+            {
+                // أسلوب مخطط MODON / الدفاع المدني المعتمد (Single-Line Bold Red ColorIndex=10: Cross Main 40mm, Branch 22mm)
+                string pipeLyr = PipeCatalog.GetLayerName(PipeMaterial.SteelFire, "FF");
+                double lineW = dn >= 65.0 ? 40.0 : 22.0;
+                var pl = new DbPolyline(2);
+                pl.AddVertexAt(0, new Point2d(p1.X, p1.Y), 0.0, lineW, lineW);
+                pl.AddVertexAt(1, new Point2d(p2.X, p2.Y), 0.0, lineW, lineW);
+                pl.Layer = pipeLyr;
+                pl.ColorIndex = 10;
+                space.AppendEntity(pl);
+                tr.AddNewlyCreatedDBObject(pl, true);
+                PipeXDataHelper.AttachPipeData(tr, db, pl, PipeMaterial.SteelFire, "FF", dn, PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, dn), elvMm, (p2 - p1).GetNormal());
+
+                if (addInchLabel && len >= 550.0)
+                {
+                    Point3d mid = p1 + (p2 - p1) * 0.5;
+                    Vector3d dir = (p2 - p1).GetNormal();
+                    Vector3d perp = new Vector3d(-dir.Y, dir.X, 0.0);
+                    double ang = Math.Atan2(dir.Y, dir.X);
+                    if (ang > Math.PI * 0.5 || ang <= -Math.PI * 0.5)
+                    {
+                        ang += Math.PI;
+                        perp = -perp;
+                    }
+                    Point3d txtPos = mid + perp * (lineW * 0.5 + 95.0);
+                    bool canPlace = labelGuard == null || labelGuard.TryReserve(txtPos, 480.0, 210.0, out txtPos);
+                    if (canPlace)
+                    {
+                        var mt = new MText
+                        {
+                            Layer = PipeCatalog.PipeTagLayer,
+                            Location = txtPos,
+                            Rotation = ang,
+                            TextHeight = 145.0,
+                            Attachment = AttachmentPoint.BottomCenter,
+                            ColorIndex = 10,
+                            Contents = FormatDnAsModonInch(dn)
+                        };
+                        space.AppendEntity(mt);
+                        tr.AddNewlyCreatedDBObject(mt, true);
+                    }
+                }
+                return;
+            }
+
             bool drawTag = false;
-            if (len >= 1800.0 && labelGuard != null)
+            if (addInchLabel && len >= 1800.0 && labelGuard != null)
             {
                 double od = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, dn);
                 Point3d mid = p1 + (p2 - p1) * 0.5;
@@ -1656,7 +1716,14 @@ namespace HvacDuctPlugin
             }
 
             PipeGeometryBuilder.AppendStraightPipeSegment(
-                tr, db, space, p1, p2, PipeMaterial.SteelFire, "FF", dn, elvMm, doubleLine, addTag: drawTag);
+                tr, db, space, p1, p2, PipeMaterial.SteelFire, "FF", dn, elvMm, true, addTag: drawTag);
+        }
+
+        private static void AppendPipeWithGuardedTag(
+            Transaction tr, Database db, BlockTableRecord space,
+            Point3d p1, Point3d p2, double dn, double elvMm, bool doubleLine, LabelCollisionGuard labelGuard)
+        {
+            AppendModonFireSegment(tr, db, space, p1, p2, dn, elvMm, doubleLine, addInchLabel: true, labelGuard: labelGuard);
         }
 
         private static void DrawTrimmedPipePolyline(
@@ -1709,8 +1776,8 @@ namespace HvacDuctPlugin
                 }
                 else
                 {
-                    PipeGeometryBuilder.AppendStraightPipeSegment(
-                        tr, db, space, starts[i], ends[i], PipeMaterial.SteelFire, "FF", segDn, elvMm, doubleLine, addTag: false);
+                    AppendModonFireSegment(
+                        tr, db, space, starts[i], ends[i], segDn, elvMm, doubleLine, addInchLabel: !doubleLine && (starts[i].DistanceTo(ends[i]) >= 850.0), labelGuard: labelGuard);
                 }
             }
         }
@@ -2609,6 +2676,7 @@ namespace HvacDuctPlugin
                         if (i > 0) loopMm += loopPathPts[i - 1].DistanceTo(loopPathPts[i]);
                     }
                     cablePl.Layer = FireAlarmGeometryBuilder.FaCableLayer;
+                    cablePl.ColorIndex = 5;
                     space.AppendEntity(cablePl); tr.AddNewlyCreatedDBObject(cablePl, true);
                     FireAlarmXDataHelper.Attach(tr, db, cablePl, "FA", "CABLE", "FA_CABLE", loopNo, 0, $"FA-LOOP-{loopNo}", loopMm / 1000.0);
                     totalCableM += loopMm / 1000.0;
@@ -2854,48 +2922,50 @@ namespace HvacDuctPlugin
 
                 if (dlg.GenFireWalls)
                 {
-                    // 1. عزل الجدران باللون الأزرق السميك (Blue ColorIndex = 5) مطابق لمخطط السلامة المعتمد
+                    // 1. عزل الجدران باللون الأحمر المتقطع السميك (ColorIndex = 1, LS_DASHED2, W = 100mm) مطابق لمخطط MODON DXF المعتمد
                     foreach (var st in stairs)
+                    {
                         DrawFireRatedLoop(tr, db, space, st.Poly, FireWallRating.Hour2, st.Name);
 
-                    foreach (var pr in scan.ProtectedRooms.Where(p => p.Kind != ArchSpaceKind.ExitStair))
-                        DrawFireRatedLoop(tr, db, space, pr.Polygon, FireWallRating.Hour2, pr.CleanTitle);
-
-                    // 2. تظليل ممر الهروب الضيق فقط بتهشير مائل خفيف (ANSI31 Light Green, ColorIndex = 82) بدون أي مربع أصفر مصمت!
-                    foreach (var corr in corridors)
-                    {
-                        if (corr.Poly == null || corr.Poly.Count < 3) continue;
-                        double cArea = SprinklerPolygonCalculator.ComputeAreaM2(corr.Poly);
-                        double perimM = 0.0;
-                        for (int i = 0; i < corr.Poly.Count; i++)
-                            perimM += corr.Poly[i].GetDistanceTo(corr.Poly[(i + 1) % corr.Poly.Count]) / 1000.0;
-                        double avgW = perimM > 1.0 ? (2.0 * cArea / perimM) : 3.0;
-                        if (avgW > 4.6) continue;
-
-                        var cLoop = new DbPolyline(corr.Poly.Count);
-                        for (int i = 0; i < corr.Poly.Count; i++)
-                            cLoop.AddVertexAt(i, corr.Poly[i], 0.0, 22.0, 22.0);
-                        cLoop.Closed = true;
-                        cLoop.Layer = LifeSafetyCatalog.SmokeBarrierLayer;
-                        cLoop.ColorIndex = 82;
-                        space.AppendEntity(cLoop); tr.AddNewlyCreatedDBObject(cLoop, true);
-
-                        try
+                        // تهشير بئر سلم الهروب بخطوط مائلة خضراء هادئة (ANSI31, ColorIndex = 114) مطابق لطبقة EXIT STAIR في MODON DXF
+                        if (st.Poly != null && st.Poly.Count >= 3)
                         {
-                            var hatch = new Hatch
+                            var sLoop = new DbPolyline(st.Poly.Count);
+                            for (int i = 0; i < st.Poly.Count; i++)
+                                sLoop.AddVertexAt(i, st.Poly[i], 0.0, 0.0, 0.0);
+                            sLoop.Closed = true;
+                            sLoop.Layer = LifeSafetyCatalog.StairLayer;
+                            sLoop.ColorIndex = 114;
+                            space.AppendEntity(sLoop); tr.AddNewlyCreatedDBObject(sLoop, true);
+                            try
                             {
-                                Layer = LifeSafetyCatalog.SmokeBarrierLayer,
-                                ColorIndex = 82
-                            };
-                            space.AppendEntity(hatch);
-                            tr.AddNewlyCreatedDBObject(hatch, true);
-                            hatch.PatternScale = 450.0;
-                            hatch.SetHatchPattern(HatchPatternType.PreDefined, "ANSI31");
-                            hatch.Associative = false;
-                            hatch.AppendLoop(HatchLoopTypes.Outermost, new ObjectIdCollection { cLoop.ObjectId });
-                            hatch.EvaluateHatch(true);
+                                var shatch = new Hatch { Layer = LifeSafetyCatalog.StairLayer, ColorIndex = 114 };
+                                space.AppendEntity(shatch); tr.AddNewlyCreatedDBObject(shatch, true);
+                                shatch.PatternScale = 420.0;
+                                shatch.SetHatchPattern(HatchPatternType.PreDefined, "ANSI31");
+                                shatch.Associative = false;
+                                shatch.AppendLoop(HatchLoopTypes.Outermost, new ObjectIdCollection { sLoop.ObjectId });
+                                shatch.EvaluateHatch(true);
+                            }
+                            catch { }
                         }
-                        catch { }
+
+                        // كتابة FD 90 عند باب السلم المقاوم للحريق (90 دقيقة)
+                        if (st.HasDoor)
+                        {
+                            PlaceGuardedTag(tr, space, LifeSafetyCatalog.TagLayer, st.DoorPoint + new Vector3d(0, -240.0, 0),
+                                "FD 90", 95.0, 1, labelGuard);
+                        }
+                    }
+
+                    foreach (var pr in scan.ProtectedRooms.Where(p => p.Kind != ArchSpaceKind.ExitStair))
+                    {
+                        DrawFireRatedLoop(tr, db, space, pr.Polygon, FireWallRating.Hour2, pr.CleanTitle);
+                        foreach (var pd in pr.ConnectedDoors)
+                        {
+                            PlaceGuardedTag(tr, space, LifeSafetyCatalog.TagLayer, pd.Position + new Vector3d(0, -220.0, 0),
+                                "FD 90", 90.0, 1, labelGuard);
+                        }
                     }
                 }
 
@@ -2946,9 +3016,10 @@ namespace HvacDuctPlugin
 
                         var cpPl = new DbPolyline(sol.CommonPathPoints.Count);
                         for (int k = 0; k < sol.CommonPathPoints.Count; k++)
-                            cpPl.AddVertexAt(k, new Point2d(sol.CommonPathPoints[k].X, sol.CommonPathPoints[k].Y), 0, 50.0, 50.0);
+                            cpPl.AddVertexAt(k, new Point2d(sol.CommonPathPoints[k].X, sol.CommonPathPoints[k].Y), 0, 65.0, 65.0);
                         cpPl.Layer = cpLyr;
                         cpPl.ColorIndex = cpCol;
+                        cpPl.Linetype = LifeSafetyCatalog.HiddenTravelLinetype;
                         space.AppendEntity(cpPl); tr.AddNewlyCreatedDBObject(cpPl, true);
                         LifeSafetyCatalog.AttachXData(tr, db, cpPl, "COMMON_PATH", "COMMON PATH", $"CPT: {sol.MaxCommonPathM:0.00}m", sol.MaxCommonPathM, maxCommonM);
 
@@ -2964,7 +3035,7 @@ namespace HvacDuctPlugin
                         }
                         LifeSafetyCommands.PlaceBoxedInlineTravelLabel(
                             tr, space, sol.CommonPathPoints[bestSeg], sol.CommonPathPoints[bestSeg + 1],
-                            $"CPT= {sol.MaxCommonPathM:0.00} M", 92.0, cpCol);
+                            $"C.P:{sol.MaxCommonPathM:0.00} M", 92.0, cpCol);
                     }
 
                     // مسارات الهروب الرئيسية والبديلة باللون الأخضر مع الأسهم وصناديق [TD1= XX.XX M] / [TD2= XX.XX M]
@@ -2973,7 +3044,7 @@ namespace HvacDuctPlugin
                         var rt = sol.Routes[i];
                         if (rt.PathPoints.Count < 2) continue;
                         bool pass = rt.TotalLengthM <= maxTravelM + 0.05;
-                        short col = !pass ? (short)1 : (short)3;
+                        short col = !pass ? (short)1 : (short)116;
                         string lyr = pass ? LifeSafetyCatalog.TravelPassLayer : LifeSafetyCatalog.TravelFailLayer;
 
                         var drawPts = rt.PathPoints;
@@ -2994,8 +3065,8 @@ namespace HvacDuctPlugin
 
                         var pl = new DbPolyline(drawPts.Count);
                         for (int k = 0; k < drawPts.Count; k++)
-                            pl.AddVertexAt(k, new Point2d(drawPts[k].X, drawPts[k].Y), 0, i == 0 ? 55.0 : 45.0, i == 0 ? 55.0 : 45.0);
-                        pl.Layer = lyr; pl.ColorIndex = col;
+                            pl.AddVertexAt(k, new Point2d(drawPts[k].X, drawPts[k].Y), 0, 125.0, 125.0);
+                        pl.Layer = lyr; pl.ColorIndex = col; pl.Linetype = LifeSafetyCatalog.HiddenTravelLinetype;
                         space.AppendEntity(pl); tr.AddNewlyCreatedDBObject(pl, true);
                         LifeSafetyCatalog.AttachXData(tr, db, pl, "TRAVEL_PATH", i == 0 ? "PRIMARY" : "SECONDARY", $"{sol.OriginRoomName}->{rt.StairName}", rt.TotalLengthM, maxTravelM);
 
@@ -3012,11 +3083,11 @@ namespace HvacDuctPlugin
 
                             if (s == segCount - 1)
                             {
-                                LifeSafetyCommands.PlaceBoxedInlineTravelLabel(tr, space, a, b, $"{tdPrefix}= {rt.TotalLengthM:0.00} M", 92.0, col);
+                                LifeSafetyCommands.PlaceBoxedInlineTravelLabel(tr, space, a, b, $"TD:{rt.TotalLengthM:0.00} M", 98.0, col);
                             }
                             else if (segM >= 2.2)
                             {
-                                LifeSafetyCommands.PlaceBoxedInlineTravelLabel(tr, space, a, b, $"{tdPrefix}= {segM:0.00} M", 85.0, col);
+                                LifeSafetyCommands.PlaceBoxedInlineTravelLabel(tr, space, a, b, $"TD:{segM:0.00} M", 92.0, col);
                             }
                         }
                     }
@@ -3107,7 +3178,8 @@ namespace HvacDuctPlugin
                         Point3d fp3 = new Point3d(haz.MinX + 260.0, haz.MinY + 260.0, 0.0);
                         var bRef = new BlockReference(fp3, feDef) { Layer = LifeSafetyCatalog.SymbolLayer };
                         space.AppendEntity(bRef); tr.AddNewlyCreatedDBObject(bRef, true);
-                        LifeSafetyCatalog.AttachXData(tr, db, bRef, "LS_SYMBOL", "FE", "FE-CO2 (5kg)", 0.0, 0.0);
+                        LifeSafetyCatalog.AttachXData(tr, db, bRef, "LS_SYMBOL", "FE", "CO2 (5kg)", 0.0, 0.0);
+                        PlaceGuardedTag(tr, space, LifeSafetyCatalog.TagLayer, fp3 + new Vector3d(0, 185.0, 0), "CO2", 85.0, 1, labelGuard);
                         feCountPlaced++;
                     }
                 }
@@ -3174,12 +3246,13 @@ namespace HvacDuctPlugin
             double lenMm = 0.0;
             for (int i = 0; i < poly.Count; i++)
             {
-                pl.AddVertexAt(i, poly[i], 0, 55.0, 55.0);
+                pl.AddVertexAt(i, poly[i], 0, 100.0, 100.0);
                 lenMm += poly[i].GetDistanceTo(poly[(i + 1) % poly.Count]);
             }
             pl.Closed = true;
             pl.Layer = lyr;
             pl.ColorIndex = col;
+            pl.Linetype = LifeSafetyCatalog.DashedWallLinetype;
             space.AppendEntity(pl); tr.AddNewlyCreatedDBObject(pl, true);
             LifeSafetyCatalog.AttachXData(tr, db, pl, "FIRE_WALL", code, $"{code} - {label}", lenMm / 1000.0, 0.0);
         }
