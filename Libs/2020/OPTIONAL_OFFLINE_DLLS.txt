@@ -1,0 +1,1 @@
+اختياري: السكربت يحمّل مكتبات AutoCAD 2020-2026 تلقائياً من NuGet عند وجود إنترنت، أو يمكنك وضع ملفات accoremgd.dll و acdbmgd.dll و acmgd.dll و AdWindows.dll هنا للعمل بدون إنترنت.
