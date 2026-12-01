@@ -187,7 +187,7 @@ namespace HvacDuctPlugin
                 var res = await FetchManifestAsync();
                 if (res.Ok && res.Manifest != null && IsNewerVersion(LicenseConfig.CurrentVersion, res.Manifest.Version))
                 {
-                    Application.Current?.Dispatcher?.Invoke(() =>
+                    System.Windows.Application.Current?.Dispatcher?.Invoke(() =>
                     {
                         try
                         {

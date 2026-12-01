@@ -126,10 +126,10 @@ namespace HvacDuctPlugin
                 TextWrapping = TextWrapping.Wrap,
                 LineHeight = 19,
                 Text =
-                    $"Architectural Plan Scan Results:\n" +
+                    $"Architectural Plan Scan ({(scan.ExtractedFromLooseLines ? "Auto-Extracted from Loose Lines" : "Closed Polylines")}):\n" +
                     $"• Wet Sprinkler Rooms Detected: {wetRoomCount} Rooms\n" +
                     $"• Electrical / Server Rooms (Auto Clean Agent / No-Water): {elecCount} Rooms\n" +
-                    $"• Escape Stairs (FHC & ZCV Locations): {scan.Stairs.Count} Stairs   |   Doors: {scan.Doors.Count}"
+                    $"• Corridors: {scan.Corridors.Count}  |  Escape Stairs (FHC/ZCV): {scan.Stairs.Count}  |  Doors: {scan.Doors.Count}"
             };
             root.Children.Add(scanBox);
 
@@ -251,7 +251,7 @@ namespace HvacDuctPlugin
             ArchPlanScanResult scan = ArchPlanScanner.Scan(db, targetIds, "B", 14.0);
             if (scan.AllSpaces.Count == 0)
             {
-                ed.WriteMessage("\n[Auto Fire Plan] No closed room Polylines found. Draw closed Polylines around rooms or ensure units are in mm.");
+                ed.WriteMessage("\n[Auto Fire Plan] No enclosed rooms were detected from Polylines or loose walls. Check drawing units (mm).");
                 return;
             }
 

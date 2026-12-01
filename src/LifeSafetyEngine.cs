@@ -241,7 +241,7 @@ namespace HvacDuctPlugin
                 CorridorRatingNonSprk = "1-HR Fire Barrier (Sprinklers mandatory in new I-2)",
                 MaxTravelSprkM = 61.0, MaxTravelNonSprkM = 45.0,
                 MaxCommonPathSprkM = 30.0, MaxCommonPathNonSprkM = 23.0,
-                MaxDeadEndSprkM = 9.0, MaxDeadEndNonSprkM = 6.0
+                MaxDeadEndSprkM = 6.0, MaxDeadEndNonSprkM = 6.0
             },
             new OccupancyProtectionProfile
             {
@@ -3384,7 +3384,7 @@ namespace HvacDuctPlugin
             }
         }
 
-        private static List<Entity> BuildSymbolLocal(LifeSafetySymbolType type, bool isPreview)
+        public static List<Entity> BuildSymbolLocal(LifeSafetySymbolType type, bool isPreview)
         {
             var ents = new List<Entity>();
             short grn = 3;

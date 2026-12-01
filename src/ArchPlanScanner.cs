@@ -1,10 +1,22 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Text.RegularExpressions;
+using System.Windows;
+using System.Windows.Controls;
+using Autodesk.AutoCAD.ApplicationServices;
+using Autodesk.AutoCAD.Colors;
 using Autodesk.AutoCAD.DatabaseServices;
+using Autodesk.AutoCAD.EditorInput;
 using Autodesk.AutoCAD.Geometry;
+using Autodesk.AutoCAD.Runtime;
+using AcadApp = Autodesk.AutoCAD.ApplicationServices.Application;
+using AcadColor = Autodesk.AutoCAD.Colors.Color;
 using DbPolyline = Autodesk.AutoCAD.DatabaseServices.Polyline;
+using WpfBrushes = System.Windows.Media.Brushes;
+using WpfColor = System.Windows.Media.Color;
+using WpfSolidColorBrush = System.Windows.Media.SolidColorBrush;
 
 namespace HvacDuctPlugin
 {
@@ -13,6 +25,7 @@ namespace HvacDuctPlugin
         OuterFloorBoundary,
         ExitStair,
         ElevatorShaft,
+        ServiceShaft,
         ElevatorLobby,
         ElectricalRoom,
         FirePumpRoom,
@@ -46,14 +59,34 @@ namespace HvacDuctPlugin
         public string CleanTitle { get; set; }
         public string OccGroupCode { get; set; }
         public double OccLoadFactor { get; set; }
+        public bool IsAutoExtracted { get; set; }
+        public List<DetectedArchDoor> ConnectedDoors { get; } = new List<DetectedArchDoor>();
     }
 
     public class DetectedArchDoor
     {
         public ObjectId ObjectId { get; set; }
         public Point3d Position { get; set; }
+        public Point3d HingePoint { get; set; }
+        public Point3d StrikePoint { get; set; }
+        public double WidthMm { get; set; } = 900.0;
         public double Rotation { get; set; }
         public string BlockName { get; set; }
+        public string LayerName { get; set; }
+        public bool DetectedByGeometry { get; set; }
+    }
+
+    public class DetectedArchColumn
+    {
+        public ObjectId ObjectId { get; set; }
+        public List<Point2d> Polygon { get; set; } = new List<Point2d>();
+        public Point3d Center { get; set; }
+        public double MinX { get; set; }
+        public double MinY { get; set; }
+        public double MaxX { get; set; }
+        public double MaxY { get; set; }
+        public double WidthMm { get; set; }
+        public double HeightMm { get; set; }
         public string LayerName { get; set; }
     }
 
@@ -61,11 +94,18 @@ namespace HvacDuctPlugin
     {
         public DetectedArchSpace OuterFloor { get; set; }
         public List<DetectedArchSpace> AllSpaces { get; } = new List<DetectedArchSpace>();
+        public List<DetectedArchSpace> Corridors { get; } = new List<DetectedArchSpace>();
         public List<DetectedArchSpace> Stairs { get; } = new List<DetectedArchSpace>();
+        public List<DetectedArchSpace> Shafts { get; } = new List<DetectedArchSpace>();
+        public List<DetectedArchColumn> Columns { get; } = new List<DetectedArchColumn>();
         public List<DetectedArchSpace> ProtectedRooms { get; } = new List<DetectedArchSpace>();
         public List<DetectedArchSpace> LiveRooms { get; } = new List<DetectedArchSpace>();
         public List<DetectedArchDoor> Doors { get; } = new List<DetectedArchDoor>();
         public int WallEntityCount { get; set; }
+        public bool ExtractedFromLooseLines { get; set; }
+        public int GeometricDoorsCount { get; set; }
+        public int GeometricStairsCount { get; set; }
+        public int GeometricCorridorsCount { get; set; }
         public double PlanMinX { get; set; }
         public double PlanMinY { get; set; }
         public double PlanMaxX { get; set; }
@@ -73,15 +113,52 @@ namespace HvacDuctPlugin
     }
 
     /// <summary>
-    /// قارئ المخطط المعماري الذكي (يقرأ الجدران والأبواب والغرف المغلقة والنصوص العربية والإنجليزية)
+    /// قارئ المخطط المعماري الذكي (v8.5):
+    /// يكتشف الغرف والطرقة والسلالم والأبواب تلقائياً سواء كانت Closed Polylines أو خطوطاً مفككة (Loose Lines) أو داخل بلوكات!
     /// </summary>
     public static class ArchPlanScanner
     {
+        public const string ScanRoomLayer = "ARCH-SCAN-ROOM";
+        public const string ScanCorridorLayer = "ARCH-SCAN-CORR";
+        public const string ScanStairLayer = "ARCH-SCAN-STAIR";
+        public const string ScanDoorLayer = "ARCH-SCAN-DOOR";
+        public const string ScanTagLayer = "ARCH-SCAN-TAG";
+
         private static readonly string[] IgnoredMepPrefixes =
         {
             "M-DUCT", "M-SMOKE", "M-HVAC", "P-FIRE", "P-CHW", "P-PVC", "P-PPR", "P-HDPE",
-            "P-PIPE", "P-DRAIN", "P-WATER", "FA-", "CO-", "LS-", "MEP-LEGEND"
+            "P-PIPE", "P-DRAIN", "P-WATER", "FA-", "CO-", "LS-", "MEP-LEGEND", "ARCH-SCAN-"
         };
+
+        private static readonly string[] IgnoredNonWallKeywords =
+        {
+            "DIM", "HATCH", "FURN", "FURNITURE", "TEXT", "ANNO", "GRID", "AXIS", "AXES",
+            "CENTER", "CL-", "TITLE", "BORDER", "DEFPOINTS", "ELEC", "LIGHT", "SWITCH",
+            "FIXT", "SANITARY", "TREE", "LANDSCAPE", "CAR", "VEHICLE", "SYMBOL", "TAG",
+            "أثاث", "فرش", "أبعاد", "محاور", "تهشير"
+        };
+
+        private struct Seg2D
+        {
+            public Point2d A;
+            public Point2d B;
+            public double Length;
+            public bool IsWallLayer;
+            public string Layer;
+        }
+
+        private struct Arc2D
+        {
+            public Point2d Center;
+            public double Radius;
+            public double StartAngle;
+            public double EndAngle;
+            public double SweepAngle;
+            public Point2d StartPt;
+            public Point2d EndPt;
+            public string Layer;
+            public ObjectId SourceId;
+        }
 
         public static ArchPlanScanResult Scan(
             Database db,
@@ -98,141 +175,105 @@ namespace HvacDuctPlugin
             };
 
             var textItems = new List<(Point2d Pos, string Text)>();
-            var candidateSpaces = new List<DetectedArchSpace>();
+            var closedPolySpaces = new List<DetectedArchSpace>();
+            var allSegments = new List<Seg2D>();
+            var allArcs = new List<Arc2D>();
+            var doorSealSegments = new List<(Point2d A, Point2d B)>();
 
             using (Transaction tr = db.TransactionManager.StartTransaction())
             {
                 BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForRead);
-                IEnumerable<ObjectId> sourceIds = selectedIds != null
-                    ? selectedIds
-                    : space.Cast<ObjectId>();
-
+                IEnumerable<ObjectId> sourceIds = selectedIds != null ? selectedIds : space.Cast<ObjectId>();
                 var idList = sourceIds.ToList();
 
-                // 1. استخراج كل النصوص + الأبواب + عدد خطوط الجدران + كل الـ Polylines المغلقة
+                // 1. جمع كل العناصر (مع تفجير افتراضي للبلوكات المعمارية حتى عمق 3 مستويات)
                 foreach (ObjectId id in idList)
                 {
                     if (id.IsNull || id.IsErased) continue;
                     Entity ent = tr.GetObject(id, OpenMode.ForRead) as Entity;
                     if (ent == null) continue;
 
-                    string lyr = (ent.Layer ?? "").ToUpperInvariant();
-                    if (IsMepGeneratedLayer(lyr)) continue;
-
-                    if (ent is DBText dt)
-                    {
-                        string t = CleanMText(dt.TextString);
-                        if (!string.IsNullOrWhiteSpace(t))
-                        {
-                            Point3d p = (dt.HorizontalMode != TextHorizontalMode.TextLeft || dt.VerticalMode != TextVerticalMode.TextBase)
-                                ? dt.AlignmentPoint : dt.Position;
-                            textItems.Add((new Point2d(p.X, p.Y), t));
-                        }
-                    }
-                    else if (ent is MText mt)
-                    {
-                        string t = CleanMText(mt.Text);
-                        if (!string.IsNullOrWhiteSpace(t))
-                            textItems.Add((new Point2d(mt.Location.X, mt.Location.Y), t));
-                    }
-                    else if (ent is BlockReference blk)
-                    {
-                        string bName = (blk.Name ?? "").ToUpperInvariant();
-                        if (LooksLikeDoor(bName, lyr))
-                        {
-                            res.Doors.Add(new DetectedArchDoor
-                            {
-                                ObjectId = id,
-                                Position = new Point3d(blk.Position.X, blk.Position.Y, 0.0),
-                                Rotation = blk.Rotation,
-                                BlockName = blk.Name,
-                                LayerName = blk.Layer
-                            });
-                        }
-                    }
-                    else if (ent is Line)
-                    {
-                        if (LooksLikeWallLayer(lyr))
-                            res.WallEntityCount++;
-                    }
-                    else if (ent is DbPolyline pl)
-                    {
-                        if (LooksLikeWallLayer(lyr))
-                            res.WallEntityCount++;
-
-                        if (pl.NumberOfVertices < 3) continue;
-                        bool isClosed = pl.Closed || pl.StartPoint.DistanceTo(pl.EndPoint) <= 50.0;
-                        if (!isClosed) continue;
-
-                        var poly = SprinklerPolygonCalculator.ExtractPolygonPoints(pl);
-                        double areaM2 = SprinklerPolygonCalculator.ComputeAreaM2(poly);
-                        // نتجاهل الأعمدة الصغيرة جداً (< 1.5 م²) أو الإطارات العملاقة (> 50,000 م²)
-                        if (areaM2 < 1.5 || areaM2 > 50000.0) continue;
-
-                        SprinklerPolygonCalculator.GetBounds(poly, out double minX, out double minY, out double maxX, out double maxY);
-                        double cx = (minX + maxX) * 0.5;
-                        double cy = (minY + maxY) * 0.5;
-                        // نتأكد أن مركز المربع داخل المضلع، وإلا نأخذ متوسط الرؤوس
-                        if (!SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(new Point2d(cx, cy), poly))
-                        {
-                            cx = poly.Average(p => p.X);
-                            cy = poly.Average(p => p.Y);
-                        }
-
-                        if (minX < res.PlanMinX) res.PlanMinX = minX;
-                        if (minY < res.PlanMinY) res.PlanMinY = minY;
-                        if (maxX > res.PlanMaxX) res.PlanMaxX = maxX;
-                        if (maxY > res.PlanMaxY) res.PlanMaxY = maxY;
-
-                        candidateSpaces.Add(new DetectedArchSpace
-                        {
-                            PolylineId = id,
-                            Polygon = poly,
-                            Centroid = new Point3d(cx, cy, 0.0),
-                            MinX = minX,
-                            MinY = minY,
-                            MaxX = maxX,
-                            MaxY = maxY,
-                            AreaM2 = areaM2,
-                            LayerName = pl.Layer ?? "0"
-                        });
-                    }
+                    CollectEntityRecursive(
+                        tr, ent, Matrix3d.Identity, depth: 0,
+                        textItems, closedPolySpaces, allSegments, allArcs, res.Doors, doorSealSegments, res);
                 }
 
                 tr.Commit();
             }
 
-            if (candidateSpaces.Count == 0)
-                return res;
+            // 2. كشف الأبواب المفككة هندسياً (قوس 90° + ضلفة الباب) وتوليد خطوط إغلاق الفتحات
+            DetectGeometricDoorsFromArcs(allArcs, allSegments, res.Doors, doorSealSegments, res);
 
-            // 2. كشف الحدود الخارجية للدور (أكبر Polyline يحتوي بداخله على 2 غرفة أو أكثر)
-            var orderedByArea = candidateSpaces.OrderByDescending(s => s.AreaM2).ToList();
-            if (orderedByArea.Count >= 2)
+            // 3. فرز الـ Polylines المغلقة الجاهزة (هل المخطط يحتوي أصلاً على غرف مغلقة أم خطوط مفككة؟)
+            DetectedArchSpace existingOuter = null;
+            var interiorClosedSpaces = new List<DetectedArchSpace>();
+
+            if (closedPolySpaces.Count > 0)
             {
-                var biggest = orderedByArea[0];
-                int insideCount = 0;
-                for (int i = 1; i < orderedByArea.Count; i++)
+                var ordered = closedPolySpaces.OrderByDescending(s => s.AreaM2).ToList();
+                if (ordered.Count >= 2)
                 {
-                    var other = orderedByArea[i];
-                    if (other.AreaM2 < biggest.AreaM2 * 0.85 &&
-                        SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(new Point2d(other.Centroid.X, other.Centroid.Y), biggest.Polygon))
+                    var biggest = ordered[0];
+                    int insideCount = 0;
+                    for (int i = 1; i < ordered.Count; i++)
                     {
-                        insideCount++;
+                        if (ordered[i].AreaM2 < biggest.AreaM2 * 0.85 &&
+                            SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(
+                                new Point2d(ordered[i].Centroid.X, ordered[i].Centroid.Y), biggest.Polygon))
+                        {
+                            insideCount++;
+                        }
+                    }
+                    if (insideCount >= 2)
+                    {
+                        biggest.Kind = ArchSpaceKind.OuterFloorBoundary;
+                        biggest.CleanTitle = "FLOOR BOUNDARY";
+                        existingOuter = biggest;
                     }
                 }
-                if (insideCount >= 2)
+
+                foreach (var sp in ordered)
                 {
-                    biggest.Kind = ArchSpaceKind.OuterFloorBoundary;
-                    biggest.CleanTitle = "FLOOR BOUNDARY";
-                    res.OuterFloor = biggest;
+                    if (sp == existingOuter) continue;
+                    interiorClosedSpaces.Add(sp);
                 }
             }
 
-            // 3. ربط كل غرفة بالنصوص الموجودة بداخلها وتصنيفها تلقائياً
-            foreach (var sp in orderedByArea)
+            // 4. إذا كان المخطط مرسوماً بخطوط مفككة (بدون Closed Polylines كافية للغرف)، نشغّل محرك استخراج الغرف والطرقة!
+            List<DetectedArchSpace> activeSpaces;
+            if (interiorClosedSpaces.Count >= 2)
             {
-                if (sp == res.OuterFloor) continue;
+                activeSpaces = interiorClosedSpaces;
+                res.OuterFloor = existingOuter;
+                res.ExtractedFromLooseLines = false;
+            }
+            else
+            {
+                // تشغيل محرك استخراج الغرف والممرات من الخطوط المفككة (Flood-Fill + CCW Contour Tracing)
+                var extracted = ExtractSpacesFromLooseLines(allSegments, doorSealSegments, out DetectedArchSpace outerExtracted);
+                if (extracted.Count > 0)
+                {
+                    activeSpaces = extracted;
+                    res.OuterFloor = existingOuter ?? outerExtracted;
+                    res.ExtractedFromLooseLines = true;
+                }
+                else
+                {
+                    activeSpaces = interiorClosedSpaces;
+                    res.OuterFloor = existingOuter;
+                    res.ExtractedFromLooseLines = false;
+                }
+            }
 
+            if (activeSpaces.Count == 0)
+                return res;
+
+            // 5. تحديث الحدود الكلية للمخطط + ربط الأبواب والنصوص وتصنيف كل فراغ (نصياً وهندسياً!)
+            foreach (var sp in activeSpaces)
+            {
+                UpdatePlanBounds(res, sp.MinX, sp.MinY, sp.MaxX, sp.MaxY);
+
+                // ربط النصوص الواقعة داخل الفراغ
                 var insideTexts = new List<string>();
                 foreach (var ti in textItems)
                 {
@@ -243,14 +284,39 @@ namespace HvacDuctPlugin
                         insideTexts.Add(ti.Text);
                     }
                 }
-
                 sp.DetectedText = string.Join(" ", insideTexts);
-                ClassifySpace(sp, defaultOccGroupCode, defaultOccFactor);
+
+                // ربط الأبواب الملاصقة لحدود الفراغ (مسافة <= 480مم من حافة المضلع)
+                foreach (var door in res.Doors)
+                {
+                    Point2d dp = new Point2d(door.Position.X, door.Position.Y);
+                    if (dp.X < sp.MinX - 550.0 || dp.X > sp.MaxX + 550.0 ||
+                        dp.Y < sp.MinY - 550.0 || dp.Y > sp.MaxY + 550.0)
+                        continue;
+
+                    bool nearEdge = SprinklerPolygonCalculator.DistanceToEdgesMm(dp, sp.Polygon) <= 480.0;
+                    bool inside = SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(dp, sp.Polygon);
+                    if (nearEdge || inside)
+                        sp.ConnectedDoors.Add(door);
+                }
+
+                // التصنيف النصي أولاً، ثم الهندسي (السلالم بدرجاتها والطرقة بأبوابها ونسبة أبعادها)
+                ClassifySpaceSmart(sp, allSegments, defaultOccGroupCode, defaultOccFactor, res);
 
                 res.AllSpaces.Add(sp);
                 if (sp.Kind == ArchSpaceKind.ExitStair)
                 {
                     res.Stairs.Add(sp);
+                    res.ProtectedRooms.Add(sp);
+                }
+                else if (sp.Kind == ArchSpaceKind.Corridor)
+                {
+                    res.Corridors.Add(sp);
+                    res.LiveRooms.Add(sp);
+                }
+                else if (sp.Kind == ArchSpaceKind.ServiceShaft)
+                {
+                    res.Shafts.Add(sp);
                     res.ProtectedRooms.Add(sp);
                 }
                 else if (sp.Kind == ArchSpaceKind.ElevatorShaft ||
@@ -261,6 +327,7 @@ namespace HvacDuctPlugin
                          sp.Kind == ArchSpaceKind.StorageRoom)
                 {
                     res.ProtectedRooms.Add(sp);
+                    if (sp.Kind == ArchSpaceKind.ElevatorShaft) res.Shafts.Add(sp);
                     if (sp.Kind == ArchSpaceKind.StorageRoom || sp.Kind == ArchSpaceKind.MechanicalRoom)
                         res.LiveRooms.Add(sp);
                 }
@@ -270,25 +337,912 @@ namespace HvacDuctPlugin
                 }
             }
 
-            // إذا كان هناك Polyline واحد فقط في اللوحة (مثلاً قاعة مفتوحة واحدة بدون تقسيم داخلي)
             if (res.OuterFloor == null && res.AllSpaces.Count > 0)
             {
-                res.OuterFloor = res.AllSpaces.OrderByDescending(s => s.AreaM2).First();
+                // بناء حدود خارجية مستطيلة شاملة إذا لم تتوفر
+                var outerPoly = new List<Point2d>
+                {
+                    new Point2d(res.PlanMinX, res.PlanMinY),
+                    new Point2d(res.PlanMaxX, res.PlanMinY),
+                    new Point2d(res.PlanMaxX, res.PlanMaxY),
+                    new Point2d(res.PlanMinX, res.PlanMaxY)
+                };
+                res.OuterFloor = new DetectedArchSpace
+                {
+                    Polygon = outerPoly,
+                    Centroid = new Point3d((res.PlanMinX + res.PlanMaxX) * 0.5, (res.PlanMinY + res.PlanMaxY) * 0.5, 0.0),
+                    MinX = res.PlanMinX, MinY = res.PlanMinY, MaxX = res.PlanMaxX, MaxY = res.PlanMaxY,
+                    AreaM2 = SprinklerPolygonCalculator.ComputeAreaM2(outerPoly),
+                    Kind = ArchSpaceKind.OuterFloorBoundary,
+                    CleanTitle = "FLOOR BOUNDARY",
+                    IsAutoExtracted = true
+                };
             }
 
             return res;
         }
 
-        private static void ClassifySpace(DetectedArchSpace sp, string defaultGroup, double defaultFactor)
+        // =====================================================================
+        // 1. الجمع التكراري للعناصر وتفجير البلوكات المعمارية افتراضياً في الذاكرة
+        // =====================================================================
+        private static void CollectEntityRecursive(
+            Transaction tr,
+            Entity ent,
+            Matrix3d xform,
+            int depth,
+            List<(Point2d Pos, string Text)> textItems,
+            List<DetectedArchSpace> closedPolySpaces,
+            List<Seg2D> allSegments,
+            List<Arc2D> allArcs,
+            List<DetectedArchDoor> doors,
+            List<(Point2d A, Point2d B)> doorSeals,
+            ArchPlanScanResult res)
+        {
+            if (ent == null || depth > 3) return;
+            string lyr = (ent.Layer ?? "0").ToUpperInvariant();
+            if (IsMepGeneratedLayer(lyr)) return;
+
+            if (ent is DBText dt)
+            {
+                string t = CleanMText(dt.TextString);
+                if (!string.IsNullOrWhiteSpace(t))
+                {
+                    Point3d p = (dt.HorizontalMode != TextHorizontalMode.TextLeft || dt.VerticalMode != TextVerticalMode.TextBase)
+                        ? dt.AlignmentPoint : dt.Position;
+                    p = p.TransformBy(xform);
+                    textItems.Add((new Point2d(p.X, p.Y), t));
+                }
+            }
+            else if (ent is MText mt)
+            {
+                string t = CleanMText(mt.Text);
+                if (!string.IsNullOrWhiteSpace(t))
+                {
+                    Point3d p = mt.Location.TransformBy(xform);
+                    textItems.Add((new Point2d(p.X, p.Y), t));
+                }
+            }
+            else if (ent is BlockReference blk)
+            {
+                // قراءة الـ Attributes المرفقة بالبلوك (أسماء الغرف في كثير من المخططات!)
+                foreach (ObjectId attId in blk.AttributeCollection)
+                {
+                    if (attId.IsNull || attId.IsErased) continue;
+                    if (tr.GetObject(attId, OpenMode.ForRead) is AttributeReference att)
+                    {
+                        string t = CleanMText(att.TextString);
+                        if (!string.IsNullOrWhiteSpace(t))
+                        {
+                            Point3d p = att.Position.TransformBy(xform);
+                            textItems.Add((new Point2d(p.X, p.Y), t));
+                        }
+                    }
+                }
+
+                string bName = GetEffectiveBlockName(tr, blk).ToUpperInvariant();
+                if (LooksLikeDoor(bName, lyr))
+                {
+                    Point3d pos = blk.Position.TransformBy(xform);
+                    double doorW = 950.0;
+                    Point2d sealA, sealB;
+
+                    if (TryExtractDoorBlockSeal(blk, xform, out Point2d sA, out Point2d sB, out double estW))
+                    {
+                        sealA = sA;
+                        sealB = sB;
+                        doorW = estW;
+                        pos = new Point3d((sA.X + sB.X) * 0.5, (sA.Y + sB.Y) * 0.5, 0.0);
+                    }
+                    else
+                    {
+                        double rot = blk.Rotation;
+                        Vector2d dir = new Vector2d(Math.Cos(rot), Math.Sin(rot));
+                        sealA = new Point2d(pos.X - dir.X * 520.0, pos.Y - dir.Y * 520.0);
+                        sealB = new Point2d(pos.X + dir.X * 520.0, pos.Y + dir.Y * 520.0);
+                    }
+
+                    if (!doors.Any(d => d.Position.DistanceTo(pos) < 300.0))
+                    {
+                        doors.Add(new DetectedArchDoor
+                        {
+                            ObjectId = blk.ObjectId,
+                            Position = new Point3d(pos.X, pos.Y, 0.0),
+                            HingePoint = new Point3d(sealA.X, sealA.Y, 0.0),
+                            StrikePoint = new Point3d(sealB.X, sealB.Y, 0.0),
+                            WidthMm = doorW,
+                            Rotation = blk.Rotation,
+                            BlockName = bName,
+                            LayerName = blk.Layer,
+                            DetectedByGeometry = false
+                        });
+                        doorSeals.Add((sealA, sealB));
+                    }
+                    return;
+                }
+
+                // تجاهل بلوكات الأثاث والرموز الصغيرة
+                if (IsIgnoredNonWallLayer(lyr) || IsIgnoredNonWallLayer(bName)) return;
+
+                // تفجير البلوك المعماري افتراضياً لقراءة الجدران والأبواب والغرف بداخله
+                try
+                {
+                    ObjectId btrId = blk.IsDynamicBlock ? blk.DynamicBlockTableRecord : blk.BlockTableRecord;
+                    if (!btrId.IsNull && tr.GetObject(btrId, OpenMode.ForRead) is BlockTableRecord btr && !btr.IsLayout)
+                    {
+                        Matrix3d childXform = xform * blk.BlockTransform;
+                        foreach (ObjectId childId in btr)
+                        {
+                            if (childId.IsNull || childId.IsErased) continue;
+                            Entity childEnt = tr.GetObject(childId, OpenMode.ForRead) as Entity;
+                            if (childEnt != null)
+                            {
+                                CollectEntityRecursive(
+                                    tr, childEnt, childXform, depth + 1,
+                                    textItems, closedPolySpaces, allSegments, allArcs, doors, doorSeals, res);
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+            else if (ent is Line ln)
+            {
+                if (IsIgnoredNonWallLayer(lyr)) return;
+                Point3d p1 = ln.StartPoint.TransformBy(xform);
+                Point3d p2 = ln.EndPoint.TransformBy(xform);
+                double len = Math.Sqrt(Math.Pow(p2.X - p1.X, 2) + Math.Pow(p2.Y - p1.Y, 2));
+                if (len < 60.0 || len > 300000.0) return;
+
+                bool isWall = LooksLikeWallLayer(lyr);
+                if (isWall) res.WallEntityCount++;
+                allSegments.Add(new Seg2D
+                {
+                    A = new Point2d(p1.X, p1.Y),
+                    B = new Point2d(p2.X, p2.Y),
+                    Length = len,
+                    IsWallLayer = isWall,
+                    Layer = lyr
+                });
+            }
+            else if (ent is Circle cir)
+            {
+                if (IsIgnoredNonWallLayer(lyr)) return;
+                Point3d c3 = cir.Center.TransformBy(xform);
+                Point3d rim3 = (cir.Center + new Vector3d(cir.Radius, 0, 0)).TransformBy(xform);
+                double r = Math.Sqrt(Math.Pow(rim3.X - c3.X, 2) + Math.Pow(rim3.Y - c3.Y, 2));
+                if (r >= 100.0 && r <= 650.0 && (LooksLikeColumnLayer(lyr) || r >= 150.0))
+                {
+                    AddColumnIfUnique(res.Columns, cir.ObjectId, c3.X - r, c3.Y - r, c3.X + r, c3.Y + r, cir.Layer ?? "0");
+                }
+            }
+            else if (ent is Arc arc)
+            {
+                if (IsIgnoredNonWallLayer(lyr)) return;
+                try
+                {
+                    Point3d c3 = arc.Center.TransformBy(xform);
+                    Point3d s3 = arc.StartPoint.TransformBy(xform);
+                    Point3d e3 = arc.EndPoint.TransformBy(xform);
+                    Point2d c2 = new Point2d(c3.X, c3.Y);
+                    Point2d s2 = new Point2d(s3.X, s3.Y);
+                    Point2d e2 = new Point2d(e3.X, e3.Y);
+                    double r = c2.GetDistanceTo(s2);
+                    if (r >= 450.0 && r <= 1600.0)
+                    {
+                        double sa = Math.Atan2(s2.Y - c2.Y, s2.X - c2.X);
+                        double ea = Math.Atan2(e2.Y - c2.Y, e2.X - c2.X);
+                        double sweep = arc.TotalAngle;
+                        allArcs.Add(new Arc2D
+                        {
+                            Center = c2,
+                            Radius = r,
+                            StartAngle = sa,
+                            EndAngle = ea,
+                            SweepAngle = sweep,
+                            StartPt = s2,
+                            EndPt = e2,
+                            Layer = lyr,
+                            SourceId = arc.ObjectId
+                        });
+                    }
+                }
+                catch { }
+            }
+            else if (ent is DbPolyline pl)
+            {
+                if (IsIgnoredNonWallLayer(lyr)) return;
+                if (pl.NumberOfVertices < 2) return;
+
+                bool isWall = LooksLikeWallLayer(lyr);
+                if (isWall) res.WallEntityCount++;
+
+                // استخراج أضلاع الـ Polyline كخطوط (والأقواس بداخله إن وجدت!) لكي تعمل حتى لو كان الـ Polyline مفتوحاً
+                int segCount = pl.Closed ? pl.NumberOfVertices : pl.NumberOfVertices - 1;
+                for (int i = 0; i < segCount; i++)
+                {
+                    SegmentType st = pl.GetSegmentType(i);
+                    if (st == SegmentType.Arc)
+                    {
+                        CircularArc2d ca = pl.GetArcSegment2dAt(i);
+                        Point3d c3 = new Point3d(ca.Center.X, ca.Center.Y, 0.0).TransformBy(xform);
+                        Point3d s3 = new Point3d(ca.StartPoint.X, ca.StartPoint.Y, 0.0).TransformBy(xform);
+                        Point3d e3 = new Point3d(ca.EndPoint.X, ca.EndPoint.Y, 0.0).TransformBy(xform);
+                        Point2d c2 = new Point2d(c3.X, c3.Y);
+                        Point2d s2 = new Point2d(s3.X, s3.Y);
+                        Point2d e2 = new Point2d(e3.X, e3.Y);
+                        double r = c2.GetDistanceTo(s2);
+                        double sweep = Math.Abs(ca.EndAngle - ca.StartAngle);
+                        if (r >= 450.0 && r <= 1600.0 && sweep >= 0.9 && sweep <= 2.3)
+                        {
+                            allArcs.Add(new Arc2D
+                            {
+                                Center = c2, Radius = r,
+                                StartAngle = ca.StartAngle, EndAngle = ca.EndAngle, SweepAngle = sweep,
+                                StartPt = s2, EndPt = e2, Layer = lyr, SourceId = pl.ObjectId
+                            });
+                        }
+                    }
+                    else
+                    {
+                        Point2d pa2 = pl.GetPoint2dAt(i);
+                        Point2d pb2 = pl.GetPoint2dAt((i + 1) % pl.NumberOfVertices);
+                        Point3d p1 = new Point3d(pa2.X, pa2.Y, 0.0).TransformBy(xform);
+                        Point3d p2 = new Point3d(pb2.X, pb2.Y, 0.0).TransformBy(xform);
+                        double len = Math.Sqrt(Math.Pow(p2.X - p1.X, 2) + Math.Pow(p2.Y - p1.Y, 2));
+                        if (len >= 60.0 && len <= 300000.0)
+                        {
+                            allSegments.Add(new Seg2D
+                            {
+                                A = new Point2d(p1.X, p1.Y),
+                                B = new Point2d(p2.X, p2.Y),
+                                Length = len,
+                                IsWallLayer = isWall,
+                                Layer = lyr
+                            });
+                        }
+                    }
+                }
+
+                // إذا كان Polyline مغلقاً ومساحته صالحة نحتفظ به أيضاً في قائمة المضلعات الجاهزة
+                if (pl.NumberOfVertices >= 3)
+                {
+                    bool isClosed = pl.Closed || pl.StartPoint.DistanceTo(pl.EndPoint) <= 50.0;
+                    if (isClosed)
+                    {
+                        var rawPoly = SprinklerPolygonCalculator.ExtractPolygonPoints(pl);
+                        var poly = rawPoly.Select(pt =>
+                        {
+                            Point3d tp = new Point3d(pt.X, pt.Y, 0.0).TransformBy(xform);
+                            return new Point2d(tp.X, tp.Y);
+                        }).ToList();
+
+                        double areaM2 = SprinklerPolygonCalculator.ComputeAreaM2(poly);
+                        SprinklerPolygonCalculator.GetBounds(poly, out double cMinX, out double cMinY, out double cMaxX, out double cMaxY);
+                        double cwMm = cMaxX - cMinX;
+                        double chMm = cMaxY - cMinY;
+                        if (areaM2 >= 0.03 && areaM2 <= 1.45 &&
+                            cwMm >= 160.0 && cwMm <= 1350.0 && chMm >= 160.0 && chMm <= 1350.0 &&
+                            (LooksLikeColumnLayer(lyr) || (Math.Max(cwMm, chMm) / Math.Max(1.0, Math.Min(cwMm, chMm)) <= 4.5)))
+                        {
+                            AddColumnIfUnique(res.Columns, pl.ObjectId, cMinX, cMinY, cMaxX, cMaxY, pl.Layer ?? "0", poly);
+                        }
+                        else if (areaM2 >= 1.5 && areaM2 <= 50000.0)
+                        {
+                            SprinklerPolygonCalculator.GetBounds(poly, out double minX, out double minY, out double maxX, out double maxY);
+                            double cx = (minX + maxX) * 0.5;
+                            double cy = (minY + maxY) * 0.5;
+                            if (!SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(new Point2d(cx, cy), poly))
+                            {
+                                cx = poly.Average(p => p.X);
+                                cy = poly.Average(p => p.Y);
+                            }
+
+                            closedPolySpaces.Add(new DetectedArchSpace
+                            {
+                                PolylineId = pl.ObjectId,
+                                Polygon = poly,
+                                Centroid = new Point3d(cx, cy, 0.0),
+                                MinX = minX, MinY = minY, MaxX = maxX, MaxY = maxY,
+                                AreaM2 = areaM2,
+                                LayerName = pl.Layer ?? "0",
+                                IsAutoExtracted = false
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // =====================================================================
+        // 2. كشف الأبواب المفككة هندسياً (قوس 90° + ضلفة الباب) + إغلاق فتحة الباب
+        // =====================================================================
+        private static void DetectGeometricDoorsFromArcs(
+            List<Arc2D> arcs,
+            List<Seg2D> segments,
+            List<DetectedArchDoor> doors,
+            List<(Point2d A, Point2d B)> doorSeals,
+            ArchPlanScanResult res)
+        {
+            double minSweep = 58.0 * Math.PI / 180.0;
+            double maxSweep = 128.0 * Math.PI / 180.0;
+
+            foreach (var arc in arcs)
+            {
+                if (arc.Radius < 520.0 || arc.Radius > 1450.0) continue;
+                if (arc.SweepAngle < minSweep || arc.SweepAngle > maxSweep) continue;
+
+                bool leafIsStart = false;
+                bool leafIsEnd = false;
+
+                foreach (var seg in segments)
+                {
+                    if (Math.Abs(seg.Length - arc.Radius) > arc.Radius * 0.28) continue;
+
+                    bool aNearC = seg.A.GetDistanceTo(arc.Center) < 95.0;
+                    bool bNearC = seg.B.GetDistanceTo(arc.Center) < 95.0;
+                    if (!aNearC && !bNearC) continue;
+
+                    Point2d farPt = aNearC ? seg.B : seg.A;
+                    if (farPt.GetDistanceTo(arc.StartPt) < 140.0) leafIsStart = true;
+                    if (farPt.GetDistanceTo(arc.EndPt) < 140.0) leafIsEnd = true;
+                }
+
+                // فتحة الباب تمتد من المفصلة (Center) إلى نقطة القفل (الطرف الآخر من القوس غير ضلفة الباب)
+                Point2d strike;
+                if (leafIsStart && !leafIsEnd)
+                    strike = arc.EndPt;
+                else if (leafIsEnd && !leafIsStart)
+                    strike = arc.StartPt;
+                else
+                {
+                    // لو لم نجد خط الضلفة، نختار الطرف الأقرب لنهاية جدار فعلي كنقطة القفل (Strike)
+                    double dStartWall = MinDistToAnySegmentEndpoint(arc.StartPt, segments);
+                    double dEndWall = MinDistToAnySegmentEndpoint(arc.EndPt, segments);
+                    strike = dStartWall <= dEndWall ? arc.StartPt : arc.EndPt;
+                }
+
+                Point3d doorMid = new Point3d((arc.Center.X + strike.X) * 0.5, (arc.Center.Y + strike.Y) * 0.5, 0.0);
+                double rot = Math.Atan2(strike.Y - arc.Center.Y, strike.X - arc.Center.X);
+
+                // إضافة خط إغلاق الفتحة ممدداً 180مم من كل جهة ليغلق الجدار المزدوج تماماً أثناء كشف الغرف
+                Vector2d dir = strike - arc.Center;
+                double dLen = dir.Length;
+                if (dLen > 100.0)
+                {
+                    Vector2d u = dir / dLen;
+                    Point2d sealA = arc.Center - u * 180.0;
+                    Point2d sealB = strike + u * 180.0;
+                    doorSeals.Add((sealA, sealB));
+                }
+
+                if (!doors.Any(d => d.Position.DistanceTo(doorMid) < 320.0))
+                {
+                    doors.Add(new DetectedArchDoor
+                    {
+                        ObjectId = arc.SourceId,
+                        Position = doorMid,
+                        HingePoint = new Point3d(arc.Center.X, arc.Center.Y, 0.0),
+                        StrikePoint = new Point3d(strike.X, strike.Y, 0.0),
+                        WidthMm = arc.Radius,
+                        Rotation = rot,
+                        BlockName = "GEOM_DOOR_ARC",
+                        LayerName = arc.Layer,
+                        DetectedByGeometry = true
+                    });
+                    res.GeometricDoorsCount++;
+                }
+            }
+        }
+
+        private static double MinDistToAnySegmentEndpoint(Point2d pt, List<Seg2D> segs)
+        {
+            double best = double.MaxValue;
+            foreach (var s in segs)
+            {
+                if (s.Length < 250.0) continue;
+                double d1 = pt.GetDistanceTo(s.A);
+                if (d1 < best) best = d1;
+                double d2 = pt.GetDistanceTo(s.B);
+                if (d2 < best) best = d2;
+            }
+            return best;
+        }
+
+        // =====================================================================
+        // 3. استخراج الغرف والطرقة والسلالم من الخطوط المفككة (Grid Flood-Fill + CCW Contour Tracer)
+        // =====================================================================
+        private static List<DetectedArchSpace> ExtractSpacesFromLooseLines(
+            List<Seg2D> allSegments,
+            List<(Point2d A, Point2d B)> doorSeals,
+            out DetectedArchSpace outerFloorOut)
+        {
+            outerFloorOut = null;
+            var result = new List<DetectedArchSpace>();
+            if (allSegments.Count < 4) return result;
+
+            // تفضيل خطوط طبقات الجدران إذا كان عددها كافياً (>= 12 خطاً)، وإلا نستخدم كل الخطوط الإنشائية/المعمارية
+            var wallLayerSegs = allSegments.Where(s => s.IsWallLayer && s.Length >= 100.0).ToList();
+            var wallSegs = wallLayerSegs.Count >= 12
+                ? wallLayerSegs
+                : allSegments.Where(s => s.Length >= 180.0).ToList();
+
+            if (wallSegs.Count < 4) return result;
+
+            // إزالة الشواذ البعيدة جداً (مثل خط إطار خارجي عملاق بعيد) عبر الحدود الفعلية لخطوط الجدران
+            double minX = double.MaxValue, minY = double.MaxValue, maxX = double.MinValue, maxY = double.MinValue;
+            foreach (var s in wallSegs)
+            {
+                if (s.A.X < minX) minX = s.A.X; if (s.B.X < minX) minX = s.B.X;
+                if (s.A.Y < minY) minY = s.A.Y; if (s.B.Y < minY) minY = s.B.Y;
+                if (s.A.X > maxX) maxX = s.A.X; if (s.B.X > maxX) maxX = s.B.X;
+                if (s.A.Y > maxY) maxY = s.A.Y; if (s.B.Y > maxY) maxY = s.B.Y;
+            }
+
+            double spanX = maxX - minX;
+            double spanY = maxY - minY;
+            if (spanX < 1500.0 || spanY < 1500.0 || spanX > 250000.0 || spanY > 250000.0)
+                return result;
+
+            // كشف وإغلاق فتحات الأبواب المفتوحة بدون قوس وبدون بلوك (فراغ 650-1350مم بين جدارين على استقامة واحدة)
+            var extraGapSeals = FindCollinearDoorwayGaps(wallSegs);
+
+            double pad = 600.0;
+            double gMinX = minX - pad;
+            double gMinY = minY - pad;
+            double gW = spanX + 2.0 * pad;
+            double gH = spanY + 2.0 * pad;
+
+            // حجم خلية الشبكة (~85 إلى 145 مم) بحد أقصى 320 خلية على الضلع الأطول (سريع جداً ودقيق)
+            double cell = Math.Max(85.0, Math.Min(145.0, Math.Max(gW, gH) / 280.0));
+            int nx = Math.Min(340, (int)Math.Ceiling(gW / cell) + 2);
+            int ny = Math.Min(340, (int)Math.Ceiling(gH / cell) + 2);
+            cell = Math.Max(gW / (nx - 2), gH / (ny - 2));
+
+            var grid = new byte[ny, nx]; // 0 = فراغ، 1 = جدار أو باب مغلق مؤقتاً
+
+            void Rasterize(Point2d a, Point2d b, int thick)
+            {
+                double dx = b.X - a.X, dy = b.Y - a.Y;
+                double L = Math.Sqrt(dx * dx + dy * dy);
+                int steps = Math.Max(1, (int)Math.Ceiling(L / (cell * 0.45)));
+                for (int k = 0; k <= steps; k++)
+                {
+                    double t = (double)k / steps;
+                    int c = (int)((a.X + dx * t - gMinX) / cell);
+                    int r = (int)((a.Y + dy * t - gMinY) / cell);
+                    for (int dr = -thick; dr <= thick; dr++)
+                    {
+                        int nr = r + dr;
+                        if (nr < 0 || nr >= ny) continue;
+                        for (int dc = -thick; dc <= thick; dc++)
+                        {
+                            int nc = c + dc;
+                            if (nc >= 0 && nc < nx)
+                                grid[nr, nc] = 1;
+                        }
+                    }
+                }
+            }
+
+            foreach (var s in wallSegs) Rasterize(s.A, s.B, thick: 1);
+            foreach (var ds in doorSeals) Rasterize(ds.A, ds.B, thick: 1);
+            foreach (var gs in extraGapSeals) Rasterize(gs.A, gs.B, thick: 1);
+
+            // 1. Flood-Fill من الحواف الخارجية لفصل الخارج عن الداخل
+            var label = new int[ny, nx]; // 0 = غير مزور، -1 = خارج المبنى، >0 = رقم الغرفة
+            var queue = new Queue<(int R, int C)>();
+
+            void EnqueueBorder(int r, int c)
+            {
+                if (grid[r, c] == 0 && label[r, c] == 0)
+                {
+                    label[r, c] = -1;
+                    queue.Enqueue((r, c));
+                }
+            }
+            for (int c = 0; c < nx; c++) { EnqueueBorder(0, c); EnqueueBorder(ny - 1, c); }
+            for (int r = 0; r < ny; r++) { EnqueueBorder(r, 0); EnqueueBorder(r, nx - 1); }
+
+            int[] dr4 = { -1, 1, 0, 0 };
+            int[] dc4 = { 0, 0, -1, 1 };
+
+            while (queue.Count > 0)
+            {
+                var cur = queue.Dequeue();
+                for (int m = 0; m < 4; m++)
+                {
+                    int nr = cur.R + dr4[m], nc = cur.C + dc4[m];
+                    if (nr >= 0 && nr < ny && nc >= 0 && nc < nx && grid[nr, nc] == 0 && label[nr, nc] == 0)
+                    {
+                        label[nr, nc] = -1;
+                        queue.Enqueue((nr, nc));
+                    }
+                }
+            }
+
+            // 2. استخراج المكونات الداخلية المتصلة (كل غرفة وكل طرقة وكل سلم على حدة)
+            int curId = 0;
+            for (int r = 1; r < ny - 1; r++)
+            {
+                for (int c = 1; c < nx - 1; c++)
+                {
+                    if (grid[r, c] != 0 || label[r, c] != 0) continue;
+
+                    curId++;
+                    var comp = new List<(int R, int C)>();
+                    label[r, c] = curId;
+                    queue.Enqueue((r, c));
+
+                    while (queue.Count > 0)
+                    {
+                        var cur = queue.Dequeue();
+                        comp.Add(cur);
+                        for (int m = 0; m < 4; m++)
+                        {
+                            int nr = cur.R + dr4[m], nc = cur.C + dc4[m];
+                            if (nr >= 0 && nr < ny && nc >= 0 && nc < nx && grid[nr, nc] == 0 && label[nr, nc] == 0)
+                            {
+                                label[nr, nc] = curId;
+                                queue.Enqueue((nr, nc));
+                            }
+                        }
+                    }
+
+                    double rawAreaM2 = (comp.Count * cell * cell) / 1000000.0;
+                    if (rawAreaM2 < 1.6) continue; // تجاهل الجيوب الصغيرة داخل سماكة الجدران والأعمدة
+
+                    // تتبّع الحدود الخارجية الدقيقة للمضلع (يدعم أشكال L و T و U والممرات المتعرجة!)
+                    var poly = TraceOuterContourCcw(comp, gMinX, gMinY, cell, expandMm: cell * 0.95);
+                    if (poly.Count < 3) continue;
+
+                    double areaM2 = SprinklerPolygonCalculator.ComputeAreaM2(poly);
+                    if (areaM2 < 1.8 || areaM2 > 50000.0) continue;
+
+                    SprinklerPolygonCalculator.GetBounds(poly, out double bx1, out double by1, out double bx2, out double by2);
+                    double avgX = gMinX + (comp.Average(p => p.C) + 0.5) * cell;
+                    double avgY = gMinY + (comp.Average(p => p.R) + 0.5) * cell;
+                    if (!SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(new Point2d(avgX, avgY), poly))
+                    {
+                        var midCell = comp[comp.Count / 2];
+                        avgX = gMinX + (midCell.C + 0.5) * cell;
+                        avgY = gMinY + (midCell.R + 0.5) * cell;
+                    }
+
+                    result.Add(new DetectedArchSpace
+                    {
+                        PolylineId = ObjectId.Null,
+                        Polygon = poly,
+                        Centroid = new Point3d(avgX, avgY, 0.0),
+                        MinX = bx1, MinY = by1, MaxX = bx2, MaxY = by2,
+                        AreaM2 = areaM2,
+                        LayerName = "LOOSE-LINES",
+                        IsAutoExtracted = true
+                    });
+                }
+            }
+
+            // استخراج حدود الدور الخارجية الكلية (كل الخلايا التي ليست -1)
+            if (result.Count > 0)
+            {
+                var allInteriorAndWalls = new List<(int R, int C)>();
+                for (int r = 1; r < ny - 1; r++)
+                    for (int c = 1; c < nx - 1; c++)
+                        if (label[r, c] != -1) allInteriorAndWalls.Add((r, c));
+
+                if (allInteriorAndWalls.Count > 10)
+                {
+                    var outerPoly = TraceOuterContourCcw(allInteriorAndWalls, gMinX, gMinY, cell, expandMm: 0.0);
+                    if (outerPoly.Count >= 3)
+                    {
+                        SprinklerPolygonCalculator.GetBounds(outerPoly, out double ox1, out double oy1, out double ox2, out double oy2);
+                        outerFloorOut = new DetectedArchSpace
+                        {
+                            Polygon = outerPoly,
+                            Centroid = new Point3d((ox1 + ox2) * 0.5, (oy1 + oy2) * 0.5, 0.0),
+                            MinX = ox1, MinY = oy1, MaxX = ox2, MaxY = oy2,
+                            AreaM2 = SprinklerPolygonCalculator.ComputeAreaM2(outerPoly),
+                            Kind = ArchSpaceKind.OuterFloorBoundary,
+                            CleanTitle = "FLOOR BOUNDARY",
+                            IsAutoExtracted = true
+                        };
+                    }
+                }
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// يكتشف فتحات الأبواب المفتوحة بين نهايتي جدارين على استقامة واحدة (650مم إلى 1350مم) لإغلاقها مؤقتاً أثناء استخراج الغرف
+        /// </summary>
+        private static List<(Point2d A, Point2d B)> FindCollinearDoorwayGaps(List<Seg2D> wallSegs)
+        {
+            var bridges = new List<(Point2d A, Point2d B)>();
+            if (wallSegs.Count > 1200) return bridges; // حماية الأداء للمخططات العملاقة
+
+            // نجمع فقط الجدران الطويلة نسبياً (> 450مم) الأفقية أو الرأسية
+            var longWalls = wallSegs.Where(s => s.Length >= 450.0).ToList();
+            for (int i = 0; i < longWalls.Count; i++)
+            {
+                var w1 = longWalls[i];
+                Vector2d d1 = (w1.B - w1.A) / w1.Length;
+
+                for (int j = i + 1; j < longWalls.Count; j++)
+                {
+                    var w2 = longWalls[j];
+                    Vector2d d2 = (w2.B - w2.A) / w2.Length;
+                    // يجب أن يكونا متوازيين (|cross| < 0.06)
+                    if (Math.Abs(d1.X * d2.Y - d1.Y * d2.X) > 0.06) continue;
+
+                    // فحص المسافة العمودية بين المستقيمين (< 75مم = على استقامة واحدة!)
+                    Vector2d diff = w2.A - w1.A;
+                    double perpDist = Math.Abs(diff.X * (-d1.Y) + diff.Y * d1.X);
+                    if (perpDist > 75.0) continue;
+
+                    // فحص أقرب زوج رؤوس بين الجدارين (فراغ باب بين 650 و 1350مم)
+                    Point2d[] pts1 = { w1.A, w1.B };
+                    Point2d[] pts2 = { w2.A, w2.B };
+                    double bestGap = double.MaxValue;
+                    Point2d bestP1 = w1.A, bestP2 = w2.A;
+
+                    foreach (var p1 in pts1)
+                    {
+                        foreach (var p2 in pts2)
+                        {
+                            double g = p1.GetDistanceTo(p2);
+                            if (g < bestGap) { bestGap = g; bestP1 = p1; bestP2 = p2; }
+                        }
+                    }
+
+                    if (bestGap >= 650.0 && bestGap <= 1350.0)
+                    {
+                        // تأكد أن الجسر لا يقطع منتصف أحد الجدارين (أي أنهما متواجهان وليس متراكبين)
+                        double maxSpan = Math.Max(w1.A.GetDistanceTo(w2.B), Math.Max(w1.B.GetDistanceTo(w2.A), Math.Max(w1.A.GetDistanceTo(w2.A), w1.B.GetDistanceTo(w2.B))));
+                        if (maxSpan >= w1.Length + w2.Length + bestGap * 0.65)
+                        {
+                            bridges.Add((bestP1, bestP2));
+                        }
+                    }
+                }
+            }
+            return bridges;
+        }
+
+        /// <summary>
+        /// تتبّع الحدود الخارجية الدقيقة (CCW) لأي مكون شبكي متصل + تبسيط النقاط على استقامة واحدة و Douglas-Peucker
+        /// </summary>
+        private static List<Point2d> TraceOuterContourCcw(
+            List<(int R, int C)> compCells, double minX, double minY, double cell, double expandMm)
+        {
+            var cellSet = new HashSet<long>(compCells.Count);
+            foreach (var p in compCells)
+                cellSet.Add(((long)p.R << 32) | (uint)p.C);
+
+            bool HasCell(int r, int c) => cellSet.Contains(((long)r << 32) | (uint)c);
+            long NodeKey(int gx, int gy) => ((long)gx << 32) | (uint)gy;
+
+            var adj = new Dictionary<long, List<(int X, int Y)>>();
+            void AddEdge(int x1, int y1, int x2, int y2)
+            {
+                long k = NodeKey(x1, y1);
+                if (!adj.TryGetValue(k, out var lst)) { lst = new List<(int, int)>(2); adj[k] = lst; }
+                lst.Add((x2, y2));
+            }
+
+            foreach (var p in compCells)
+            {
+                int r = p.R, c = p.C;
+                if (!HasCell(r - 1, c)) AddEdge(c, r, c + 1, r);
+                if (!HasCell(r, c + 1)) AddEdge(c + 1, r, c + 1, r + 1);
+                if (!HasCell(r + 1, c)) AddEdge(c + 1, r + 1, c, r + 1);
+                if (!HasCell(r, c - 1)) AddEdge(c, r + 1, c, r);
+            }
+
+            var usedEdges = new HashSet<(long U, long V)>();
+            List<(int X, int Y)> bestLoop = null;
+            double bestArea = -1.0;
+
+            foreach (var kv in adj)
+            {
+                int ux = (int)(kv.Key >> 32);
+                int uy = (int)(kv.Key & 0xFFFFFFFF);
+                foreach (var v in kv.Value)
+                {
+                    long vKey = NodeKey(v.X, v.Y);
+                    if (usedEdges.Contains((kv.Key, vKey))) continue;
+
+                    var loop = new List<(int X, int Y)> { (ux, uy) };
+                    int curUx = ux, curUy = uy, curVx = v.X, curVy = v.Y;
+                    long curUKey = kv.Key, curVKey = vKey;
+                    int guard = compCells.Count * 8 + 20;
+
+                    while (guard-- > 0)
+                    {
+                        usedEdges.Add((curUKey, curVKey));
+                        if (curVKey == kv.Key) break;
+                        loop.Add((curVx, curVy));
+
+                        if (!adj.TryGetValue(curVKey, out var nextCandidates)) break;
+                        var avail = new List<(int X, int Y)>();
+                        foreach (var w in nextCandidates)
+                        {
+                            if (!usedEdges.Contains((curVKey, NodeKey(w.X, w.Y))))
+                                avail.Add(w);
+                        }
+                        if (avail.Count == 0) break;
+
+                        (int X, int Y) chosen = avail[0];
+                        if (avail.Count > 1)
+                        {
+                            int dx = curVx - curUx;
+                            int dy = curVy - curUy;
+                            int rdx = dy, rdy = -dx; // Right-turn preference for maximal outer loop
+                            foreach (var cand in avail)
+                            {
+                                if (cand.X - curVx == rdx && cand.Y - curVy == rdy)
+                                {
+                                    chosen = cand;
+                                    break;
+                                }
+                            }
+                        }
+
+                        curUx = curVx; curUy = curVy; curUKey = curVKey;
+                        curVx = chosen.X; curVy = chosen.Y; curVKey = NodeKey(chosen.X, chosen.Y);
+                    }
+
+                    if (loop.Count >= 4)
+                    {
+                        double s = 0.0;
+                        int m = loop.Count;
+                        for (int i = 0; i < m; i++)
+                        {
+                            var a = loop[i];
+                            var b = loop[(i + 1) % m];
+                            s += (double)a.X * b.Y - (double)b.X * a.Y;
+                        }
+                        double area = 0.5 * s;
+                        if (area > bestArea)
+                        {
+                            bestArea = area;
+                            bestLoop = loop;
+                        }
+                    }
+                }
+            }
+
+            if (bestLoop == null || bestLoop.Count < 4)
+                return new List<Point2d>();
+
+            // 1. حذف النقاط الواقعة على استقامة واحدة
+            var pts = new List<Point2d>();
+            int cnt = bestLoop.Count;
+            for (int i = 0; i < cnt; i++)
+            {
+                var prev = bestLoop[(i - 1 + cnt) % cnt];
+                var curr = bestLoop[i];
+                var nxt = bestLoop[(i + 1) % cnt];
+                long cross = (long)(curr.X - prev.X) * (nxt.Y - curr.Y) - (long)(curr.Y - prev.Y) * (nxt.X - curr.X);
+                if (cross != 0)
+                    pts.Add(new Point2d(minX + curr.X * cell, minY + curr.Y * cell));
+            }
+
+            // 2. تبسيط Douglas-Peucker لتنعيم الدرجات الصغيرة على الجدران المائلة
+            if (pts.Count > 4)
+            {
+                Point2d p0 = pts[0];
+                int farIdx = 1;
+                double farDist = -1.0;
+                for (int i = 1; i < pts.Count; i++)
+                {
+                    double d = p0.GetDistanceTo(pts[i]);
+                    if (d > farDist) { farDist = d; farIdx = i; }
+                }
+
+                double eps = cell * 1.15;
+                var seq1 = pts.GetRange(0, farIdx + 1);
+                var seq2 = pts.GetRange(farIdx, pts.Count - farIdx);
+                seq2.Add(p0);
+
+                var h1 = SimplifyDouglasPeucker(seq1, eps);
+                var h2 = SimplifyDouglasPeucker(seq2, eps);
+                var merged = new List<Point2d>();
+                for (int i = 0; i < h1.Count - 1; i++) merged.Add(h1[i]);
+                for (int i = 0; i < h2.Count - 1; i++) merged.Add(h2[i]);
+                if (merged.Count >= 3) pts = merged;
+            }
+
+            // 3. توسيع خفيف للخارج لتعويض سماكة الخلية الواحدة للجدار
+            if (expandMm > 5.0 && pts.Count >= 3)
+            {
+                var edges = new List<(Point2d P, double Ux, double Uy)>();
+                for (int i = 0; i < pts.Count; i++)
+                {
+                    Point2d a = pts[i];
+                    Point2d b = pts[(i + 1) % pts.Count];
+                    double dx = b.X - a.X, dy = b.Y - a.Y;
+                    double L = Math.Sqrt(dx * dx + dy * dy);
+                    if (L < 10.0) continue;
+                    double ux = dx / L, uy = dy / L;
+                    // للمضلع CCW، المتجه العمودي للخارج هو (uy, -ux)
+                    edges.Add((new Point2d(a.X + uy * expandMm, a.Y - ux * expandMm), ux, uy));
+                }
+
+                if (edges.Count >= 3)
+                {
+                    var expanded = new List<Point2d>();
+                    int m2 = edges.Count;
+                    for (int i = 0; i < m2; i++)
+                    {
+                        var prev = edges[(i - 1 + m2) % m2];
+                        var curr = edges[i];
+                        double det = prev.Ux * (-curr.Uy) - prev.Uy * (-curr.Ux);
+                        if (Math.Abs(det) < 1e-4)
+                        {
+                            expanded.Add(curr.P);
+                        }
+                        else
+                        {
+                            double rx = curr.P.X - prev.P.X;
+                            double ry = curr.P.Y - prev.P.Y;
+                            double t = (rx * (-curr.Uy) - ry * (-curr.Ux)) / det;
+                            Point2d inter = new Point2d(prev.P.X + t * prev.Ux, prev.P.Y + t * prev.Uy);
+                            expanded.Add(inter.GetDistanceTo(curr.P) <= expandMm * 3.5 ? inter : curr.P);
+                        }
+                    }
+                    pts = expanded;
+                }
+            }
+
+            return pts;
+        }
+
+        private static List<Point2d> SimplifyDouglasPeucker(List<Point2d> seq, double eps)
+        {
+            if (seq.Count <= 2) return new List<Point2d>(seq);
+            Point2d a = seq[0], b = seq[seq.Count - 1];
+            double dx = b.X - a.X, dy = b.Y - a.Y;
+            double L = Math.Sqrt(dx * dx + dy * dy);
+
+            double maxD = -1.0;
+            int maxIdx = 0;
+            for (int i = 1; i < seq.Count - 1; i++)
+            {
+                Point2d p = seq[i];
+                double d = L < 1e-6
+                    ? p.GetDistanceTo(a)
+                    : Math.Abs(dy * p.X - dx * p.Y + b.X * a.Y - b.Y * a.X) / L;
+                if (d > maxD) { maxD = d; maxIdx = i; }
+            }
+
+            if (maxD > eps)
+            {
+                var left = SimplifyDouglasPeucker(seq.GetRange(0, maxIdx + 1), eps);
+                var right = SimplifyDouglasPeucker(seq.GetRange(maxIdx, seq.Count - maxIdx), eps);
+                var res = new List<Point2d>(left.Count + right.Count - 1);
+                for (int i = 0; i < left.Count - 1; i++) res.Add(left[i]);
+                res.AddRange(right);
+                return res;
+            }
+            return new List<Point2d> { a, b };
+        }
+
+        // =====================================================================
+        // 4. التصنيف الذكي (النصي + الهندسي للسلالم والممرات حتى بدون كتابات!)
+        // =====================================================================
+        private static void ClassifySpaceSmart(
+            DetectedArchSpace sp,
+            List<Seg2D> allSegments,
+            string defaultGroup,
+            double defaultFactor,
+            ArchPlanScanResult res)
         {
             string combined = ((sp.DetectedText ?? "") + " " + (sp.LayerName ?? "")).ToUpperInvariant();
 
             bool HasAny(params string[] keys)
             {
                 foreach (string k in keys)
-                {
                     if (combined.Contains(k.ToUpperInvariant())) return true;
-                }
                 return false;
             }
 
@@ -298,130 +1252,311 @@ namespace HvacDuctPlugin
                 sp.CleanTitle = "EXIT STAIR";
                 sp.OccGroupCode = "EXIT";
                 sp.OccLoadFactor = 0.0;
+                return;
             }
-            else if (HasAny("LOBBY", "VESTIBULE", "لوبي", "بهو المصعد"))
-            {
-                sp.Kind = ArchSpaceKind.ElevatorLobby;
-                sp.CleanTitle = "ELEVATOR LOBBY";
-                sp.OccGroupCode = "B";
-                sp.OccLoadFactor = 1.40;
-            }
-            else if (HasAny("ELEV", "LIFT", "HOISTWAY", "مصعد", "اسانسير", "أسانسير"))
-            {
-                sp.Kind = ArchSpaceKind.ElevatorShaft;
-                sp.CleanTitle = "ELEVATOR SHAFT";
-                sp.OccGroupCode = "SHAFT";
-                sp.OccLoadFactor = 0.0;
-            }
-            else if (HasAny("PUMP", "FIRE PUMP", "مضخات", "طلمبات"))
-            {
-                sp.Kind = ArchSpaceKind.FirePumpRoom;
-                sp.CleanTitle = "FIRE PUMP ROOM";
-                sp.OccGroupCode = "S";
-                sp.OccLoadFactor = 27.90;
-            }
-            else if (HasAny("ELEC", "TRANSFORMER", "SWITCHGEAR", "SERVER", "DATA", "IT ROOM", "UPS", "GEN", "كهرباء", "محول", "مولد", "سيرفر"))
-            {
-                sp.Kind = ArchSpaceKind.ElectricalRoom;
-                sp.CleanTitle = "ELECTRICAL ROOM";
-                sp.OccGroupCode = "S";
-                sp.OccLoadFactor = 27.90;
-            }
-            else if (HasAny("MECH", "AHU", "BOILER", "CHILLER", "KITCHEN", "HVAC", "ميكانيكا", "مطبخ", "تكييف"))
-            {
-                sp.Kind = ArchSpaceKind.MechanicalRoom;
-                sp.CleanTitle = HasAny("KITCHEN", "مطبخ") ? "KITCHEN" : "MECH ROOM";
-                sp.OccGroupCode = HasAny("KITCHEN", "مطبخ") ? "A" : "S";
-                sp.OccLoadFactor = HasAny("KITCHEN", "مطبخ") ? 18.60 : 27.90;
-            }
-            else if (HasAny("STORE", "STORAGE", "GARBAGE", "TRASH", "WAREHOUSE", "مخزن", "مستودع", "قمامة"))
-            {
-                sp.Kind = ArchSpaceKind.StorageRoom;
-                sp.CleanTitle = "STORAGE ROOM";
-                sp.OccGroupCode = "S";
-                sp.OccLoadFactor = 27.90;
-            }
-            else if (HasAny("MOSQUE", "PRAYER", "MASJID", "مسجد", "مصلى", "مصلي"))
-            {
-                sp.Kind = ArchSpaceKind.Mosque;
-                sp.CleanTitle = "PRAYER HALL";
-                sp.OccGroupCode = "A";
-                sp.OccLoadFactor = 0.65;
-            }
-            else if (HasAny("HALL", "ASSEMBLY", "THEATER", "AUDITORIUM", "DINING", "RESTAURANT", "CAF", "قاعة", "مسرح", "مطعم"))
-            {
-                sp.Kind = ArchSpaceKind.AssemblyHall;
-                sp.CleanTitle = "ASSEMBLY HALL";
-                sp.OccGroupCode = "A";
-                sp.OccLoadFactor = HasAny("DINING", "RESTAURANT", "CAF", "مطعم") ? 1.40 : 0.65;
-            }
-            else if (HasAny("HOSPITAL", "PATIENT", "WARD", "CLINIC", "EXAM", "ICU", "ER ", "مستشفى", "عيادة", "مرضى"))
-            {
-                sp.Kind = ArchSpaceKind.Healthcare;
-                sp.CleanTitle = HasAny("CLINIC", "EXAM", "عيادة") ? "CLINIC" : "PATIENT WARD";
-                sp.OccGroupCode = "I";
-                sp.OccLoadFactor = HasAny("CLINIC", "EXAM", "عيادة") ? 9.30 : 11.10;
-            }
-            else if (HasAny("CLASS", "SCHOOL", "LAB", "فصل", "مدرسة", "معمل"))
-            {
-                sp.Kind = ArchSpaceKind.Educational;
-                sp.CleanTitle = "CLASSROOM";
-                sp.OccGroupCode = "E";
-                sp.OccLoadFactor = 1.90;
-            }
-            else if (HasAny("SHOP", "RETAIL", "MALL", "SHOWROOM", "MARKET", "محل", "معرض", "تجاري"))
-            {
-                sp.Kind = ArchSpaceKind.Mercantile;
-                sp.CleanTitle = "RETAIL AREA";
-                sp.OccGroupCode = "M";
-                sp.OccLoadFactor = 5.60;
-            }
-            else if (HasAny("PARKING", "GARAGE", "BASEMENT", "موقف", "جراج", "مواقف", "قبو"))
-            {
-                sp.Kind = ArchSpaceKind.Parking;
-                sp.CleanTitle = "PARKING ZONE";
-                sp.OccGroupCode = "S";
-                sp.OccLoadFactor = 18.60;
-            }
-            else if (HasAny("CORRIDOR", "PASSAGE", "HALLWAY", "ممر", "طرقة"))
+            if (HasAny("CORRIDOR", "PASSAGE", "HALLWAY", "CIRCULATION", "ممر", "طرقة", "طرقه"))
             {
                 sp.Kind = ArchSpaceKind.Corridor;
                 sp.CleanTitle = "CORRIDOR";
                 sp.OccGroupCode = defaultGroup;
                 sp.OccLoadFactor = defaultFactor;
+                return;
             }
-            else if (HasAny("OFFICE", "ADMIN", "MEETING", "CONF", "مكتب", "إدارة", "ادارة", "اجتماعات"))
+            if (HasAny("LOBBY", "VESTIBULE", "لوبي", "بهو المصعد"))
+            {
+                sp.Kind = ArchSpaceKind.ElevatorLobby;
+                sp.CleanTitle = "ELEVATOR LOBBY";
+                sp.OccGroupCode = "B";
+                sp.OccLoadFactor = 1.40;
+                return;
+            }
+            if (HasAny("DUCT SHAFT", "MECH SHAFT", "RISER SHAFT", "MEP SHAFT", "SERVICE SHAFT", "PLUMBING SHAFT", "SHAFT", "منور", "صاعد", "دكت"))
+            {
+                if (!HasAny("ELEV", "LIFT", "مصعد"))
+                {
+                    sp.Kind = ArchSpaceKind.ServiceShaft;
+                    sp.CleanTitle = "MEP SHAFT";
+                    sp.OccGroupCode = "SHAFT";
+                    sp.OccLoadFactor = 0.0;
+                    return;
+                }
+            }
+            if (HasAny("ELEV", "LIFT", "HOISTWAY", "مصعد", "اسانسير", "أسانسير"))
+            {
+                sp.Kind = ArchSpaceKind.ElevatorShaft;
+                sp.CleanTitle = "ELEVATOR SHAFT";
+                sp.OccGroupCode = "SHAFT";
+                sp.OccLoadFactor = 0.0;
+                return;
+            }
+            if (HasAny("PUMP", "FIRE PUMP", "مضخات", "طلمبات"))
+            {
+                sp.Kind = ArchSpaceKind.FirePumpRoom;
+                sp.CleanTitle = "FIRE PUMP ROOM";
+                sp.OccGroupCode = "S";
+                sp.OccLoadFactor = 27.90;
+                return;
+            }
+            if (HasAny("ELEC", "TRANSFORMER", "SWITCHGEAR", "SERVER", "DATA", "IT ROOM", "UPS", "GEN", "كهرباء", "محول", "مولد", "سيرفر"))
+            {
+                sp.Kind = ArchSpaceKind.ElectricalRoom;
+                sp.CleanTitle = "ELECTRICAL ROOM";
+                sp.OccGroupCode = "S";
+                sp.OccLoadFactor = 27.90;
+                return;
+            }
+            if (HasAny("MECH", "AHU", "BOILER", "CHILLER", "KITCHEN", "HVAC", "ميكانيكا", "مطبخ", "تكييف"))
+            {
+                sp.Kind = ArchSpaceKind.MechanicalRoom;
+                sp.CleanTitle = HasAny("KITCHEN", "مطبخ") ? "KITCHEN" : "MECH ROOM";
+                sp.OccGroupCode = HasAny("KITCHEN", "مطبخ") ? "A" : "S";
+                sp.OccLoadFactor = HasAny("KITCHEN", "مطبخ") ? 18.60 : 27.90;
+                return;
+            }
+            if (HasAny("STORE", "STORAGE", "GARBAGE", "TRASH", "WAREHOUSE", "مخزن", "مستودع", "قمامة"))
+            {
+                sp.Kind = ArchSpaceKind.StorageRoom;
+                sp.CleanTitle = "STORAGE ROOM";
+                sp.OccGroupCode = "S";
+                sp.OccLoadFactor = 27.90;
+                return;
+            }
+            if (HasAny("MOSQUE", "PRAYER", "MASJID", "مسجد", "مصلى", "مصلي"))
+            {
+                sp.Kind = ArchSpaceKind.Mosque;
+                sp.CleanTitle = "PRAYER HALL";
+                sp.OccGroupCode = "A";
+                sp.OccLoadFactor = 0.65;
+                return;
+            }
+            if (HasAny("HALL", "ASSEMBLY", "THEATER", "AUDITORIUM", "DINING", "RESTAURANT", "CAF", "قاعة", "مسرح", "مطعم"))
+            {
+                sp.Kind = ArchSpaceKind.AssemblyHall;
+                sp.CleanTitle = "ASSEMBLY HALL";
+                sp.OccGroupCode = "A";
+                sp.OccLoadFactor = HasAny("DINING", "RESTAURANT", "CAF", "مطعم") ? 1.40 : 0.65;
+                return;
+            }
+            if (HasAny("HOSPITAL", "PATIENT", "WARD", "CLINIC", "EXAM", "ICU", "ER ", "مستشفى", "عيادة", "مرضى"))
+            {
+                sp.Kind = ArchSpaceKind.Healthcare;
+                sp.CleanTitle = HasAny("CLINIC", "EXAM", "عيادة") ? "CLINIC" : "PATIENT WARD";
+                sp.OccGroupCode = "I";
+                sp.OccLoadFactor = HasAny("CLINIC", "EXAM", "عيادة") ? 9.30 : 11.10;
+                return;
+            }
+            if (HasAny("CLASS", "SCHOOL", "LAB", "فصل", "مدرسة", "معمل"))
+            {
+                sp.Kind = ArchSpaceKind.Educational;
+                sp.CleanTitle = "CLASSROOM";
+                sp.OccGroupCode = "E";
+                sp.OccLoadFactor = 1.90;
+                return;
+            }
+            if (HasAny("SHOP", "RETAIL", "MALL", "SHOWROOM", "MARKET", "محل", "معرض", "تجاري"))
+            {
+                sp.Kind = ArchSpaceKind.Mercantile;
+                sp.CleanTitle = "RETAIL AREA";
+                sp.OccGroupCode = "M";
+                sp.OccLoadFactor = 5.60;
+                return;
+            }
+            if (HasAny("PARKING", "GARAGE", "BASEMENT", "موقف", "جراج", "مواقف", "قبو"))
+            {
+                sp.Kind = ArchSpaceKind.Parking;
+                sp.CleanTitle = "PARKING ZONE";
+                sp.OccGroupCode = "S";
+                sp.OccLoadFactor = 18.60;
+                return;
+            }
+            if (HasAny("OFFICE", "ADMIN", "MEETING", "CONF", "مكتب", "إدارة", "ادارة", "اجتماعات"))
             {
                 sp.Kind = ArchSpaceKind.Office;
-                sp.CleanTitle = "OFFICE";
+                sp.CleanTitle = HasAny("MEETING", "CONF", "اجتماعات") ? "MEETING ROOM" : "OFFICE";
                 sp.OccGroupCode = "B";
                 sp.OccLoadFactor = HasAny("MEETING", "CONF", "اجتماعات") ? 1.40 : 14.00;
+                return;
             }
-            else if (HasAny("BED", "APT", "HOTEL", "SUITE", "LIVING", "شقة", "غرفة نوم", "فندق"))
+            if (HasAny("BED", "APT", "HOTEL", "SUITE", "LIVING", "شقة", "غرفة نوم", "فندق"))
             {
                 sp.Kind = ArchSpaceKind.Residential;
                 sp.CleanTitle = "RESIDENTIAL";
                 sp.OccGroupCode = "R";
                 sp.OccLoadFactor = 18.60;
+                return;
             }
-            else
+
+            // -----------------------------------------------------------------
+            // كشف هندسي ذكي عند غياب النص (السلالم بدرجاتها + الطرقة بأبوابها واستطالتها)
+            // -----------------------------------------------------------------
+            if (LooksLikeGeometricStair(sp, allSegments))
             {
-                sp.Kind = ArchSpaceKind.GenericLiveRoom;
-                string txtTitle = (sp.DetectedText ?? "").Trim();
-                if (txtTitle.Length > 20) txtTitle = txtTitle.Substring(0, 20);
-                sp.CleanTitle = string.IsNullOrWhiteSpace(txtTitle) ? "SPACE" : txtTitle.ToUpperInvariant();
+                sp.Kind = ArchSpaceKind.ExitStair;
+                sp.CleanTitle = "EXIT STAIR (AUTO)";
+                sp.OccGroupCode = "EXIT";
+                sp.OccLoadFactor = 0.0;
+                res.GeometricStairsCount++;
+                return;
+            }
+
+            if (LooksLikeGeometricCorridor(sp))
+            {
+                sp.Kind = ArchSpaceKind.Corridor;
+                sp.CleanTitle = "CORRIDOR (AUTO)";
                 sp.OccGroupCode = defaultGroup;
                 sp.OccLoadFactor = defaultFactor;
+                res.GeometricCorridorsCount++;
+                return;
             }
+
+            sp.Kind = ArchSpaceKind.GenericLiveRoom;
+            string txtTitle = (sp.DetectedText ?? "").Trim();
+            if (txtTitle.Length > 20) txtTitle = txtTitle.Substring(0, 20);
+            sp.CleanTitle = string.IsNullOrWhiteSpace(txtTitle) ? "ROOM" : txtTitle.ToUpperInvariant();
+            sp.OccGroupCode = defaultGroup;
+            sp.OccLoadFactor = defaultFactor;
+        }
+
+        /// <summary>
+        /// يكتشف السلم هندسياً عبر رصد >= 6 درجات متوازية متقاربة (تباعد 180-420مم وطول 650-2500مم) داخل حدود الفراغ
+        /// </summary>
+        private static bool LooksLikeGeometricStair(DetectedArchSpace sp, List<Seg2D> allSegments)
+        {
+            if (sp.AreaM2 < 5.0 || sp.AreaM2 > 65.0) return false;
+
+            var horzY = new List<double>();
+            var vertX = new List<double>();
+
+            foreach (var seg in allSegments)
+            {
+                if (seg.Length < 650.0 || seg.Length > 2500.0) continue;
+                Point2d mid = new Point2d((seg.A.X + seg.B.X) * 0.5, (seg.A.Y + seg.B.Y) * 0.5);
+                if (mid.X < sp.MinX + 50.0 || mid.X > sp.MaxX - 50.0 ||
+                    mid.Y < sp.MinY + 50.0 || mid.Y > sp.MaxY - 50.0)
+                    continue;
+                if (!SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(mid, sp.Polygon))
+                    continue;
+
+                if (Math.Abs(seg.A.Y - seg.B.Y) < 35.0) horzY.Add(mid.Y);
+                else if (Math.Abs(seg.A.X - seg.B.X) < 35.0) vertX.Add(mid.X);
+            }
+
+            return CountRegularTreadRun(horzY) >= 6 || CountRegularTreadRun(vertX) >= 6;
+        }
+
+        private static int CountRegularTreadRun(List<double> coords)
+        {
+            if (coords.Count < 6) return 0;
+            coords.Sort();
+            int run = 1, best = 1;
+            double last = coords[0];
+            for (int i = 1; i < coords.Count; i++)
+            {
+                double gap = coords[i] - last;
+                if (gap < 40.0) continue; // نفس الدرجة مكررة
+                if (gap >= 180.0 && gap <= 420.0)
+                {
+                    run++;
+                    if (run > best) best = run;
+                }
+                else
+                {
+                    run = 1;
+                }
+                last = coords[i];
+            }
+            return best;
+        }
+
+        /// <summary>
+        /// يكتشف الطرقة/الممر هندسياً عبر عدد الأبواب المفتوحة عليها (>= 3 أبواب) + نسبة الأبعاد أو عرض الممر المتوسط
+        /// </summary>
+        private static bool LooksLikeGeometricCorridor(DetectedArchSpace sp)
+        {
+            double bwM = (sp.MaxX - sp.MinX) / 1000.0;
+            double bhM = (sp.MaxY - sp.MinY) / 1000.0;
+            double minSide = Math.Max(0.4, Math.Min(bwM, bhM));
+            double maxSide = Math.Max(bwM, bhM);
+            double aspect = maxSide / minSide;
+
+            // حساب محيط المضلع ومتوسط العرض الهيدروليكي (2 * Area / Perimeter) للممرات بشكل L أو T
+            double perimM = 0.0;
+            for (int i = 0; i < sp.Polygon.Count; i++)
+                perimM += sp.Polygon[i].GetDistanceTo(sp.Polygon[(i + 1) % sp.Polygon.Count]) / 1000.0;
+            double avgWidthM = perimM > 1.0 ? (2.0 * sp.AreaM2 / perimM) : minSide;
+
+            int doors = sp.ConnectedDoors.Count;
+            if (doors >= 4) return true;
+            if (doors >= 3 && (aspect >= 2.1 || avgWidthM <= 4.0)) return true;
+            if (doors >= 2 && aspect >= 3.2 && minSide >= 1.0 && minSide <= 3.8) return true;
+            return false;
+        }
+
+        private static bool TryExtractDoorBlockSeal(
+            BlockReference blk, Matrix3d parentXform, out Point2d sealA, out Point2d sealB, out double widthMm)
+        {
+            sealA = Point2d.Origin;
+            sealB = Point2d.Origin;
+            widthMm = 950.0;
+            try
+            {
+                Extents3d ext = blk.GeometricExtents;
+                Point3d pMin = ext.MinPoint.TransformBy(parentXform);
+                Point3d pMax = ext.MaxPoint.TransformBy(parentXform);
+                double dx = Math.Abs(pMax.X - pMin.X);
+                double dy = Math.Abs(pMax.Y - pMin.Y);
+                double maxDim = Math.Max(dx, dy);
+                if (maxDim < 450.0 || maxDim > 2600.0) return false;
+
+                widthMm = Math.Min(1400.0, maxDim);
+                double cx = (pMin.X + pMax.X) * 0.5;
+                double cy = (pMin.Y + pMax.Y) * 0.5;
+                double rot = blk.Rotation;
+                Vector2d dir = new Vector2d(Math.Cos(rot), Math.Sin(rot));
+                double half = (widthMm * 0.5) + 140.0;
+                sealA = new Point2d(cx - dir.X * half, cy - dir.Y * half);
+                sealB = new Point2d(cx + dir.X * half, cy + dir.Y * half);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static string GetEffectiveBlockName(Transaction tr, BlockReference blk)
+        {
+            try
+            {
+                if (blk.IsDynamicBlock && !blk.DynamicBlockTableRecord.IsNull)
+                {
+                    if (tr.GetObject(blk.DynamicBlockTableRecord, OpenMode.ForRead) is BlockTableRecord btr)
+                        return btr.Name ?? blk.Name ?? "";
+                }
+            }
+            catch { }
+            return blk.Name ?? "";
+        }
+
+        private static void UpdatePlanBounds(ArchPlanScanResult res, double x1, double y1, double x2, double y2)
+        {
+            if (x1 < res.PlanMinX) res.PlanMinX = x1;
+            if (y1 < res.PlanMinY) res.PlanMinY = y1;
+            if (x2 > res.PlanMaxX) res.PlanMaxX = x2;
+            if (y2 > res.PlanMaxY) res.PlanMaxY = y2;
         }
 
         private static bool IsMepGeneratedLayer(string upperLayer)
         {
             foreach (string p in IgnoredMepPrefixes)
-            {
-                if (upperLayer.StartsWith(p, StringComparison.OrdinalIgnoreCase))
-                    return true;
-            }
+                if (upperLayer.StartsWith(p, StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+
+        private static bool IsIgnoredNonWallLayer(string upperName)
+        {
+            foreach (string k in IgnoredNonWallKeywords)
+                if (upperName.Contains(k.ToUpperInvariant())) return true;
             return false;
         }
 
@@ -434,7 +1569,41 @@ namespace HvacDuctPlugin
 
         private static bool LooksLikeWallLayer(string upperLayer)
         {
-            return upperLayer.Contains("WALL") || upperLayer.Contains("PART") || upperLayer.Contains("جدار") || upperLayer.Contains("حوائط");
+            return upperLayer.Contains("WALL") || upperLayer.Contains("PART") ||
+                   upperLayer.Contains("جدار") || upperLayer.Contains("حوائط") || upperLayer.Contains("حائط");
+        }
+
+        private static bool LooksLikeColumnLayer(string upperLayer)
+        {
+            return upperLayer.Contains("COL") || upperLayer.Contains("PILLAR") ||
+                   upperLayer.Contains("STRUCT") || upperLayer.Contains("STR-") ||
+                   upperLayer.Contains("عمود") || upperLayer.Contains("اعمدة") || upperLayer.Contains("أعمدة");
+        }
+
+        private static void AddColumnIfUnique(
+            List<DetectedArchColumn> cols,
+            ObjectId oid,
+            double minX, double minY, double maxX, double maxY,
+            string layerName,
+            List<Point2d> customPoly = null)
+        {
+            Point3d ctr = new Point3d((minX + maxX) * 0.5, (minY + maxY) * 0.5, 0.0);
+            if (cols.Any(c => c.Center.DistanceTo(ctr) < 200.0)) return;
+            var poly = customPoly ?? new List<Point2d>
+            {
+                new Point2d(minX, minY), new Point2d(maxX, minY),
+                new Point2d(maxX, maxY), new Point2d(minX, maxY)
+            };
+            cols.Add(new DetectedArchColumn
+            {
+                ObjectId = oid,
+                Polygon = poly,
+                Center = ctr,
+                MinX = minX, MinY = minY, MaxX = maxX, MaxY = maxY,
+                WidthMm = maxX - minX,
+                HeightMm = maxY - minY,
+                LayerName = layerName
+            });
         }
 
         private static string CleanMText(string raw)
@@ -445,5 +1614,747 @@ namespace HvacDuctPlugin
             s = s.Replace("{", "").Replace("}", "");
             return Regex.Replace(s, @"\s+", " ").Trim();
         }
+
+        public static void EnsureScanLayersExist(Database db)
+        {
+            using (Transaction tr = db.TransactionManager.StartTransaction())
+            {
+                LayerTable lt = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
+                CreateLayer(tr, lt, ScanRoomLayer, 4);      // سماوي للغرف
+                CreateLayer(tr, lt, ScanCorridorLayer, 3);  // أخضر للطرقة
+                CreateLayer(tr, lt, ScanStairLayer, 2);     // أصفر للسلالم
+                CreateLayer(tr, lt, ScanDoorLayer, 1);      // أحمر للأبواب
+                CreateLayer(tr, lt, ScanTagLayer, 7);       // أبيض للأسماء
+                tr.Commit();
+            }
+        }
+
+        private static void CreateLayer(Transaction tr, LayerTable lt, string name, short colorIdx)
+        {
+            if (lt.Has(name)) return;
+            lt.UpgradeOpen();
+            var ltr = new LayerTableRecord
+            {
+                Name = name,
+                Color = AcadColor.FromColorIndex(ColorMethod.ByAci, colorIdx)
+            };
+            lt.Add(ltr);
+            tr.AddNewlyCreatedDBObject(ltr, true);
+        }
+
+        /// <summary>
+        /// يرسم حدود الغرف والطرقة والسلالم المكتشفة كـ Closed Polylines نظيفة + دوائر الأبواب لإعادة استخدامها أو مراجعتها
+        /// </summary>
+        public static void DrawDetectedBoundariesOnDrawing(
+            Database db,
+            ArchPlanScanResult scan,
+            bool drawRooms,
+            bool drawCorridors,
+            bool drawStairs,
+            bool drawDoors)
+        {
+            EnsureScanLayersExist(db);
+
+            using (Transaction tr = db.TransactionManager.StartTransaction())
+            {
+                BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
+                int idx = 1;
+
+                foreach (var sp in scan.AllSpaces)
+                {
+                    bool isStair = sp.Kind == ArchSpaceKind.ExitStair;
+                    bool isCorr = sp.Kind == ArchSpaceKind.Corridor;
+
+                    if (isStair && !drawStairs) continue;
+                    if (isCorr && !drawCorridors) continue;
+                    if (!isStair && !isCorr && !drawRooms) continue;
+                    if (sp.Polygon.Count < 3) continue;
+
+                    string lyr = isStair ? ScanStairLayer : (isCorr ? ScanCorridorLayer : ScanRoomLayer);
+                    short col = isStair ? (short)2 : (isCorr ? (short)3 : (short)4);
+
+                    var pl = new DbPolyline(sp.Polygon.Count);
+                    for (int i = 0; i < sp.Polygon.Count; i++)
+                        pl.AddVertexAt(i, sp.Polygon[i], 0.0, 24.0, 24.0);
+                    pl.Closed = true;
+                    pl.Layer = lyr;
+                    pl.ColorIndex = col;
+                    space.AppendEntity(pl);
+                    tr.AddNewlyCreatedDBObject(pl, true);
+
+                    var mt = new MText
+                    {
+                        Layer = ScanTagLayer,
+                        Location = sp.Centroid,
+                        TextHeight = 110.0,
+                        Attachment = AttachmentPoint.MiddleCenter,
+                        ColorIndex = col,
+                        Contents = $"{sp.CleanTitle} #{idx:00}\\P{sp.AreaM2:0.0} m² | {sp.ConnectedDoors.Count} Door(s)"
+                    };
+                    space.AppendEntity(mt);
+                    tr.AddNewlyCreatedDBObject(mt, true);
+                    idx++;
+                }
+
+                if (drawDoors)
+                {
+                    int dNo = 1;
+                    foreach (var door in scan.Doors)
+                    {
+                        var c = new Circle(door.Position, Vector3d.ZAxis, 165.0)
+                        {
+                            Layer = ScanDoorLayer,
+                            ColorIndex = 1
+                        };
+                        space.AppendEntity(c);
+                        tr.AddNewlyCreatedDBObject(c, true);
+
+                        var lbl = new MText
+                        {
+                            Layer = ScanTagLayer,
+                            Location = door.Position + new Vector3d(0, 200.0, 0),
+                            TextHeight = 78.0,
+                            Attachment = AttachmentPoint.BottomCenter,
+                            ColorIndex = 1,
+                            Contents = $"D-{dNo:00}"
+                        };
+                        space.AppendEntity(lbl);
+                        tr.AddNewlyCreatedDBObject(lbl, true);
+                        dNo++;
+                    }
+                }
+
+                tr.Commit();
+            }
+        }
     }
-}
+
+    /// <summary>
+    /// نافذة معاينة نتائج المسح الذكي للمخطط المعماري (يدعم الخطوط المفككة وملفات DXF المستوردة)
+    /// </summary>
+    public class ArchPlanScanPreviewDialog : Window
+    {
+        private readonly CheckBox _chkRooms;
+        private readonly CheckBox _chkCorridors;
+        private readonly CheckBox _chkStairs;
+        private readonly CheckBox _chkDoors;
+
+        public bool DrawRooms { get; private set; }
+        public bool DrawCorridors { get; private set; }
+        public bool DrawStairs { get; private set; }
+        public bool DrawDoors { get; private set; }
+
+        public ArchPlanScanPreviewDialog(ArchPlanScanResult scan)
+        {
+            Title = "Smart Arch Plan Scanner — Rooms, Corridors, Stairs & Doors (v8.5)";
+            Width = 560;
+            SizeToContent = SizeToContent.Height;
+            WindowStartupLocation = WindowStartupLocation.CenterScreen;
+            ResizeMode = ResizeMode.NoResize;
+            Background = new WpfSolidColorBrush(WpfColor.FromRgb(24, 28, 34));
+            Foreground = WpfBrushes.White;
+
+            var dock = new DockPanel { LastChildFill = true };
+
+            var btnBorder = new Border
+            {
+                Background = new WpfSolidColorBrush(WpfColor.FromRgb(18, 22, 28)),
+                BorderBrush = new WpfSolidColorBrush(WpfColor.FromRgb(65, 75, 90)),
+                BorderThickness = new Thickness(0, 1, 0, 0),
+                Padding = new Thickness(16, 10, 16, 10)
+            };
+            DockPanel.SetDock(btnBorder, Dock.Bottom);
+
+            var btnRow = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Right
+            };
+
+            var btnDraw = new Button
+            {
+                Content = "Generate Closed Polylines & Door Markers (رسم الحدود)",
+                Width = 335,
+                Height = 36,
+                Margin = new Thickness(0, 0, 10, 0),
+                Background = new WpfSolidColorBrush(WpfColor.FromRgb(35, 160, 95)),
+                Foreground = WpfBrushes.White,
+                FontWeight = FontWeights.Bold,
+                BorderThickness = new Thickness(0),
+                IsDefault = true
+            };
+            btnDraw.Click += (s, e) =>
+            {
+                DrawRooms = _chkRooms.IsChecked == true;
+                DrawCorridors = _chkCorridors.IsChecked == true;
+                DrawStairs = _chkStairs.IsChecked == true;
+                DrawDoors = _chkDoors.IsChecked == true;
+                DialogResult = true;
+                Close();
+            };
+
+            var btnCancel = new Button
+            {
+                Content = "Cancel",
+                Width = 85,
+                Height = 36,
+                Background = new WpfSolidColorBrush(WpfColor.FromRgb(75, 82, 94)),
+                Foreground = WpfBrushes.White,
+                BorderThickness = new Thickness(0),
+                IsCancel = true
+            };
+            btnCancel.Click += (s, e) => { DialogResult = false; Close(); };
+
+            btnRow.Children.Add(btnDraw);
+            btnRow.Children.Add(btnCancel);
+            btnBorder.Child = btnRow;
+            dock.Children.Add(btnBorder);
+
+            var root = new StackPanel { Margin = new Thickness(16, 14, 16, 12) };
+            root.Children.Add(new TextBlock
+            {
+                Text = "Architectural Plan Auto-Detection Report (نتائج الفحص التلقائي)",
+                FontSize = 15.5,
+                FontWeight = FontWeights.Bold,
+                Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(115, 225, 255)),
+                Margin = new Thickness(0, 0, 0, 8)
+            });
+
+            string modeTxt = scan.ExtractedFromLooseLines
+                ? "Loose / Exploded Lines Mode (تم استخراج الغرف من خطوط مفككة تلقائياً!)"
+                : "Existing Closed Polylines Mode (بولي لاين مغلقة جاهزة)";
+
+            var box = new Border
+            {
+                Background = new WpfSolidColorBrush(WpfColor.FromRgb(34, 41, 52)),
+                BorderBrush = new WpfSolidColorBrush(WpfColor.FromRgb(65, 125, 165)),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(12, 9, 12, 9),
+                Margin = new Thickness(0, 0, 0, 10)
+            };
+            box.Child = new TextBlock
+            {
+                FontSize = 12.2,
+                Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(220, 235, 250)),
+                TextWrapping = TextWrapping.Wrap,
+                LineHeight = 19,
+                Text =
+                    $"• Detection Engine: {modeTxt}\n" +
+                    $"• Total Detected Spaces: {scan.AllSpaces.Count}  (Rooms: {scan.AllSpaces.Count - scan.Corridors.Count - scan.Stairs.Count})\n" +
+                    $"• Corridors Detected (الطرقة): {scan.Corridors.Count}  (Geometric: {scan.GeometricCorridorsCount})\n" +
+                    $"• Escape Stairs Detected (السلالم): {scan.Stairs.Count}  (Geometric Treads: {scan.GeometricStairsCount})\n" +
+                    $"• Doors Detected (الأبواب): {scan.Doors.Count}  (Exploded Arc+Line Doors: {scan.GeometricDoorsCount})"
+            };
+            root.Children.Add(box);
+
+            _chkRooms = MakeChk("Draw Room Boundaries on layer ARCH-SCAN-ROOM (Cyan)", true);
+            _chkCorridors = MakeChk("Draw Corridor Boundaries on layer ARCH-SCAN-CORR (Green)", true);
+            _chkStairs = MakeChk("Draw Stair Enclosures on layer ARCH-SCAN-STAIR (Yellow)", true);
+            _chkDoors = MakeChk("Draw Door Location Circles on layer ARCH-SCAN-DOOR (Red)", true);
+
+            root.Children.Add(_chkRooms);
+            root.Children.Add(_chkCorridors);
+            root.Children.Add(_chkStairs);
+            root.Children.Add(_chkDoors);
+
+            dock.Children.Add(root);
+            Content = dock;
+        }
+
+        private CheckBox MakeChk(string txt, bool chk) => new CheckBox
+        {
+            Content = txt, IsChecked = chk, Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(225, 232, 240)),
+            FontSize = 12, Margin = new Thickness(0, 3, 0, 3)
+        };
+    }
+
+    public class ArchPlanScannerCommands
+    {
+        [CommandMethod("SCAN_ARCH_PLAN")]
+        public void ScanLooseArchitecturalPlan()
+        {
+            if (!LicenseGuard.EnsureAuthorized()) return;
+            Document doc = AcadApp.DocumentManager.MdiActiveDocument;
+            Database db = doc.Database;
+            Editor ed = doc.Editor;
+
+            var pko = new PromptKeywordOptions("\nScan entire drawing or select floor area (supports loose lines without polylines)? [All/Select] <All>: ");
+            pko.Keywords.Add("All");
+            pko.Keywords.Add("Select");
+            pko.Keywords.Default = "All";
+            pko.AllowNone = true;
+
+            PromptResult pkr = ed.GetKeywords(pko);
+            if (pkr.Status == PromptStatus.Cancel) return;
+
+            IEnumerable<ObjectId> targetIds = null;
+            if (pkr.Status == PromptStatus.OK && pkr.StringResult == "Select")
+            {
+                PromptSelectionResult psr = ed.GetSelection();
+                if (psr.Status != PromptStatus.OK || psr.Value.Count == 0) return;
+                targetIds = psr.Value.GetObjectIds();
+            }
+
+            ed.WriteMessage("\n[Arch Scanner] Analyzing walls, exploded door arcs, corridors, stairs & rooms...");
+            ArchPlanScanResult scan = ArchPlanScanner.Scan(db, targetIds, "B", 14.0);
+
+            if (scan.AllSpaces.Count == 0)
+            {
+                ed.WriteMessage("\n[Arch Scanner] No enclosed rooms found. Check that walls form enclosed boundaries and units are in mm.");
+                return;
+            }
+
+            var dlg = new ArchPlanScanPreviewDialog(scan);
+            if (AcadApp.ShowModalWindow(dlg) != true) return;
+
+            ArchPlanScanner.DrawDetectedBoundariesOnDrawing(
+                db, scan, dlg.DrawRooms, dlg.DrawCorridors, dlg.DrawStairs, dlg.DrawDoors);
+
+            ed.WriteMessage(
+                $"\n[Arch Scanner] Complete! Generated boundaries for {scan.AllSpaces.Count} spaces " +
+                $"({scan.Corridors.Count} corridor(s), {scan.Stairs.Count} stair(s), {scan.Doors.Count} door(s)).");
+        }
+    }
+
+    // =========================================================================
+    // محمّل مخططات DXF أو اللوحة الحالية (مع توحيد تلقائي للوحدات إلى الملليمتر)
+    // =========================================================================
+    public static class ArchPlanDxfLoader
+    {
+        public static ArchPlanScanResult PromptAndScanPlan(
+            Database db,
+            Editor ed,
+            string disciplineTitle,
+            out string sourceLabel)
+        {
+            sourceLabel = "Current Drawing";
+
+            var pko = new PromptKeywordOptions(
+                $"\n[{disciplineTitle}] Choose Architectural Plan Source [CurrentAll/SelectArea/ImportDXF] <CurrentAll>: ");
+            pko.Keywords.Add("CurrentAll");
+            pko.Keywords.Add("SelectArea");
+            pko.Keywords.Add("ImportDXF");
+            pko.Keywords.Default = "CurrentAll";
+            pko.AllowNone = true;
+
+            PromptResult pkr = ed.GetKeywords(pko);
+            if (pkr.Status == PromptStatus.Cancel)
+                return null;
+
+            string choice = pkr.Status == PromptStatus.OK ? pkr.StringResult : "CurrentAll";
+
+            if (choice == "SelectArea")
+            {
+                PromptSelectionResult psr = ed.GetSelection();
+                if (psr.Status != PromptStatus.OK || psr.Value.Count == 0)
+                    return null;
+                sourceLabel = $"Selected Area ({psr.Value.Count} entities)";
+                ed.WriteMessage($"\n[{disciplineTitle}] Scanning selected architectural geometry...");
+                return ArchPlanScanner.Scan(db, psr.Value.GetObjectIds(), "B", 14.0);
+            }
+
+            if (choice == "ImportDXF")
+            {
+                var ofd = new Microsoft.Win32.OpenFileDialog
+                {
+                    Title = $"{disciplineTitle} — Select Architectural DXF File",
+                    Filter = "AutoCAD DXF Files (*.dxf)|*.dxf|All Files (*.*)|*.*",
+                    CheckFileExists = true
+                };
+                if (ofd.ShowDialog() != true || string.IsNullOrWhiteSpace(ofd.FileName))
+                    return null;
+
+                string dxfPath = ofd.FileName;
+                sourceLabel = System.IO.Path.GetFileName(dxfPath);
+                ed.WriteMessage($"\n[{disciplineTitle}] Importing DXF '{sourceLabel}' into drawing and scanning...");
+
+                var importedIds = ImportDxfIntoCurrentSpace(db, ed, dxfPath);
+                if (importedIds.Count == 0)
+                {
+                    ed.WriteMessage("\n[DXF Import] Could not import entities from DXF file.");
+                    return null;
+                }
+
+                return ArchPlanScanner.Scan(db, importedIds, "B", 14.0);
+            }
+
+            ed.WriteMessage($"\n[{disciplineTitle}] Scanning entire current drawing (walls, doors, rooms, corridors, stairs, shafts & columns)...");
+            return ArchPlanScanner.Scan(db, null, "B", 14.0);
+        }
+
+        private static List<ObjectId> ImportDxfIntoCurrentSpace(Database destDb, Editor ed, string dxfPath)
+        {
+            var insertedIds = new List<ObjectId>();
+            string logPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "mep_dxf_import.log");
+
+            try
+            {
+                using (var srcDb = new Database(false, true))
+                {
+                    srcDb.DxfIn(dxfPath, logPath);
+
+                    // تحديد معامل التحويل التلقائي إلى الملليمتر إذا كان ملف الـ DXF مرسوماً بالمتر أو السنتيمتر
+                    double scaleToMm = 1.0;
+                    if (srcDb.Insunits == UnitsValue.Meters) scaleToMm = 1000.0;
+                    else if (srcDb.Insunits == UnitsValue.Centimeters) scaleToMm = 10.0;
+                    else if (srcDb.Insunits == UnitsValue.Inches) scaleToMm = 25.4;
+                    else if (srcDb.Insunits == UnitsValue.Feet) scaleToMm = 304.8;
+                    else
+                    {
+                        try
+                        {
+                            srcDb.UpdateExt(true);
+                            double span = Math.Max(srcDb.Extmax.X - srcDb.Extmin.X, srcDb.Extmax.Y - srcDb.Extmin.Y);
+                            if (span > 3.0 && span < 220.0) scaleToMm = 1000.0;
+                            else if (span >= 220.0 && span < 1200.0) scaleToMm = 10.0;
+                        }
+                        catch { }
+                    }
+
+                    string blkName = "ARCH_DXF_" + DateTime.Now.ToString("HHmmss");
+                    ObjectId blkDefId = destDb.Insert(blkName, srcDb, preserveSourceDatabase: true);
+
+                    using (Transaction tr = destDb.TransactionManager.StartTransaction())
+                    {
+                        BlockTableRecord space = (BlockTableRecord)tr.GetObject(destDb.CurrentSpaceId, OpenMode.ForWrite);
+                        var br = new BlockReference(Point3d.Origin, blkDefId)
+                        {
+                            ScaleFactors = new Scale3d(scaleToMm, scaleToMm, scaleToMm)
+                        };
+                        space.AppendEntity(br);
+                        tr.AddNewlyCreatedDBObject(br, true);
+                        insertedIds.Add(br.ObjectId);
+                        tr.Commit();
+                    }
+
+                    ed.WriteMessage($"\n[DXF Import] Imported '{System.IO.Path.GetFileName(dxfPath)}' (Auto Scale = x{scaleToMm:0.##} -> mm).");
+                }
+            }
+            catch (System.Exception ex)
+            {
+                ed.WriteMessage($"\n[DXF Import Error] {ex.Message}");
+            }
+
+            return insertedIds;
+        }
+    }
+
+    // =========================================================================
+    // محرك توجيه المسارات المتعامدة مع تفادي الأعمدة والسلالم والمناور وتفضيل الطرقات
+    // =========================================================================
+    public class ObstacleAwareOrthogonalRouter
+    {
+        private struct Node
+        {
+            public double Cost;
+            public int R;
+            public int C;
+        }
+
+        private class MinHeap
+        {
+            private readonly List<Node> _a = new List<Node>();
+            public int Count => _a.Count;
+
+            public void Push(double cost, int r, int c)
+            {
+                _a.Add(new Node { Cost = cost, R = r, C = c });
+                int i = _a.Count - 1;
+                while (i > 0)
+                {
+                    int p = (i - 1) >> 1;
+                    if (_a[p].Cost <= _a[i].Cost) break;
+                    var t = _a[p]; _a[p] = _a[i]; _a[i] = t;
+                    i = p;
+                }
+            }
+
+            public Node Pop()
+            {
+                var top = _a[0];
+                int last = _a.Count - 1;
+                _a[0] = _a[last];
+                _a.RemoveAt(last);
+                int i = 0;
+                while (true)
+                {
+                    int l = (i << 1) + 1, r = l + 1, s = i;
+                    if (l < _a.Count && _a[l].Cost < _a[s].Cost) s = l;
+                    if (r < _a.Count && _a[r].Cost < _a[s].Cost) s = r;
+                    if (s == i) break;
+                    var t = _a[i]; _a[i] = _a[s]; _a[s] = t;
+                    i = s;
+                }
+                return top;
+            }
+        }
+
+        private readonly double _minX, _minY, _dx, _dy;
+        private readonly int _nx, _ny;
+        private readonly byte[,] _blocked;     // 1 = عمود أو سلم أو منور (ممنوع المرور)
+        private readonly double[,] _weight;    // 0.65 داخل الطرقة (أفضلية)، 1.0 داخل الغرف
+        private readonly Point3d[,] _centers;
+        private readonly List<DetectedArchColumn> _columns;
+        private readonly List<DetectedArchSpace> _stairs;
+
+        public ObstacleAwareOrthogonalRouter(ArchPlanScanResult scan, double columnClearanceMm = 180.0)
+        {
+            _columns = scan.Columns ?? new List<DetectedArchColumn>();
+            _stairs = scan.Stairs ?? new List<DetectedArchSpace>();
+
+            double pad = 800.0;
+            _minX = scan.PlanMinX - pad;
+            _minY = scan.PlanMinY - pad;
+            double w = Math.Max(2000.0, (scan.PlanMaxX - scan.PlanMinX) + 2.0 * pad);
+            double h = Math.Max(2000.0, (scan.PlanMaxY - scan.PlanMinY) + 2.0 * pad);
+
+            double step = Math.Max(220.0, Math.Max(w, h) / 62.0);
+            _nx = Math.Max(12, Math.Min(76, (int)Math.Ceiling(w / step)));
+            _ny = Math.Max(12, Math.Min(76, (int)Math.Ceiling(h / step)));
+            _dx = w / _nx;
+            _dy = h / _ny;
+
+            _blocked = new byte[_ny, _nx];
+            _weight = new double[_ny, _nx];
+            _centers = new Point3d[_ny, _nx];
+
+            for (int r = 0; r < _ny; r++)
+            {
+                for (int c = 0; c < _nx; c++)
+                {
+                    double cx = _minX + (c + 0.5) * _dx;
+                    double cy = _minY + (r + 0.5) * _dy;
+                    _centers[r, c] = new Point3d(cx, cy, 0.0);
+                    Point2d p2 = new Point2d(cx, cy);
+
+                    bool isBlocked = false;
+                    foreach (var col in _columns)
+                    {
+                        if (cx >= col.MinX - columnClearanceMm && cx <= col.MaxX + columnClearanceMm &&
+                            cy >= col.MinY - columnClearanceMm && cy <= col.MaxY + columnClearanceMm)
+                        {
+                            isBlocked = true;
+                            break;
+                        }
+                    }
+
+                    if (!isBlocked)
+                    {
+                        foreach (var st in _stairs)
+                        {
+                            if (cx >= st.MinX && cx <= st.MaxX && cy >= st.MinY && cy <= st.MaxY &&
+                                SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(p2, st.Polygon) &&
+                                SprinklerPolygonCalculator.DistanceToEdgesMm(p2, st.Polygon) > 120.0)
+                            {
+                                isBlocked = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (!isBlocked && scan.Shafts != null)
+                    {
+                        foreach (var sh in scan.Shafts)
+                        {
+                            if (cx >= sh.MinX && cx <= sh.MaxX && cy >= sh.MinY && cy <= sh.MaxY &&
+                                SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(p2, sh.Polygon) &&
+                                SprinklerPolygonCalculator.DistanceToEdgesMm(p2, sh.Polygon) > 120.0)
+                            {
+                                isBlocked = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    _blocked[r, c] = isBlocked ? (byte)1 : (byte)0;
+
+                    bool inCorr = false;
+                    if (!isBlocked && scan.Corridors != null)
+                    {
+                        foreach (var corr in scan.Corridors)
+                        {
+                            if (cx >= corr.MinX && cx <= corr.MaxX && cy >= corr.MinY && cy <= corr.MaxY &&
+                                SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(p2, corr.Polygon))
+                            {
+                                inCorr = true;
+                                break;
+                            }
+                        }
+                    }
+                    _weight[r, c] = inCorr ? 0.62 : 1.0;
+                }
+            }
+        }
+
+        /// <summary>
+        /// يزيح أي جهاز (رشاش / ديفيوزر / حساس) يقع فوق عمود إنشائي بأقصر مسافة آمنة (>= clearanceMm)
+        /// </summary>
+        public Point2d NudgePointAwayFromColumns(Point2d pt, List<Point2d> roomPoly, double clearanceMm = 380.0)
+        {
+            foreach (var col in _columns)
+            {
+                if (pt.X >= col.MinX - clearanceMm && pt.X <= col.MaxX + clearanceMm &&
+                    pt.Y >= col.MinY - clearanceMm && pt.Y <= col.MaxY + clearanceMm)
+                {
+                    Point2d[] cands =
+                    {
+                        new Point2d(col.MaxX + clearanceMm + 50.0, pt.Y),
+                        new Point2d(col.MinX - clearanceMm - 50.0, pt.Y),
+                        new Point2d(pt.X, col.MaxY + clearanceMm + 50.0),
+                        new Point2d(pt.X, col.MinY - clearanceMm - 50.0)
+                    };
+                    Point2d best = pt;
+                    double bestD = double.MaxValue;
+                    foreach (var cand in cands)
+                    {
+                        if (roomPoly != null && !SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(cand, roomPoly))
+                            continue;
+                        double d = pt.GetDistanceTo(cand);
+                        if (d < bestD) { bestD = d; best = cand; }
+                    }
+                    return best;
+                }
+            }
+            return pt;
+        }
+
+        public List<Point3d> Route(Point3d startPt, Point3d endPt)
+        {
+            if (startPt.DistanceTo(endPt) < 120.0)
+                return new List<Point3d> { startPt, endPt };
+
+            var sCell = NearestFreeCell(startPt);
+            var eCell = NearestFreeCell(endPt);
+            if (sCell.R < 0 || eCell.R < 0)
+                return DirectOrthogonal(startPt, endPt);
+
+            var dist = new double[_ny, _nx];
+            var pR = new int[_ny, _nx];
+            var pC = new int[_ny, _nx];
+            for (int r = 0; r < _ny; r++)
+                for (int c = 0; c < _nx; c++)
+                { dist[r, c] = double.MaxValue; pR[r, c] = -1; pC[r, c] = -1; }
+
+            var heap = new MinHeap();
+            dist[sCell.R, sCell.C] = 0.0;
+            heap.Push(0.0, sCell.R, sCell.C);
+
+            int[] drs = { -1, 1, 0, 0 };
+            int[] dcs = { 0, 0, -1, 1 };
+            double[] stepLens = { _dy, _dy, _dx, _dx };
+
+            while (heap.Count > 0)
+            {
+                var cur = heap.Pop();
+                if (cur.R == eCell.R && cur.C == eCell.C) break;
+                if (cur.Cost > dist[cur.R, cur.C] + 1e-4) continue;
+
+                for (int m = 0; m < 4; m++)
+                {
+                    int nr = cur.R + drs[m], nc = cur.C + dcs[m];
+                    if (nr < 0 || nr >= _ny || nc < 0 || nc >= _nx) continue;
+                    if (_blocked[nr, nc] != 0 && !(nr == eCell.R && nc == eCell.C)) continue;
+
+                    // عقوبة بسيطة للانعطاف حتى تكون المسارات مستقيمة وبأقل عدد من الكيعان
+                    double turnPenalty = 0.0;
+                    int pr = pR[cur.R, cur.C], pc = pC[cur.R, cur.C];
+                    if (pr >= 0 && ((cur.R - pr) != drs[m] || (cur.C - pc) != dcs[m]))
+                        turnPenalty = 140.0;
+
+                    double nd = cur.Cost + stepLens[m] * _weight[nr, nc] + turnPenalty;
+                    if (nd < dist[nr, nc])
+                    {
+                        dist[nr, nc] = nd;
+                        pR[nr, nc] = cur.R;
+                        pC[nr, nc] = cur.C;
+                        heap.Push(nd, nr, nc);
+                    }
+                }
+            }
+
+            if (dist[eCell.R, eCell.C] > 1e20)
+                return DirectOrthogonal(startPt, endPt);
+
+            var rev = new List<Point3d>();
+            int cr = eCell.R, cc = eCell.C;
+            int guard = _nx * _ny + 10;
+            while (cr >= 0 && cc >= 0 && guard-- > 0)
+            {
+                rev.Add(_centers[cr, cc]);
+                int nr = pR[cr, cc], nc = pC[cr, cc];
+                cr = nr; cc = nc;
+            }
+            rev.Reverse();
+
+            var full = new List<Point3d> { startPt };
+            foreach (var p in rev)
+            {
+                Point3d prev = full[full.Count - 1];
+                if (Math.Abs(p.X - prev.X) > 20.0 && Math.Abs(p.Y - prev.Y) > 20.0)
+                    full.Add(new Point3d(p.X, prev.Y, 0.0));
+                full.Add(p);
+            }
+            Point3d last = full[full.Count - 1];
+            if (Math.Abs(endPt.X - last.X) > 20.0 && Math.Abs(endPt.Y - last.Y) > 20.0)
+                full.Add(new Point3d(endPt.X, last.Y, 0.0));
+            full.Add(endPt);
+
+            return SimplifyOrthogonal(full);
+        }
+
+        private (int R, int C) NearestFreeCell(Point3d pt)
+        {
+            int c0 = Math.Max(0, Math.Min(_nx - 1, (int)((pt.X - _minX) / _dx)));
+            int r0 = Math.Max(0, Math.Min(_ny - 1, (int)((pt.Y - _minY) / _dy)));
+            if (_blocked[r0, c0] == 0) return (r0, c0);
+
+            int bestR = -1, bestC = -1;
+            double bestD = double.MaxValue;
+            for (int r = Math.Max(0, r0 - 6); r <= Math.Min(_ny - 1, r0 + 6); r++)
+            {
+                for (int c = Math.Max(0, c0 - 6); c <= Math.Min(_nx - 1, c0 + 6); c++)
+                {
+                    if (_blocked[r, c] != 0) continue;
+                    double d = _centers[r, c].DistanceTo(pt);
+                    if (d < bestD) { bestD = d; bestR = r; bestC = c; }
+                }
+            }
+            return (bestR, bestC);
+        }
+
+        private static List<Point3d> DirectOrthogonal(Point3d a, Point3d b)
+        {
+            var pts = new List<Point3d> { a };
+            if (Math.Abs(b.X - a.X) > 40.0 && Math.Abs(b.Y - a.Y) > 40.0)
+                pts.Add(new Point3d(b.X, a.Y, 0.0));
+            pts.Add(b);
+            return pts;
+        }
+
+        private static List<Point3d> SimplifyOrthogonal(List<Point3d> raw)
+        {
+            if (raw.Count <= 2) return raw;
+            var simp = new List<Point3d> { raw[0] };
+            for (int i = 1; i < raw.Count; i++)
+            {
+                Point3d p = raw[i];
+                if (p.DistanceTo(simp[simp.Count - 1]) < 25.0) continue;
+                if (simp.Count >= 2)
+                {
+                    Point3d a = simp[simp.Count - 2];
+                    Point3d b = simp[simp.Count - 1];
+                    bool colX = Math.Abs(a.X - b.X) < 25.0 && Math.Abs(b.X - p.X) < 25.0;
+                    bool colY = Math.Abs(a.Y - b.Y) < 25.0 && Math.Abs(b.Y - p.Y) < 25.0;
+                    if (colX || colY)
+                    {
+                        simp[simp.Count - 1] = p;
+                        continue;
+                    }
+                }
+                simp.Add(p);
+            }
+            return simp;
+        }
+    }
+}

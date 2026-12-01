@@ -132,10 +132,10 @@ namespace HvacDuctPlugin
                 TextWrapping = TextWrapping.Wrap,
                 LineHeight = 19,
                 Text =
-                    $"Detected Plan Summary (نتائج قراءة المخطط المعماري):\n" +
-                    $"• Closed Rooms / Zones: {scan.AllSpaces.Count}  (Live Spaces: {scan.LiveRooms.Count})\n" +
-                    $"• Escape Stairs Detected: {scan.Stairs.Count}   |   Protected Enclosures (Shaft/Elec/Pump/Mech/Lobby): {scan.ProtectedRooms.Count}\n" +
-                    $"• Architectural Doors Detected: {scan.Doors.Count}   |   Wall Entities Scanned: {scan.WallEntityCount}"
+                    $"Detected Plan Summary ({(scan.ExtractedFromLooseLines ? "Loose Lines Auto-Extracted!" : "Closed Polylines")}):\n" +
+                    $"• Detected Rooms & Zones: {scan.AllSpaces.Count}  |  Corridors (الطرقة): {scan.Corridors.Count}\n" +
+                    $"• Escape Stairs: {scan.Stairs.Count}  (Geom: {scan.GeometricStairsCount})  |  Protected Rooms: {scan.ProtectedRooms.Count}\n" +
+                    $"• Architectural Doors: {scan.Doors.Count}  (Exploded Arcs: {scan.GeometricDoorsCount})  |  Walls: {scan.WallEntityCount}"
             };
             scanBox.Child = _lblScanReport;
             root.Children.Add(scanBox);
@@ -218,7 +218,8 @@ namespace HvacDuctPlugin
     {
         [CommandMethod("AUTO_LIFE_SAFETY_PLAN")]
         public void RunAutomaticLifeSafetyPlan()
-        {
+        {
+
             if (!LicenseGuard.EnsureAuthorized()) return;
             Document doc = AcadApp.DocumentManager.MdiActiveDocument;
             Database db = doc.Database;
@@ -247,7 +248,7 @@ namespace HvacDuctPlugin
             ArchPlanScanResult scan = ArchPlanScanner.Scan(db, targetIds, "B", 14.0);
             if (scan.AllSpaces.Count == 0)
             {
-                ed.WriteMessage("\n[Auto Life Safety] No closed room Polylines (>= 1.5 m²) were found. Draw closed Polylines around rooms/stairs or ensure units are in mm.");
+                ed.WriteMessage("\n[Auto Life Safety] No enclosed rooms (>= 1.6 m²) were detected from Polylines or loose walls. Check drawing units (mm).");
                 return;
             }
 
@@ -297,23 +298,102 @@ namespace HvacDuctPlugin
                     }
                 }
 
-                // 3. مسارات الهروب X-Y التلقائية إلى أقرب سلمين (إن وجدت سلالم مكتشفة)
+                // 3. مسارات الهروب التلقائية عبر الغرف وأبوابها والطرقة إلى السلالم (Travel Distance + Common Path + Dead-End)
                 if (dlg.GenTravelPaths && scan.Stairs.Count > 0)
                 {
-                    // نختار أكبر 4 غرف حية (أو أبعد الأركان) حتى لا تزدحم اللوحة مع تغطية كل النقاط الحرجة
-                    var criticalRooms = scan.LiveRooms
-                        .Where(r => r.AreaM2 >= 8.0)
-                        .OrderByDescending(r => r.AreaM2)
-                        .Take(6)
-                        .ToList();
-
-                    int pIdx = 1;
-                    foreach (var room in criticalRooms)
+                    if (scan.Corridors.Count > 0)
                     {
-                        // نختار أبعد ركن في الغرفة عن أقرب سلم هروب (الحالة الأسوأ هندسياً!)
-                        Point3d worstPt = FindFarthestCornerFromStairs(room, scan.Stairs);
-                        DrawAutoTravelRoutes(tr, db, space, scan.OuterFloor?.Polygon ?? room.Polygon, scan.Stairs, worstPt, $"P-{pIdx:00}", maxTravelM);
-                        pIdx++;
+                        var roomInfos = new List<EgressRoomDoorInfo>();
+                        int rn = 1;
+                        foreach (var rm in scan.LiveRooms.Where(x => x.Kind != ArchSpaceKind.Corridor && x.AreaM2 >= 4.0))
+                        {
+                            Point3d rDoor = rm.ConnectedDoors.Count > 0
+                                ? rm.ConnectedDoors[0].Position
+                                : NearestEdgePoint(scan.Corridors[0].Centroid, rm.Polygon);
+                            roomInfos.Add(new EgressRoomDoorInfo
+                            {
+                                Index = rn, Name = $"{rm.CleanTitle}-{rn:00}",
+                                Poly = rm.Polygon, Center = rm.Centroid, HasDoor = true, DoorPoint = rDoor
+                            });
+                            rn++;
+                        }
+
+                        var corrInfos = scan.Corridors.Select((c, ci) => new EgressCorridorZone
+                        {
+                            Index = ci + 1, Name = $"CORR-{ci + 1:00}", Poly = c.Polygon, Center = c.Centroid
+                        }).ToList();
+
+                        var stairInfos = scan.Stairs.Select((st, si) => new EscapeStairInfo
+                        {
+                            Index = si + 1,
+                            Name = $"STAIR-{si + 1:00}",
+                            Poly = st.Polygon,
+                            Center = st.Centroid,
+                            HasDoor = true,
+                            DoorPoint = st.ConnectedDoors.Count > 0
+                                ? st.ConnectedDoors[0].Position
+                                : NearestEdgePoint(scan.Corridors[0].Centroid, st.Polygon)
+                        }).ToList();
+
+                        var sol = WorstCaseTravelSolver.SolveCorridorAndRoomsNetwork(
+                            scan.OuterFloor?.Polygon ?? scan.Corridors[0].Polygon,
+                            roomInfos, corrInfos, stairInfos, 300.0);
+
+                        for (int ri = 0; ri < sol.Routes.Count; ri++)
+                        {
+                            var rt = sol.Routes[ri];
+                            if (rt.PathPoints.Count < 2) continue;
+                            bool pass = rt.TotalLengthM <= maxTravelM + 0.05;
+                            short col = !pass ? (short)1 : (ri == 0 ? (short)3 : (short)30);
+                            string lyr = pass ? LifeSafetyCatalog.TravelPassLayer : LifeSafetyCatalog.TravelFailLayer;
+
+                            var pl = new DbPolyline(rt.PathPoints.Count);
+                            for (int k = 0; k < rt.PathPoints.Count; k++)
+                                pl.AddVertexAt(k, new Point2d(rt.PathPoints[k].X, rt.PathPoints[k].Y), 0, ri == 0 ? 40.0 : 28.0, ri == 0 ? 40.0 : 28.0);
+                            pl.Layer = lyr;
+                            pl.ColorIndex = col;
+                            space.AppendEntity(pl);
+                            tr.AddNewlyCreatedDBObject(pl, true);
+
+                            LifeSafetyCatalog.AttachXData(tr, db, pl, "TRAVEL_PATH", ri == 0 ? "PRIMARY" : "SECONDARY",
+                                $"{sol.OriginRoomName}->{rt.StairName}", rt.TotalLengthM, maxTravelM);
+
+                            Point3d mid = rt.PathPoints[rt.PathPoints.Count / 2];
+                            AddTxt(tr, space, $"{sol.OriginRoomName}->{rt.StairName}: {rt.TotalLengthM:0.0}m [{(pass ? "OK" : "EXCEEDS!")}]",
+                                mid + new Vector3d(0, 140.0, 0), 95.0, AttachmentPoint.BottomCenter, col);
+                        }
+
+                        if (sol.MaxDeadEndM > 0.3 && sol.DeadEndPoints.Count >= 2)
+                        {
+                            double maxDeM = dlg.IsSprinklered ? prof.MaxDeadEndSprkM : prof.MaxDeadEndNonSprkM;
+                            bool dePass = sol.MaxDeadEndM <= maxDeM + 0.05;
+                            var dePl = new DbPolyline(sol.DeadEndPoints.Count);
+                            for (int k = 0; k < sol.DeadEndPoints.Count; k++)
+                                dePl.AddVertexAt(k, new Point2d(sol.DeadEndPoints[k].X, sol.DeadEndPoints[k].Y), 0, 30.0, 30.0);
+                            dePl.Layer = dePass ? LifeSafetyCatalog.TravelPassLayer : LifeSafetyCatalog.TravelFailLayer;
+                            dePl.ColorIndex = dePass ? (short)6 : (short)1;
+                            space.AppendEntity(dePl);
+                            tr.AddNewlyCreatedDBObject(dePl, true);
+                            LifeSafetyCatalog.AttachXData(tr, db, dePl, "DEAD_END", "DEAD-END", $"DE: {sol.MaxDeadEndM:0.00}m", sol.MaxDeadEndM, maxDeM);
+                            AddTxt(tr, space, $"DEAD-END: {sol.MaxDeadEndM:0.0}m [{(dePass ? "OK" : "EXCEEDS!")}]",
+                                sol.DeadEndPoints[0] + new Vector3d(0, -180.0, 0), 95.0, AttachmentPoint.TopCenter, dePass ? (short)6 : (short)1);
+                        }
+                    }
+                    else
+                    {
+                        var criticalRooms = scan.LiveRooms
+                            .Where(r => r.AreaM2 >= 8.0)
+                            .OrderByDescending(r => r.AreaM2)
+                            .Take(6)
+                            .ToList();
+
+                        int pIdx = 1;
+                        foreach (var room in criticalRooms)
+                        {
+                            Point3d worstPt = FindFarthestCornerFromStairs(room, scan.Stairs);
+                            DrawAutoTravelRoutes(tr, db, space, scan.OuterFloor?.Polygon ?? room.Polygon, scan.Stairs, worstPt, $"P-{pIdx:00}", maxTravelM);
+                            pIdx++;
+                        }
                     }
                 }
 

@@ -199,7 +199,7 @@ namespace HvacDuctPlugin
                                     double w = Convert.ToDouble(v[3].Value);
                                     double h = Convert.ToDouble(v[4].Value);
                                     double cfm = Convert.ToDouble(v[5].Value);
-                                    string sz = cat == "CEILING_DIFFUSER" ? $"{w:0}x{w:0}(N:{h:0})" : $"{w:0}x{h:0}";
+                                    string sz = (cat == "CEILING_DIFFUSER" || cat == "CEILING_DIFF") ? $"{w:0}x{w:0}(N:{h:0})" : $"{w:0}x{h:0}";
                                     AddBlockAgg(ductTerminals, cat, t, sz, cfm);
                                 }
                             }
@@ -240,7 +240,7 @@ namespace HvacDuctPlugin
                                         cat == "SPRINKLER" || cat == "FIRE_VALVE" || cat == "ZCV" ||
                                         cat == "FIRE_PUMP" || cat == "FIRE_EQUIP" ||
                                         cat == "GAS_CYL" || cat == "GAS_NOZZLE" || cat == "GAS_PANEL" ||
-                                        (cat == "VALVE" && blk.Layer == PipeAccessoriesBuilder.FireEqLayer);
+                                        ((cat == "VALVE" || cat == "RISER") && blk.Layer == PipeAccessoriesBuilder.FireEqLayer);
 
                                     string sz = FormatBlockSpec(cat, t, lbl, val1, val2);
                                     AddBlockAgg(isFireItem ? fireBlocks : pipingBlocks, cat, t, sz, 0.0);
@@ -1059,7 +1059,7 @@ namespace HvacDuctPlugin
                     if (t == "STR") return "Y-Strainer (STR)";
                     if (t == "CO") return "Pipe Cleanout (CO)";
                     return "Flange / Union Joint (FLG)";
-                case "RISER": return t == "UP" ? "Pipe Riser Going UP" : "Pipe Riser Going DOWN";
+                case "RISER": return (t == "FF_RISER" || t == "FF_RISER_UP") ? "Fire Fighting Riser (Going UP)" : (t == "UP" ? "Pipe Riser Going UP" : "Pipe Riser Going DOWN");
                 case "DRAIN_ACC":
                     if (t == "FD") return "Floor Drain (FD)";
                     if (t == "FT") return "Floor Trap / Gully (FT)";

@@ -11,7 +11,8 @@ using Autodesk.Windows;
 using AcadApp = Autodesk.AutoCAD.ApplicationServices.Application;
 
 [assembly: ExtensionApplication(typeof(HvacDuctPlugin.PluginInit))]
-[assembly: CommandClass(typeof(HvacDuctPlugin.LicenseCommands))]
+[assembly: CommandClass(typeof(HvacDuctPlugin.LicenseCommands))]
+
 [assembly: CommandClass(typeof(HvacDuctPlugin.AutoUpdaterCommands))]
 [assembly: CommandClass(typeof(HvacDuctPlugin.DuctRoutingCommand))]
 [assembly: CommandClass(typeof(HvacDuctPlugin.DuctBranchCommand))]
@@ -28,6 +29,10 @@ using AcadApp = Autodesk.AutoCAD.ApplicationServices.Application;
 [assembly: CommandClass(typeof(HvacDuctPlugin.FireAlarmAndCoCommands))]
 [assembly: CommandClass(typeof(HvacDuctPlugin.LifeSafetyCommands))]
 [assembly: CommandClass(typeof(HvacDuctPlugin.AutoDuctDesignCommands))]
+[assembly: CommandClass(typeof(HvacDuctPlugin.ArchPlanScannerCommands))]
+
+[assembly: CommandClass(typeof(HvacDuctPlugin.ArchDxfAutoDesignCommands))]
+
 [assembly: CommandClass(typeof(HvacDuctPlugin.AutoLifeSafetyCommands))]
 [assembly: CommandClass(typeof(HvacDuctPlugin.AutoFireFightingPlanCommands))]
 [assembly: CommandClass(typeof(HvacDuctPlugin.MepLegendCommands))]
@@ -50,9 +55,23 @@ namespace HvacDuctPlugin
         private string _lastActiveTabId = "";
         private bool _startupAuthShown = false;
 
+        private static PluginInit _instance;
+
         public void Initialize()
         {
+            _instance = this;
             AcadApp.Idle += OnAutoCadIdle;
+            ComponentManager.ItemInitialized += OnComponentManagerItemInitialized;
+        }
+
+        private void OnComponentManagerItemInitialized(object sender, RibbonItemEventArgs e)
+        {
+            try
+            {
+                if (ComponentManager.Ribbon != null && ComponentManager.Ribbon.FindTab("HVAC_MEP_COMBINED_TAB") == null)
+                    EnsureAllRibbonTabs();
+            }
+            catch { }
         }
 
         private void OnAutoCadIdle(object sender, EventArgs e)
@@ -60,15 +79,25 @@ namespace HvacDuctPlugin
             if (ComponentManager.Ribbon != null)
             {
                 AcadApp.Idle -= OnAutoCadIdle;
-                CreateHvacAndMepTab();
-                CreateFireFightingTab();
-                CreateFireAlarmAndCoTab();
-                CreateLifeSafetyTab();
-                CreateLegendsTab();
-
-                StartTabAndStartupAuthWatcher();
+                EnsureAllRibbonTabs();
+                StartTabAndStartupAuthWatcher();
                 OnlineUpdateService.CheckQuietlyOnStartupAsync();
             }
+        }
+
+        public static void RestoreAllTabsNow()
+        {
+            try { _instance?.EnsureAllRibbonTabs(); } catch { }
+        }
+
+        private void EnsureAllRibbonTabs()
+        {
+            if (ComponentManager.Ribbon == null) return;
+            CreateHvacAndMepTab();
+            CreateFireFightingTab();
+            CreateFireAlarmAndCoTab();
+            CreateLifeSafetyTab();
+            CreateLegendsTab();
         }
 
         /// <summary>
@@ -85,6 +114,13 @@ namespace HvacDuctPlugin
             {
                 try
                 {
+                    // استعادة تلقائية للتبويبات الخمسة إذا أعاد أوتوكاد 2027 تحميل الـ Ribbon أو بدّل الـ Workspace
+                    var curRibbon = ComponentManager.Ribbon;
+                    if (curRibbon != null && curRibbon.FindTab("HVAC_MEP_COMBINED_TAB") == null)
+                    {
+                        EnsureAllRibbonTabs();
+                    }
+
                     if (!_startupAuthShown)
                     {
                         _startupAuthShown = true;
@@ -134,6 +170,8 @@ namespace HvacDuctPlugin
 
             var ductPanel = new RibbonPanelSource { Title = "Duct Routing" };
             tab.Panels.Add(new RibbonPanel { Source = ductPanel });
+            ductPanel.Items.Add(CreateRibbonButton("Auto HVAC\nFrom Arch DXF", "AUTO_HVAC_FROM_ARCH "));
+
             ductPanel.Items.Add(CreateRibbonButton("Auto Duct\nDesign", "AUTO_DUCT_DESIGN "));
             ductPanel.Items.Add(CreateRibbonButton("Draw\nDuct", "DRAW_DUCT_CONT "));
             ductPanel.Items.Add(CreateRibbonButton("Duct CFM\n& Velocity", "TAG_DUCT_CFM "));
@@ -174,7 +212,8 @@ namespace HvacDuctPlugin
             var aboutPanel = new RibbonPanelSource { Title = "About & License" };
             tab.Panels.Add(new RibbonPanel { Source = aboutPanel });
             aboutPanel.Items.Add(CreateRibbonButton("Account\n& License", "MEP_LICENSE_LOGIN "));
-            aboutPanel.Items.Add(CreateRibbonButton("تحديث\nUpdate", "MEP_CHECK_UPDATE "));
+            aboutPanel.Items.Add(CreateRibbonButton("تحديث\nUpdate", "MEP_CHECK_UPDATE "));
+
             aboutPanel.Items.Add(CreateRibbonButton("Show\nCard", "ABOUT_MEP_DEV "));
         }
 
@@ -196,6 +235,8 @@ namespace HvacDuctPlugin
 
             var spkPanel = new RibbonPanelSource { Title = "Sprinkler Network" };
             tab.Panels.Add(new RibbonPanel { Source = spkPanel });
+            spkPanel.Items.Add(CreateRibbonButton("Auto Fire\nFrom Arch DXF", "AUTO_FIRE_FROM_ARCH "));
+
             spkPanel.Items.Add(CreateRibbonButton("Auto Fire\nPlan", "AUTO_FIRE_PLAN "));
             spkPanel.Items.Add(CreateRibbonButton("Auto Sprinkler\nLayout", "AUTO_SPRINKLER_LAYOUT "));
             spkPanel.Items.Add(CreateRibbonButton("Manual\nSprinkler", "INSERT_SPRINKLER "));
@@ -239,6 +280,8 @@ namespace HvacDuctPlugin
 
             var faAutoPanel = new RibbonPanelSource { Title = "Fire Alarm Addressable" };
             tab.Panels.Add(new RibbonPanel { Source = faAutoPanel });
+            faAutoPanel.Items.Add(CreateRibbonButton("Auto FA\nFrom Arch DXF", "AUTO_FA_FROM_ARCH "));
+
             faAutoPanel.Items.Add(CreateRibbonButton("Auto Fire Alarm\nAddressable", "AUTO_FIRE_ALARM "));
             faAutoPanel.Items.Add(CreateRibbonButton("Manual\nDetector", "INSERT_FA_DETECTOR "));
             faAutoPanel.Items.Add(CreateRibbonButton("FA Loop\nCable", "DRAW_FA_CABLE "));
@@ -275,6 +318,10 @@ namespace HvacDuctPlugin
 
             var wallPanel = new RibbonPanelSource { Title = "Fire Rating & Walls" };
             tab.Panels.Add(new RibbonPanel { Source = wallPanel });
+            wallPanel.Items.Add(CreateRibbonButton("Auto LS\nFrom Arch DXF", "AUTO_LS_FROM_ARCH "));
+
+            wallPanel.Items.Add(CreateRibbonButton("Scan Arch\nPlan", "SCAN_ARCH_PLAN "));
+
             wallPanel.Items.Add(CreateRibbonButton("Auto Life\nSafety Plan", "AUTO_LIFE_SAFETY_PLAN "));
             wallPanel.Items.Add(CreateRibbonButton("Fire Barrier\nWalls", "LS_FIRE_WALL "));
             wallPanel.Items.Add(CreateRibbonButton("Protection\nAdvisor", "LS_PROTECTION_CHECK "));
@@ -372,7 +419,8 @@ namespace HvacDuctPlugin
 
             // السماح لزر About وزر License بالفتح مباشرة، وفرض تسجيل الدخول والتفعيل على كل الأزرار الأخرى
             if (!string.Equals(trimmed, "ABOUT_MEP_DEV", StringComparison.OrdinalIgnoreCase) &&
-                !string.Equals(trimmed, "MEP_LICENSE_LOGIN", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(trimmed, "MEP_LICENSE_LOGIN", StringComparison.OrdinalIgnoreCase) &&
+
                 !string.Equals(trimmed, "MEP_CHECK_UPDATE", StringComparison.OrdinalIgnoreCase))
             {
                 if (!LicenseGuard.EnsureAuthorized())

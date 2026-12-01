@@ -322,6 +322,42 @@ namespace HvacDuctPlugin
         /// </summary>
         public static double GetNfpaPipeDn(int sprinklerCount)
         {
+            return GetNfpaPipeDn(sprinklerCount, "Ordinary Hazard");
+        }
+
+        /// <summary>
+        /// جدول مقاسات مواسير الرشاشات حسب NFPA 13 Pipe Schedule لكل درجة خطورة (Light / Ordinary / Extra Hazard)
+        /// </summary>
+        public static double GetNfpaPipeDn(int sprinklerCount, string hazardName)
+        {
+            string h = (hazardName ?? "").ToUpperInvariant();
+            if (h.Contains("LIGHT"))
+            {
+                // NFPA 13 Light Hazard Steel Pipe Schedule
+                if (sprinklerCount <= 2) return 25.0;    // 1"
+                if (sprinklerCount <= 3) return 32.0;    // 1-1/4"
+                if (sprinklerCount <= 5) return 40.0;    // 1-1/2"
+                if (sprinklerCount <= 10) return 50.0;   // 2"
+                if (sprinklerCount <= 30) return 65.0;   // 2-1/2"
+                if (sprinklerCount <= 60) return 80.0;   // 3"
+                if (sprinklerCount <= 100) return 100.0; // 4"
+                return 150.0;                            // 6"
+            }
+            if (h.Contains("EXTRA"))
+            {
+                // NFPA 13 Extra Hazard Steel Pipe Schedule
+                if (sprinklerCount <= 1) return 25.0;    // 1"
+                if (sprinklerCount <= 2) return 32.0;    // 1-1/4"
+                if (sprinklerCount <= 5) return 40.0;    // 1-1/2"
+                if (sprinklerCount <= 8) return 50.0;    // 2"
+                if (sprinklerCount <= 15) return 65.0;   // 2-1/2"
+                if (sprinklerCount <= 27) return 80.0;   // 3"
+                if (sprinklerCount <= 55) return 100.0;  // 4"
+                if (sprinklerCount <= 90) return 125.0;  // 5"
+                return 150.0;                            // 6"
+            }
+
+            // NFPA 13 Ordinary Hazard Steel Pipe Schedule (Default)
             if (sprinklerCount <= 2) return 25.0;   // 1"
             if (sprinklerCount <= 3) return 32.0;   // 1-1/4"
             if (sprinklerCount <= 5) return 40.0;   // 1-1/2"
@@ -903,9 +939,9 @@ namespace HvacDuctPlugin
             for (int r = numRows - 1; r >= 0; r--)
             {
                 int rowCount = rows[r].Count;
-                branchDns[r] = SprinklerPolygonCalculator.GetNfpaPipeDn(rowCount);
+                branchDns[r] = SprinklerPolygonCalculator.GetNfpaPipeDn(rowCount, opt.HazardName);
                 cumSpk += rowCount;
-                mainDnBelow[r] = Math.Max(branchDns[r], SprinklerPolygonCalculator.GetNfpaPipeDn(cumSpk));
+                mainDnBelow[r] = Math.Max(branchDns[r], SprinklerPolygonCalculator.GetNfpaPipeDn(cumSpk, opt.HazardName));
             }
 
             double maxMainOd = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, mainDnBelow[0]);
@@ -1085,7 +1121,7 @@ namespace HvacDuctPlugin
                 for (int i = 0; i < rowPts.Count - 1; i++)
                 {
                     int downstreamCount = rowPts.Count - (i + 1);
-                    double segDn = SprinklerPolygonCalculator.GetNfpaPipeDn(downstreamCount);
+                    double segDn = SprinklerPolygonCalculator.GetNfpaPipeDn(downstreamCount, opt.HazardName);
                     double segOd = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, segDn);
                     double prevOd = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, prevSegDn);
 

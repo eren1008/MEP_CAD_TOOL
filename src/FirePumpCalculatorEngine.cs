@@ -235,13 +235,14 @@ namespace HvacDuctPlugin
             // 2. حساب فرع صناديق الحريق / الـ Standpipe (NFPA 14)
             if (fhcTypeIndex == 0)
             {
-                r.FhcClassName = "Class II — 1.5\" FHC (65 psi | 100 GPM/Cabinet)";
+                // وفق NFPA 14 Section 7.10.2 & SBC 801: الحد الأدنى لنظام Class II هو 100 GPM إجمالي (وليس مضروباً في عدد الصناديق)
+                r.FhcClassName = "Class II — 1.5\" FHC (65 psi | 100 GPM Total per NFPA 14)";
                 r.FhcResidualPsi = 65.0;
-                r.FhcFlowGpm = r.FhcCount * 100.0;
+                r.FhcFlowGpm = r.FhcCount > 0 ? 100.0 : 0.0;
             }
             else if (fhcTypeIndex == 1)
             {
-                r.FhcClassName = "Class I / III — 2.5\" Landing Valve (100 psi)";
+                r.FhcClassName = "Class I / III — 2.5\" Standpipe / Landing Valve (100 psi)";
                 r.FhcResidualPsi = 100.0;
                 double rawStandpipe = 500.0 + Math.Max(0, r.FhcCount - 1) * 250.0;
                 double cap = (mode == FireSystemCalcMode.Combined && nfpa14FullySprinkleredCap) ? 1000.0 : 1250.0;
@@ -249,9 +250,11 @@ namespace HvacDuctPlugin
             }
             else
             {
-                r.FhcClassName = "Class II — 1.5\" FHC Light/Small (65 psi | 65 GPM/Cabinet)";
+                // خراطيم صغيرة 1.5" Light/Hose Reel: تشغيل متزامن بحد أقصى صندوقين (65 أو 130 GPM)
+                r.FhcClassName = "Class II — 1.5\" Light Hose Reel (65 psi | Max 2 Simultaneous)";
                 r.FhcResidualPsi = 65.0;
-                r.FhcFlowGpm = r.FhcCount * 65.0;
+                int simCount = Math.Min(2, Math.Max(1, r.FhcCount));
+                r.FhcFlowGpm = simCount * 65.0;
             }
 
             // 3. تحديد التدفق الكلي والضغط الحاكم حسب حالة النظام
@@ -926,7 +929,8 @@ namespace HvacDuctPlugin
     {
         [CommandMethod("FIRE_PUMP_CALC")]
         public void OpenFirePumpCalculator()
-        {
+        {
+
             if (!LicenseGuard.EnsureAuthorized()) return;
             Document doc = AcadApp.DocumentManager.MdiActiveDocument;
             Database db = doc.Database;
