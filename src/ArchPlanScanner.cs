@@ -124,7 +124,7 @@ namespace HvacDuctPlugin
     }
 
     /// <summary>
-    /// قارئ المخطط المعماري الذكي (v9.2):
+    /// قارئ المخطط المعماري الذكي (v9.3):
     /// يستخرج الغرف والطرقة والسلالم والأبواب من الخطوط المفككة أو البلوكات ويلصق الحدود بدقة ملليمترية على الجدران الداخلية!
     /// </summary>
     public static class ArchPlanScanner
@@ -212,8 +212,8 @@ namespace HvacDuctPlugin
                 tr.Commit();
             }
 
-            // 2. كشف الأبواب المفككة هندسياً (قوس 90° + محاذاة الجدار) وتوليد خطوط إغلاق الفتحات الدقيقة
-            DetectGeometricDoorsFromArcs(allArcs, allSegments, res.Doors, doorSealSegments, res);
+            // 2. كشف الأبواب الحقيقية (>= 720مم) وعزل ضلف الأبواب عن الجدران
+            var doorLeafIndices = DetectGeometricDoorsAndRemoveLeaves(allArcs, allSegments, res.Doors, doorSealSegments, res);
 
             // 3. فرز الـ Polylines المغلقة الجاهزة
             DetectedArchSpace existingOuter = null;
@@ -260,7 +260,7 @@ namespace HvacDuctPlugin
             }
             else
             {
-                var extracted = ExtractSpacesFromLooseLines(allSegments, doorSealSegments, out DetectedArchSpace outerExtracted);
+                var extracted = ExtractSpacesFromLooseLines(allSegments, doorLeafIndices, doorSealSegments, res.Doors.Count, out DetectedArchSpace outerExtracted);
                 if (extracted.Count > 0)
                 {
                     activeSpaces = extracted;
@@ -660,70 +660,101 @@ namespace HvacDuctPlugin
         }
 
         // =====================================================================
-        // 2. كشف الأبواب المفككة هندسياً عبر تطابق عتبة الباب مع الجدار المجاور (Collinear Wall-Jamb Match)
+        // 2. كشف الأبواب الحقيقية وعزل ضلف الأبواب (Single & Double-Line Leaves) عن الجدران
         // =====================================================================
-        private static void DetectGeometricDoorsFromArcs(
+        private static HashSet<int> DetectGeometricDoorsAndRemoveLeaves(
             List<Arc2D> arcs,
             List<Seg2D> segments,
             List<DetectedArchDoor> doors,
             List<(Point2d A, Point2d B)> doorSeals,
             ArchPlanScanResult res)
         {
+            var doorLeafIndices = new HashSet<int>();
             double minSweep = 58.0 * Math.PI / 180.0;
             double maxSweep = 128.0 * Math.PI / 180.0;
 
             foreach (var arc in arcs)
             {
-                if (arc.Radius < 520.0 || arc.Radius > 1450.0) continue;
+                // تجاهل أقواس كابينات دورات المياه الصغيرة (550-700مم) — أبواب الغرف >= 720مم
+                if (arc.Radius < 720.0 || arc.Radius > 1450.0) continue;
                 if (arc.SweepAngle < minSweep || arc.SweepAngle > maxSweep) continue;
 
-                // 1) فحص ضلفة الباب المفتوحة (خط متصل بمركز القوس وأحد طرفيه)
+                // 1) رصد ضلفة الباب المفتوحة (خط مفرد أو خطان متوازيان بسمك 20-80مم وطول ~ R) وعزلها من الجدران
                 bool leafIsStart = false;
                 bool leafIsEnd = false;
-                foreach (var seg in segments)
-                {
-                    if (Math.Abs(seg.Length - arc.Radius) > arc.Radius * 0.28) continue;
-                    bool aNearC = seg.A.GetDistanceTo(arc.Center) < 110.0;
-                    bool bNearC = seg.B.GetDistanceTo(arc.Center) < 110.0;
-                    if (!aNearC && !bNearC) continue;
 
-                    Point2d farPt = aNearC ? seg.B : seg.A;
-                    if (farPt.GetDistanceTo(arc.StartPt) < 150.0) leafIsStart = true;
-                    if (farPt.GetDistanceTo(arc.EndPt) < 150.0) leafIsEnd = true;
+                for (int idx = 0; idx < segments.Count; idx++)
+                {
+                    var seg = segments[idx];
+                    if (seg.Length >= arc.Radius * 0.80 && seg.Length <= arc.Radius * 1.15)
+                    {
+                        bool aNearC = seg.A.GetDistanceTo(arc.Center) < 130.0;
+                        bool bNearC = seg.B.GetDistanceTo(arc.Center) < 130.0;
+                        if (aNearC || bNearC)
+                        {
+                            Point2d farPt = aNearC ? seg.B : seg.A;
+                            if (farPt.GetDistanceTo(arc.StartPt) < 165.0)
+                            {
+                                leafIsStart = true;
+                                doorLeafIndices.Add(idx);
+                            }
+                            if (farPt.GetDistanceTo(arc.EndPt) < 165.0)
+                            {
+                                leafIsEnd = true;
+                                doorLeafIndices.Add(idx);
+                            }
+                        }
+                    }
+                    else if (seg.Length <= 105.0)
+                    {
+                        // قفلة طرف ضلفة الباب المزدوجة (40-80مم) عند طرف القوس أو المفصلة
+                        if (seg.A.GetDistanceTo(arc.StartPt) < 135.0 || seg.B.GetDistanceTo(arc.StartPt) < 135.0 ||
+                            seg.A.GetDistanceTo(arc.EndPt) < 135.0 || seg.B.GetDistanceTo(arc.EndPt) < 135.0)
+                        {
+                            doorLeafIndices.Add(idx);
+                        }
+                    }
                 }
 
-                // 2) فحص أي الاتجاهين (Center -> StartPt) أو (Center -> EndPt) يقع على استقامة الجدار (عتبة الباب الحقيقية!)
-                int startWallScore = ScoreThresholdCollinearityWithWalls(arc.Center, arc.StartPt, segments);
-                int endWallScore = ScoreThresholdCollinearityWithWalls(arc.Center, arc.EndPt, segments);
-
+                // 2) تحديد عتبة الباب الحقيقية (Threshold):
+                // إذا رُصدت ضلفة الباب عند StartPt فعتبة الباب هي EndPt قطعاً (والعكس) — بدون أي تجاوز!
                 Point2d strike;
-                if (startWallScore > endWallScore + 1)
-                    strike = arc.StartPt;
-                else if (endWallScore > startWallScore + 1)
+                if (leafIsStart && !leafIsEnd)
+                {
                     strike = arc.EndPt;
-                else if (leafIsStart && !leafIsEnd)
-                    strike = arc.EndPt;
+                }
                 else if (leafIsEnd && !leafIsStart)
+                {
                     strike = arc.StartPt;
+                }
                 else
                 {
-                    double dStartWall = MinDistToAnySegmentEndpoint(arc.StartPt, segments);
-                    double dEndWall = MinDistToAnySegmentEndpoint(arc.EndPt, segments);
-                    strike = dStartWall <= dEndWall ? arc.StartPt : arc.EndPt;
+                    int startWallScore = ScoreThresholdCollinearityWithWalls(arc.Center, arc.StartPt, segments, doorLeafIndices);
+                    int endWallScore = ScoreThresholdCollinearityWithWalls(arc.Center, arc.EndPt, segments, doorLeafIndices);
+                    if (startWallScore > endWallScore)
+                        strike = arc.StartPt;
+                    else if (endWallScore > startWallScore)
+                        strike = arc.EndPt;
+                    else
+                    {
+                        double dStartWall = MinDistToAnySegmentEndpoint(arc.StartPt, segments, doorLeafIndices);
+                        double dEndWall = MinDistToAnySegmentEndpoint(arc.EndPt, segments, doorLeafIndices);
+                        strike = dStartWall <= dEndWall ? arc.StartPt : arc.EndPt;
+                    }
                 }
 
-                // وضع دائرة الباب في منتصف عتبة الفتحة المعمارية بين الحلقين بالضبط
+                // دائرة الباب في منتصف عتبة الفتحة المعمارية بين الحلقين
                 Point3d doorMid = new Point3d((arc.Center.X + strike.X) * 0.5, (arc.Center.Y + strike.Y) * 0.5, 0.0);
                 double rot = Math.Atan2(strike.Y - arc.Center.Y, strike.X - arc.Center.X);
 
-                // إغلاق عتبة الباب ممددة 140مم من كل طرف فقط (على خط الجدار الفعلي، وليس داخل القوس!)
+                // إغلاق عتبة الباب ممددة 150مم من كل طرف لإغلاق الجدار المزدوج تماماً
                 Vector2d dir = strike - arc.Center;
                 double dLen = dir.Length;
                 if (dLen > 100.0)
                 {
                     Vector2d u = dir / dLen;
-                    Point2d sealA = arc.Center - u * 140.0;
-                    Point2d sealB = strike + u * 140.0;
+                    Point2d sealA = arc.Center - u * 150.0;
+                    Point2d sealB = strike + u * 150.0;
                     doorSeals.Add((sealA, sealB));
                 }
 
@@ -744,9 +775,12 @@ namespace HvacDuctPlugin
                     res.GeometricDoorsCount++;
                 }
             }
+
+            return doorLeafIndices;
         }
 
-        private static int ScoreThresholdCollinearityWithWalls(Point2d hinge, Point2d candStrike, List<Seg2D> segs)
+        private static int ScoreThresholdCollinearityWithWalls(
+            Point2d hinge, Point2d candStrike, List<Seg2D> segs, HashSet<int> ignoredLeafIndices)
         {
             Vector2d v = candStrike - hinge;
             double len = v.Length;
@@ -754,18 +788,17 @@ namespace HvacDuctPlugin
             Vector2d u = v / len;
             int score = 0;
 
-            foreach (var s in segs)
+            for (int i = 0; i < segs.Count; i++)
             {
+                if (ignoredLeafIndices.Contains(i)) continue;
+                var s = segs[i];
                 if (s.Length < 120.0) continue;
                 Vector2d wu = (s.B - s.A) / s.Length;
-                // متوازي مع عتبة الباب (|cross| < 0.08)
                 if (Math.Abs(u.X * wu.Y - u.Y * wu.X) > 0.08) continue;
 
-                // على استقامة واحدة مع خط الجدار (المسافة العمودية < 140مم)
                 double perp = Math.Abs((s.A.X - hinge.X) * (-u.Y) + (s.A.Y - hinge.Y) * u.X);
                 if (perp > 140.0) continue;
 
-                // قريب من المفصلة أو نقطة القفل
                 double dHinge = Math.Min(s.A.GetDistanceTo(hinge), s.B.GetDistanceTo(hinge));
                 double dStrike = Math.Min(s.A.GetDistanceTo(candStrike), s.B.GetDistanceTo(candStrike));
                 if (dHinge < 350.0) score += 2;
@@ -774,11 +807,13 @@ namespace HvacDuctPlugin
             return score;
         }
 
-        private static double MinDistToAnySegmentEndpoint(Point2d pt, List<Seg2D> segs)
+        private static double MinDistToAnySegmentEndpoint(Point2d pt, List<Seg2D> segs, HashSet<int> ignoredLeafIndices)
         {
             double best = double.MaxValue;
-            foreach (var s in segs)
+            for (int i = 0; i < segs.Count; i++)
             {
+                if (ignoredLeafIndices.Contains(i)) continue;
+                var s = segs[i];
                 if (s.Length < 250.0) continue;
                 double d1 = pt.GetDistanceTo(s.A);
                 if (d1 < best) best = d1;
@@ -788,27 +823,47 @@ namespace HvacDuctPlugin
             return best;
         }
 
+        private static bool LooksLikeWindowOrGlazingLayer(string upperLayer)
+        {
+            return upperLayer.Contains("WIND") || upperLayer.Contains("GLAZ") ||
+                   upperLayer.Contains("CURTAIN") || upperLayer.Contains("SILL") ||
+                   upperLayer.Contains("شباك") || upperLayer.Contains("شبابيك") || upperLayer.Contains("زجاج");
+        }
+
         // =====================================================================
-        // 3. استخراج الغرف والطرقات من الخطوط المفككة + لصق الحدود بدقة على خطوط الجدران
+        // 3. استخراج الغرف والطرقات من الخطوط المفككة + إغلاق الشبابيك + طرد تجاويف الجدران والهواء الخارجي
         // =====================================================================
         private static List<DetectedArchSpace> ExtractSpacesFromLooseLines(
             List<Seg2D> allSegments,
+            HashSet<int> doorLeafIndices,
             List<(Point2d A, Point2d B)> doorSeals,
+            int knownDoorsCount,
             out DetectedArchSpace outerFloorOut)
         {
             outerFloorOut = null;
             var result = new List<DetectedArchSpace>();
             if (allSegments.Count < 4) return result;
 
-            var wallLayerSegs = allSegments.Where(s => s.IsWallLayer && s.Length >= 100.0).ToList();
-            var wallSegs = wallLayerSegs.Count >= 12
-                ? wallLayerSegs
-                : allSegments.Where(s => s.Length >= 150.0).ToList();
+            // استبعاد ضلف الأبواب، والاحتفاظ بالجدران + الشبابيك/الواجهات الزجاجية لإغلاق الغلاف الخارجي للمبنى تماماً!
+            var cleanSegments = new List<Seg2D>();
+            for (int i = 0; i < allSegments.Count; i++)
+            {
+                if (!doorLeafIndices.Contains(i))
+                    cleanSegments.Add(allSegments[i]);
+            }
 
-            if (wallSegs.Count < 4) return result;
+            var wallAndWindowSegs = cleanSegments
+                .Where(s => (s.IsWallLayer || LooksLikeWindowOrGlazingLayer(s.Layer)) && s.Length >= 90.0)
+                .ToList();
+
+            var barrierSegs = wallAndWindowSegs.Count >= 12
+                ? wallAndWindowSegs
+                : cleanSegments.Where(s => s.Length >= 150.0).ToList();
+
+            if (barrierSegs.Count < 4) return result;
 
             double minX = double.MaxValue, minY = double.MaxValue, maxX = double.MinValue, maxY = double.MinValue;
-            foreach (var s in wallSegs)
+            foreach (var s in barrierSegs)
             {
                 if (s.A.X < minX) minX = s.A.X; if (s.B.X < minX) minX = s.B.X;
                 if (s.A.Y < minY) minY = s.A.Y; if (s.B.Y < minY) minY = s.B.Y;
@@ -821,7 +876,10 @@ namespace HvacDuctPlugin
             if (spanX < 1500.0 || spanY < 1500.0 || spanX > 250000.0 || spanY > 250000.0)
                 return result;
 
-            var extraGapSeals = FindCollinearDoorwayGaps(wallSegs);
+            // نستخدم سد الفجوات فقط إذا كان المخطط خالياً تماماً من بلوكات أو أقواس الأبواب (حتى لا نغلق فتحات الواجهة الخارجية!)
+            var extraGapSeals = knownDoorsCount == 0
+                ? FindCollinearDoorwayGaps(barrierSegs)
+                : new List<(Point2d A, Point2d B)>();
 
             double pad = 500.0;
             double gMinX = minX - pad;
@@ -829,7 +887,6 @@ namespace HvacDuctPlugin
             double gW = spanX + 2.0 * pad;
             double gH = spanY + 2.0 * pad;
 
-            // شبكة عالية الدقة (55 إلى 85 مم) بحد أقصى 440 خلية مع رسم جدران رفيعة (thick: 0) لمنع تآكل حدود الغرف!
             double cell = Math.Max(55.0, Math.Min(85.0, Math.Max(gW, gH) / 420.0));
             int nx = Math.Min(450, (int)Math.Ceiling(gW / cell) + 2);
             int ny = Math.Min(450, (int)Math.Ceiling(gH / cell) + 2);
@@ -852,11 +909,11 @@ namespace HvacDuctPlugin
                 }
             }
 
-            foreach (var s in wallSegs) RasterizeThin(s.A, s.B);
+            foreach (var s in barrierSegs) RasterizeThin(s.A, s.B);
             foreach (var ds in doorSeals) RasterizeThin(ds.A, ds.B);
             foreach (var gs in extraGapSeals) RasterizeThin(gs.A, gs.B);
 
-            // Flood-Fill من الحواف الخارجية لفصل الخارج عن الداخل
+            // 1. Flood-Fill من الحواف الخارجية لفصل الهواء الخارجي عن داخل المبنى
             var label = new int[ny, nx];
             var queue = new Queue<(int R, int C)>();
 
@@ -888,7 +945,37 @@ namespace HvacDuctPlugin
                 }
             }
 
-            // استخراج المكونات الداخلية ولصق حواف كل مضلع على خطوط الجدران المعمارية الحقيقية
+            // 2. حساب خريطة المسافة إلى أقرب جدار/خارج (Distance Transform) لطرد تجاويف الجدران 200مم والشرائط الضيقة
+            var wallDist = new int[ny, nx];
+            for (int r = 0; r < ny; r++)
+                for (int c = 0; c < nx; c++)
+                    wallDist[r, c] = (grid[r, c] == 1 || label[r, c] == -1) ? 0 : 9999;
+
+            for (int r = 1; r < ny - 1; r++)
+            {
+                for (int c = 1; c < nx - 1; c++)
+                {
+                    if (wallDist[r, c] == 0) continue;
+                    int m = Math.Min(wallDist[r - 1, c], wallDist[r, c - 1]);
+                    m = Math.Min(m, Math.Min(wallDist[r - 1, c - 1], wallDist[r - 1, c + 1]));
+                    wallDist[r, c] = m + 1;
+                }
+            }
+            for (int r = ny - 2; r >= 1; r--)
+            {
+                for (int c = nx - 2; c >= 1; c--)
+                {
+                    if (wallDist[r, c] == 0) continue;
+                    int m = Math.Min(wallDist[r + 1, c], wallDist[r, c + 1]);
+                    m = Math.Min(m, Math.Min(wallDist[r + 1, c + 1], wallDist[r + 1, c - 1]));
+                    if (m + 1 < wallDist[r, c]) wallDist[r, c] = m + 1;
+                }
+            }
+
+            // 3. دمج الجدران على استقامة واحدة قبل اللصق لضمان استقامة حواف الغرف الطويلة 100%
+            var mergedWalls = MergeCollinearWallSegments(barrierSegs);
+
+            // 4. استخراج الغرف الحقيقية فقط (رفض أي تجويف جداري أو شريط خارجي عرضه الصافي < 800مم)
             int curId = 0;
             for (int r = 1; r < ny - 1; r++)
             {
@@ -900,11 +987,15 @@ namespace HvacDuctPlugin
                     var comp = new List<(int R, int C)>();
                     label[r, c] = curId;
                     queue.Enqueue((r, c));
+                    int maxInscribedSteps = 0;
 
                     while (queue.Count > 0)
                     {
                         var cur = queue.Dequeue();
                         comp.Add(cur);
+                        if (wallDist[cur.R, cur.C] > maxInscribedSteps)
+                            maxInscribedSteps = wallDist[cur.R, cur.C];
+
                         for (int m = 0; m < 4; m++)
                         {
                             int nr = cur.R + dr4[m], nc = cur.C + dc4[m];
@@ -917,13 +1008,15 @@ namespace HvacDuctPlugin
                     }
 
                     double rawAreaM2 = (comp.Count * cell * cell) / 1000000.0;
-                    if (rawAreaM2 < 1.6) continue;
+                    double maxClearWidthMm = (maxInscribedSteps * 2 - 1) * cell;
+                    if (rawAreaM2 < 1.8 || maxClearWidthMm < 800.0)
+                        continue; // طرد تجاويف الجدران المزدوجة (200-350مم) والشرائط الخارجية الضيقة!
 
                     var rawPoly = TraceOuterContourCcw(comp, gMinX, gMinY, cell);
                     if (rawPoly.Count < 3) continue;
 
-                    // لصق حواف المضلع مباشرةً على أقرب خط جدار معماري داخلي (±280مم) وتنعيم زوايا 90°
-                    var poly = SnapPolygonEdgesToArchitecturalWalls(rawPoly, wallSegs, maxSnapMm: 280.0);
+                    // لصق حواف المضلع على الوجه الداخلي للجدار (Inner Face Snapping) بدون القفز للوجه الخارجي
+                    var poly = SnapPolygonEdgesToInnerWalls(rawPoly, mergedWalls, maxOutwardSnapMm: 250.0);
                     if (poly.Count < 3) poly = rawPoly;
 
                     double areaM2 = SprinklerPolygonCalculator.ComputeAreaM2(poly);
@@ -962,7 +1055,7 @@ namespace HvacDuctPlugin
                 if (allInteriorAndWalls.Count > 10)
                 {
                     var rawOuter = TraceOuterContourCcw(allInteriorAndWalls, gMinX, gMinY, cell);
-                    var outerPoly = SnapPolygonEdgesToArchitecturalWalls(rawOuter, wallSegs, maxSnapMm: 280.0);
+                    var outerPoly = SnapPolygonEdgesToInnerWalls(rawOuter, mergedWalls, maxOutwardSnapMm: 250.0);
                     if (outerPoly.Count >= 3)
                     {
                         SprinklerPolygonCalculator.GetBounds(outerPoly, out double ox1, out double oy1, out double ox2, out double oy2);
@@ -983,17 +1076,79 @@ namespace HvacDuctPlugin
             return result;
         }
 
+        private static List<Seg2D> MergeCollinearWallSegments(List<Seg2D> segs)
+        {
+            var merged = new List<Seg2D>();
+            var used = new bool[segs.Count];
+
+            for (int i = 0; i < segs.Count; i++)
+            {
+                if (used[i]) continue;
+                var baseSeg = segs[i];
+                if (baseSeg.Length < 80.0) { used[i] = true; continue; }
+
+                double ux = (baseSeg.B.X - baseSeg.A.X) / baseSeg.Length;
+                double uy = (baseSeg.B.Y - baseSeg.A.Y) / baseSeg.Length;
+                double minT = 0.0;
+                double maxT = baseSeg.Length;
+                bool isWall = baseSeg.IsWallLayer;
+                used[i] = true;
+
+                bool grew = true;
+                while (grew)
+                {
+                    grew = false;
+                    for (int j = 0; j < segs.Count; j++)
+                    {
+                        if (used[j]) continue;
+                        var cand = segs[j];
+                        if (cand.Length < 80.0) continue;
+                        double cux = (cand.B.X - cand.A.X) / cand.Length;
+                        double cuy = (cand.B.Y - cand.A.Y) / cand.Length;
+                        if (Math.Abs(ux * cuy - uy * cux) > 0.03) continue;
+
+                        double perp = Math.Abs((cand.A.X - baseSeg.A.X) * (-uy) + (cand.A.Y - baseSeg.A.Y) * ux);
+                        if (perp > 18.0) continue;
+
+                        double t1 = (cand.A.X - baseSeg.A.X) * ux + (cand.A.Y - baseSeg.A.Y) * uy;
+                        double t2 = (cand.B.X - baseSeg.A.X) * ux + (cand.B.Y - baseSeg.A.Y) * uy;
+                        double cMin = Math.Min(t1, t2);
+                        double cMax = Math.Max(t1, t2);
+
+                        // دمج القطع المتصلة أو المفصولة بفتحة باب/عمود حتى 1450مم
+                        if (cMin <= maxT + 1450.0 && cMax >= minT - 1450.0)
+                        {
+                            if (cMin < minT) minT = cMin;
+                            if (cMax > maxT) maxT = cMax;
+                            if (cand.IsWallLayer) isWall = true;
+                            used[j] = true;
+                            grew = true;
+                        }
+                    }
+                }
+
+                Point2d pA = new Point2d(baseSeg.A.X + ux * minT, baseSeg.A.Y + uy * minT);
+                Point2d pB = new Point2d(baseSeg.A.X + ux * maxT, baseSeg.A.Y + uy * maxT);
+                merged.Add(new Seg2D
+                {
+                    A = pA, B = pB, Length = maxT - minT, IsWallLayer = isWall, Layer = baseSeg.Layer
+                });
+            }
+
+            return merged;
+        }
+
         /// <summary>
-        /// يلصق حواف المضلع المستخرج مباشرة على خطوط الجدران الداخلية الحقيقية (±280مم)
-        /// ويقضي على الانحرافات المائلة والفراغات بين المضلع والجدار
+        /// يلصق كل ضلع من المضلع (CCW) على الوجه الداخلي (Inner Face) لأقرب جدار معماري موازٍ له،
+        /// ويمنع القفز عبر سماكة الجدار (200مم) إلى الوجه الخارجي أو الالتصاق بخطوط الفرش الداخلية
         /// </summary>
-        private static List<Point2d> SnapPolygonEdgesToArchitecturalWalls(
-            List<Point2d> poly, List<Seg2D> wallSegs, double maxSnapMm)
+        private static List<Point2d> SnapPolygonEdgesToInnerWalls(
+            List<Point2d> poly, List<Seg2D> wallSegs, double maxOutwardSnapMm)
         {
             if (poly == null || poly.Count < 3 || wallSegs == null || wallSegs.Count == 0)
                 return poly;
 
-            // 1. دمج الأضلاع المتتالية المتوازية أو القصيرة جداً (< 110مم) أولاً
+            // 1. دمج الأضلاع القصيرة جداً (< 115مم)
             var cleaned = new List<Point2d>(poly);
             for (int pass = 0; pass < 2; pass++)
             {
@@ -1004,7 +1159,7 @@ namespace HvacDuctPlugin
                 {
                     Point2d p = cleaned[i];
                     Point2d nxt = cleaned[(i + 1) % n0];
-                    if (p.GetDistanceTo(nxt) < 95.0 && n0 - nextPass.Count > 4)
+                    if (p.GetDistanceTo(nxt) < 115.0 && n0 - nextPass.Count > 4)
                         continue;
                     nextPass.Add(p);
                 }
@@ -1025,7 +1180,6 @@ namespace HvacDuctPlugin
                 if (L < 20.0) continue;
                 double ux = dx / L, uy = dy / L;
 
-                // تقويم أي ضلع شبه أفقي أو شبه رأسي (ضمن 7.5 درجات) ليكون متعامداً تماماً 90°
                 if (Math.Abs(uy) < 0.13)
                 {
                     ux = ux >= 0.0 ? 1.0 : -1.0;
@@ -1037,9 +1191,13 @@ namespace HvacDuctPlugin
                     uy = uy >= 0.0 ? 1.0 : -1.0;
                 }
 
+                // للمضلع CCW، المتجه العمودي للخارج (من داخل الغرفة نحو الجدار) هو (uy, -ux)
+                double outNx = uy;
+                double outNy = -ux;
+
                 Point2d mid = new Point2d((a.X + b.X) * 0.5, (a.Y + b.Y) * 0.5);
                 Point2d bestProjPt = mid;
-                double bestDist = maxSnapMm + 1.0;
+                double bestScore = double.MaxValue;
 
                 foreach (var ws in wallSegs)
                 {
@@ -1054,10 +1212,16 @@ namespace HvacDuctPlugin
                     double overlap = Math.Min(ws.Length, tMax) - Math.Max(0.0, tMin);
                     if (overlap < Math.Min(160.0, L * 0.28)) continue;
 
-                    double perp = Math.Abs((mid.X - ws.A.X) * (-wuy) + (mid.Y - ws.A.Y) * wux);
-                    if (perp < bestDist)
+                    // المسافة الموقّعة باتجاه الخارج (+ = نحو الجدار، - = داخل الغرفة)
+                    double signedOut = (ws.A.X - mid.X) * outNx + (ws.A.Y - mid.Y) * outNy;
+                    if (signedOut < -45.0 || signedOut > maxOutwardSnapMm) continue;
+
+                    // الوجه الداخلي للجدار يقع عادةً على بُعد ~25-65مم خارج حدود الشبكة، بينما الوجه الخارجي على بُعد ~235مم
+                    double layerPenalty = ws.IsWallLayer ? 0.0 : 165.0;
+                    double score = Math.Abs(signedOut - 35.0) + layerPenalty;
+                    if (score < bestScore)
                     {
-                        bestDist = perp;
+                        bestScore = score;
                         double tMid = (mid.X - ws.A.X) * wux + (mid.Y - ws.A.Y) * wuy;
                         bestProjPt = new Point2d(ws.A.X + tMid * wux, ws.A.Y + tMid * wuy);
                     }
@@ -1089,7 +1253,6 @@ namespace HvacDuctPlugin
                 }
             }
 
-            // حذف أي رأس مكرر أو على استقامة واحدة بعد الالتصاق
             var finalPts = new List<Point2d>();
             int fn = snapped.Count;
             for (int i = 0; i < fn; i++)
@@ -1260,7 +1423,6 @@ namespace HvacDuctPlugin
             if (bestLoop == null || bestLoop.Count < 4)
                 return new List<Point2d>();
 
-            // حذف النقاط الواقعة على استقامة واحدة
             var pts = new List<Point2d>();
             int cnt = bestLoop.Count;
             for (int i = 0; i < cnt; i++)
@@ -1273,7 +1435,6 @@ namespace HvacDuctPlugin
                     pts.Add(new Point2d(minX + curr.X * cell, minY + curr.Y * cell));
             }
 
-            // تبسيط خفيف جداً فقط للدرجات المائلة (eps = cell * 0.65) حتى لا يميل أي ضلع عمودي أو أفقي
             if (pts.Count > 6)
             {
                 Point2d p0 = pts[0];
@@ -1589,7 +1750,7 @@ namespace HvacDuctPlugin
 
             int doors = sp.ConnectedDoors.Count;
             if (doors >= 4) return true;
-            if (doors >= 3 && (aspect >= 2.1 || avgWidthM <= 4.0)) return true;
+            if (doors >= 3 && (aspect >= 1.8 || avgWidthM <= 4.5)) return true;
             if (doors >= 2 && aspect >= 3.2 && minSide >= 1.0 && minSide <= 3.8) return true;
             return false;
         }
@@ -1874,7 +2035,7 @@ namespace HvacDuctPlugin
 
         public ArchPlanScanPreviewDialog(ArchPlanScanResult scan)
         {
-            Title = "Smart Arch Plan Scanner — Wall-Snapped Rooms, Corridors, Stairs & Doors (v9.2)";
+            Title = "Smart Arch Plan Scanner — Wall-Snapped Rooms, Corridors, Stairs & Doors (v9.3)";
             Width = 560;
             SizeToContent = SizeToContent.Height;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
