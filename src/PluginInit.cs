@@ -61,17 +61,6 @@ namespace HvacDuctPlugin
         {
             _instance = this;
             AcadApp.Idle += OnAutoCadIdle;
-            ComponentManager.ItemInitialized += OnComponentManagerItemInitialized;
-        }
-
-        private void OnComponentManagerItemInitialized(object sender, RibbonItemEventArgs e)
-        {
-            try
-            {
-                if (ComponentManager.Ribbon != null && ComponentManager.Ribbon.FindTab("HVAC_MEP_COMBINED_TAB") == null)
-                    EnsureAllRibbonTabs();
-            }
-            catch { }
         }
 
         private void OnAutoCadIdle(object sender, EventArgs e)
