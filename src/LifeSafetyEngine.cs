@@ -1206,7 +1206,8 @@ namespace HvacDuctPlugin
         public List<Point3d> PathPoints { get; set; } = new List<Point3d>();
         public double TotalDxM { get; set; }
         public double TotalDyM { get; set; }
-        public double TotalLengthM => TotalDxM + TotalDyM;
+        public double PathEuclideanM { get; set; }
+        public double TotalLengthM => PathEuclideanM > 0.01 ? PathEuclideanM : (TotalDxM + TotalDyM);
     }
 
     public class WorstCaseTravelSolution
@@ -1495,17 +1496,25 @@ namespace HvacDuctPlugin
             Point3d elbow = okH ? elH : elV;
 
             var pts = SimplifyOrthogonalPath(new List<Point3d> { bestCorner, elbow, doorPt });
+            // إذا كانت الغرفة مائلة (مثل 45°) ولم يبقَ أي كوع داخل الغرفة، نرسم خطاً مستقيماً داخل الغرفة نحو الباب
+            bool okDirect = SegmentStaysInside(bestCorner, doorPt, roomPoly, null);
+            bool okElb = SegmentStaysInside(bestCorner, elbow, roomPoly, null) && SegmentStaysInside(elbow, doorPt, roomPoly, null);
+            if (!okElb && okDirect)
+                pts = new List<Point3d> { bestCorner, doorPt };
+
             double lenMm = 0.0;
             for (int i = 0; i < pts.Count - 1; i++)
-                lenMm += Math.Abs(pts[i + 1].X - pts[i].X) + Math.Abs(pts[i + 1].Y - pts[i].Y);
+                lenMm += pts[i].DistanceTo(pts[i + 1]);
 
             legLengthM = lenMm / 1000.0;
             return pts;
         }
 
         /// <summary>
-        /// الحل الشامل للمخطط المعماري: يربط جميع الغرف بأبوابها + الممرات (Corridors) + السلالم بأبوابها
-        /// ويستخرج أسوأ مسار Travel Distance + أطول Common Path + أطول Dead-End Corridor
+        /// الحل الشامل للمخطط المعماري (v9.10):
+        /// يستخدم الممرات (Corridors) كشبكة هروب أساسية بدون رسم أي Hatch فوقها،
+        /// ويدعم الممرات المستقيمة والمائلة بأي زاوية (1°–180°) مع حركة 8 اتجاهات وتجسير جدران الأبواب (200-350مم)
+        /// لضمان استخراج ورسم أسوأ مسافة هروب (Travel Distance) وأطول مسار مشترك (Common Path) دائماً!
         /// </summary>
         public static WorstCaseTravelSolution SolveCorridorAndRoomsNetwork(
             List<Point2d> floorPoly,
@@ -1514,16 +1523,37 @@ namespace HvacDuctPlugin
             List<EscapeStairInfo> stairs,
             double wallOffsetMm)
         {
-            // إذا لم يُحدد المستخدم ممرات (Corridors)، نستخدم المحرك على كامل المساحة الحية
-            if (corridors == null || corridors.Count == 0)
-            {
-                return SolveOpenFloorWorstCase(floorPoly, rooms, stairs, wallOffsetMm);
-            }
-
             var sol = new WorstCaseTravelSolution();
-            SprinklerPolygonCalculator.GetBounds(floorPoly, out double minX, out double minY, out double maxX, out double maxY);
-            double w = Math.Max(300.0, maxX - minX);
-            double h = Math.Max(300.0, maxY - minY);
+            if (stairs == null || stairs.Count == 0)
+                return sol;
+
+            bool hasRealCorridors = corridors != null && corridors.Count > 0;
+            var activeCorridors = hasRealCorridors
+                ? corridors
+                : new List<EgressCorridorZone> { new EgressCorridorZone { Index = 1, Name = "OPEN-FLOOR", Poly = floorPoly } };
+
+            // حساب حدود الدور الشاملة (شاملة الغرف والممرات والسلالم حتى لا تقع أي نقطة خارج الشبكة)
+            double minX = double.MaxValue, minY = double.MaxValue, maxX = double.MinValue, maxY = double.MinValue;
+            void ExpandBounds(List<Point2d> poly)
+            {
+                if (poly == null) return;
+                foreach (var p in poly)
+                {
+                    if (p.X < minX) minX = p.X; if (p.Y < minY) minY = p.Y;
+                    if (p.X > maxX) maxX = p.X; if (p.Y > maxY) maxY = p.Y;
+                }
+            }
+            ExpandBounds(floorPoly);
+            foreach (var c in activeCorridors) ExpandBounds(c.Poly);
+            if (rooms != null) foreach (var r in rooms) ExpandBounds(r.Poly);
+            foreach (var st in stairs) ExpandBounds(st.Poly);
+
+            if (minX > maxX) return sol;
+
+            double pad = 400.0;
+            minX -= pad; minY -= pad; maxX += pad; maxY += pad;
+            double w = Math.Max(1000.0, maxX - minX);
+            double h = Math.Max(1000.0, maxY - minY);
             sol.FloorDiagonalM = Math.Sqrt(w * w + h * h) / 1000.0;
 
             if (stairs.Count >= 2)
@@ -1542,24 +1572,29 @@ namespace HvacDuctPlugin
                 sol.MinStairDoorSeparationM = minSep < 1e20 ? minSep : 0.0;
             }
 
-            // 1. بناء شبكة المشي المتعامدة الدقيقة داخل الطرَق والممرات وعتبات الأبواب فقط (ممنوع اختراق الجدران!)
-            double step = Math.Max(160.0, Math.Max(w, h) / 92.0);
-            int nx = Math.Max(16, Math.Min(110, (int)Math.Ceiling(w / step)));
-            int ny = Math.Max(16, Math.Min(110, (int)Math.Ceiling(h / step)));
+            // 1. بناء شبكة المشي ثمانية الاتجاهات (8-Dir) مع هامش تجسير للجدران بين الممرات والأبواب
+            double step = Math.Max(150.0, Math.Max(w, h) / 118.0);
+            int nx = Math.Max(18, Math.Min(125, (int)Math.Ceiling(w / step)));
+            int ny = Math.Max(18, Math.Min(125, (int)Math.Ceiling(h / step)));
             double dx = w / nx;
             double dy = h / ny;
+            double cellDiag = Math.Sqrt(dx * dx + dy * dy);
 
-            var walkable = new bool[ny, nx];
+            // هوامش متكيفة مع حجم الخلية لضمان عبور سمك الجدار (200-350مم) بين عتبة الباب والممر بدون انقطاع!
+            double corrEdgeMargin = Math.Max(360.0, Math.Max(dx, dy) * 0.78);
+            double doorPortalRadius = Math.Max(560.0, Math.Max(dx, dy) * 0.98);
+            double stairCoreInset = Math.Max(140.0, Math.Max(dx, dy) * 0.36);
+
+            var cellType = new byte[ny, nx]; // 0 = محظور (خارج/سلم), 1 = ممر/بوابة باب (أولوية قصوى), 2 = أرضية/غرفة (احتياطي لتجسير الفجوات)
             var centers = new Point3d[ny, nx];
-            var corrPolys = corridors.Select(c => c.Poly).ToList();
+            var corrPolys = activeCorridors.Where(c => c.Poly != null && c.Poly.Count >= 3).Select(c => c.Poly).ToList();
 
-            // جمع كل عتبات الأبواب (أبواب الغرف + أبواب السلالم) لفتح بوابات عبور تربط الممرات ببعضها
             var allDoorThresholds = new List<Point3d>();
             if (rooms != null)
                 foreach (var rm in rooms)
                     if (rm.HasDoor) allDoorThresholds.Add(rm.DoorPoint);
             foreach (var st in stairs)
-                if (st.HasDoor) allDoorThresholds.Add(st.DoorPoint);
+                allDoorThresholds.Add(st.HasDoor ? st.DoorPoint : st.Center);
 
             for (int r = 0; r < ny; r++)
             {
@@ -1570,60 +1605,124 @@ namespace HvacDuctPlugin
                     centers[r, c] = new Point3d(cx, cy, 0.0);
                     Point2d p2 = new Point2d(cx, cy);
 
-                    bool inAnyCorridor = false;
+                    // استبعاد قلب قفص السلم (مع ترك عتبة باب السلم مفتوحة دائماً)
+                    bool nearAnyStairDoor = stairs.Any(st =>
+                        centers[r, c].DistanceTo(st.HasDoor ? st.DoorPoint : st.Center) <= doorPortalRadius);
+
+                    bool strictlyInStair = !nearAnyStairDoor && stairs.Any(st =>
+                        st.Poly != null && st.Poly.Count >= 3 &&
+                        SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(p2, st.Poly) &&
+                        SprinklerPolygonCalculator.DistanceToEdgesMm(p2, st.Poly) > stairCoreInset);
+
+                    if (strictlyInStair) continue;
+
+                    bool inCorridor = false;
                     foreach (var cp in corrPolys)
                     {
-                        if (SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(p2, cp))
+                        if (SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(p2, cp) ||
+                            SprinklerPolygonCalculator.DistanceToEdgesMm(p2, cp) <= corrEdgeMargin)
                         {
-                            inAnyCorridor = true;
+                            inCorridor = true;
                             break;
                         }
                     }
 
-                    // فتح بوابة عبور بقطر 420مم حول كل عتبة باب لربط الغرفة أو السلم بالممر المجاور فقط
-                    bool inDoorPortal = false;
-                    if (!inAnyCorridor)
+                    bool inDoorPortal = !inCorridor && allDoorThresholds.Any(dp => centers[r, c].DistanceTo(dp) <= doorPortalRadius);
+
+                    if (inCorridor || inDoorPortal)
                     {
-                        foreach (var dp in allDoorThresholds)
-                        {
-                            if (Math.Abs(cx - dp.X) <= 420.0 && Math.Abs(cy - dp.Y) <= 420.0)
-                            {
-                                inDoorPortal = true;
-                                break;
-                            }
-                        }
+                        cellType[r, c] = 1;
                     }
-
-                    if (!inAnyCorridor && !inDoorPortal) continue;
-
-                    // استبعاد داخل أقفاص السلالم (ما عدا عتبة باب السلم)
-                    bool strictlyInStair = stairs.Any(st =>
-                        SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(p2, st.Poly) &&
-                        SprinklerPolygonCalculator.DistanceToEdgesMm(p2, st.Poly) > 95.0);
-
-                    if (!strictlyInStair)
-                        walkable[r, c] = true;
+                    else if (floorPoly != null && floorPoly.Count >= 3 &&
+                             SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(p2, floorPoly))
+                    {
+                        cellType[r, c] = 2;
+                    }
+                    else if (rooms != null && rooms.Any(rm =>
+                             rm.Poly != null && rm.Poly.Count >= 3 &&
+                             SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(p2, rm.Poly)))
+                    {
+                        cellType[r, c] = 2;
+                    }
                 }
             }
 
-            (int R, int C) NearestWalkableCell(Point3d targetPt)
+            (int R, int C) NearestCell(Point3d targetPt, bool corridorOnly)
             {
-                // البحث فقط في محيط الباب المجاور (<= 1100مم) حتى لا يقفز المسار عبر جدار إلى ممر بعيد!
                 int bestR = -1, bestC = -1;
-                double bestD = 1150.0;
+                double bestD = double.MaxValue;
                 for (int r = 0; r < ny; r++)
                 {
                     for (int c = 0; c < nx; c++)
                     {
-                        if (!walkable[r, c]) continue;
-                        double d = Math.Abs(centers[r, c].X - targetPt.X) + Math.Abs(centers[r, c].Y - targetPt.Y);
+                        byte t = cellType[r, c];
+                        if (corridorOnly ? (t != 1) : (t == 0)) continue;
+                        double d = centers[r, c].DistanceTo(targetPt);
                         if (d < bestD) { bestD = d; bestR = r; bestC = c; }
                     }
                 }
                 return (bestR, bestC);
             }
 
-            // 2. تشغيل Dijkstra المتعامد على شبكة الطرقة من كل باب سلم
+            int[] dr8 = { -1, 1, 0, 0, -1, -1, 1, 1 };
+            int[] dc8 = { 0, 0, -1, 1, -1, 1, -1, 1 };
+            double[] step8 = { dy, dy, dx, dx, cellDiag, cellDiag, cellDiag, cellDiag };
+
+            void RunDijkstraFromStair(
+                Point3d dpt, bool allowFloorFallback,
+                out double[,] dist, out int[,] pR, out int[,] pC, out int reachedCorridorCells)
+            {
+                dist = new double[ny, nx];
+                pR = new int[ny, nx];
+                pC = new int[ny, nx];
+                for (int r = 0; r < ny; r++)
+                    for (int c = 0; c < nx; c++)
+                    { dist[r, c] = double.MaxValue; pR[r, c] = -1; pC[r, c] = -1; }
+
+                reachedCorridorCells = 0;
+                var startCell = NearestCell(dpt, corridorOnly: !allowFloorFallback);
+                if (startCell.R < 0) startCell = NearestCell(dpt, corridorOnly: false);
+                if (startCell.R < 0) return;
+
+                double initCost = centers[startCell.R, startCell.C].DistanceTo(dpt);
+                var heap = new MinHeap();
+                dist[startCell.R, startCell.C] = initCost;
+                heap.Push(initCost, startCell.R, startCell.C);
+
+                while (heap.Count > 0)
+                {
+                    var cur = heap.Pop();
+                    if (cur.Dist > dist[cur.Row, cur.Col] + 1e-4) continue;
+                    if (cellType[cur.Row, cur.Col] == 1) reachedCorridorCells++;
+
+                    for (int m = 0; m < 8; m++)
+                    {
+                        int nr = cur.Row + dr8[m], nc = cur.Col + dc8[m];
+                        if (nr < 0 || nr >= ny || nc < 0 || nc >= nx) continue;
+                        byte ct = cellType[nr, nc];
+                        if (ct == 0) continue;
+                        if (!allowFloorFallback && ct != 1) continue;
+
+                        // وزن 1.0 للممرات والأبواب، ووزن 3.8 لباقي الأرضية حتى يلتزم المسار بالممرات أينما وُجدت!
+                        double weight = (ct == 1) ? 1.0 : 3.8;
+                        double nd = cur.Dist + step8[m] * weight;
+                        if (nd < dist[nr, nc])
+                        {
+                            dist[nr, nc] = nd;
+                            pR[nr, nc] = cur.Row;
+                            pC[nr, nc] = cur.Col;
+                            heap.Push(nd, nr, nc);
+                        }
+                    }
+                }
+            }
+
+            int totalCorridorCells = 0;
+            for (int r = 0; r < ny; r++)
+                for (int c = 0; c < nx; c++)
+                    if (cellType[r, c] == 1) totalCorridorCells++;
+
+            // 2. تشغيل Dijkstra من كل باب سلم (محاولة 1: الممرات فقط، وإن وُجد انقطاع يتم التفعيل التلقائي للتجسير الموزون!)
             int kCount = stairs.Count;
             var distMaps = new double[kCount][,];
             var parentRowMaps = new int[kCount][,];
@@ -1635,48 +1734,46 @@ namespace HvacDuctPlugin
                 Point3d dpt = stairs[i].HasDoor ? stairs[i].DoorPoint : stairs[i].Center;
                 stairDoors[i] = dpt;
 
-                var dist = new double[ny, nx];
-                var pR = new int[ny, nx];
-                var pC = new int[ny, nx];
-                for (int r = 0; r < ny; r++)
-                    for (int c = 0; c < nx; c++)
-                    { dist[r, c] = double.MaxValue; pR[r, c] = -1; pC[r, c] = -1; }
-
-                var startCell = NearestWalkableCell(dpt);
-                if (startCell.R >= 0)
+                RunDijkstraFromStair(dpt, allowFloorFallback: false, out var d1, out var pr1, out var pc1, out int reached1);
+                if (totalCorridorCells == 0 || reached1 < Math.Max(4, totalCorridorCells * 0.45))
                 {
-                    double initCost = Math.Abs(centers[startCell.R, startCell.C].X - dpt.X) + Math.Abs(centers[startCell.R, startCell.C].Y - dpt.Y);
-                    var heap = new MinHeap();
-                    dist[startCell.R, startCell.C] = initCost;
-                    heap.Push(initCost, startCell.R, startCell.C);
-
-                    int[] drs = { -1, 1, 0, 0 };
-                    int[] dcs = { 0, 0, -1, 1 };
-                    double[] costs = { dy, dy, dx, dx };
-
-                    while (heap.Count > 0)
-                    {
-                        var cur = heap.Pop();
-                        if (cur.Dist > dist[cur.Row, cur.Col] + 1e-4) continue;
-                        for (int m = 0; m < 4; m++)
-                        {
-                            int nr = cur.Row + drs[m], nc = cur.Col + dcs[m];
-                            if (nr < 0 || nr >= ny || nc < 0 || nc >= nx || !walkable[nr, nc]) continue;
-                            double nd = cur.Dist + costs[m];
-                            if (nd < dist[nr, nc])
-                            {
-                                dist[nr, nc] = nd;
-                                pR[nr, nc] = cur.Row;
-                                pC[nr, nc] = cur.Col;
-                                heap.Push(nd, nr, nc);
-                            }
-                        }
-                    }
+                    // الممر مقطوع بباب دخان أو جدار فاصل عن السلم -> استخدام التجسير الموزون (أولوية قصوى للممرات)
+                    RunDijkstraFromStair(dpt, allowFloorFallback: true, out d1, out pr1, out pc1, out _);
                 }
 
-                distMaps[i] = dist;
-                parentRowMaps[i] = pR;
-                parentColMaps[i] = pC;
+                distMaps[i] = d1;
+                parentRowMaps[i] = pr1;
+                parentColMaps[i] = pc1;
+            }
+
+            List<Point3d> SmoothEgressPath(List<Point3d> rawPts)
+            {
+                if (rawPts == null || rawPts.Count <= 2) return rawPts ?? new List<Point3d>();
+                var dedup = new List<Point3d> { rawPts[0] };
+                for (int i = 1; i < rawPts.Count; i++)
+                    if (rawPts[i].DistanceTo(dedup[dedup.Count - 1]) > 35.0)
+                        dedup.Add(rawPts[i]);
+                if (dedup.Count <= 2) return dedup;
+
+                double eps = Math.Max(180.0, Math.Max(dx, dy) * 0.55);
+                return SimplifyPathDouglasPeucker3D(dedup, eps);
+            }
+
+            double ComputeEuclideanLenM(List<Point3d> pts, out double sumDxM, out double sumDyM)
+            {
+                double eu = 0.0;
+                sumDxM = 0.0;
+                sumDyM = 0.0;
+                if (pts == null) return 0.0;
+                for (int k = 0; k < pts.Count - 1; k++)
+                {
+                    eu += pts[k].DistanceTo(pts[k + 1]);
+                    sumDxM += Math.Abs(pts[k + 1].X - pts[k].X);
+                    sumDyM += Math.Abs(pts[k + 1].Y - pts[k].Y);
+                }
+                sumDxM /= 1000.0;
+                sumDyM /= 1000.0;
+                return eu / 1000.0;
             }
 
             List<Point3d> ReconstructCorridorPath(int stairIdx, Point3d fromDoorPt, int startR, int startC)
@@ -1687,34 +1784,26 @@ namespace HvacDuctPlugin
                 int guard = nx * ny + 10;
                 while (cr >= 0 && cc >= 0 && guard-- > 0)
                 {
-                    Point3d gp = centers[cr, cc];
-                    Point3d prev = pts[pts.Count - 1];
-                    if (Math.Abs(gp.X - prev.X) > 5.0 && Math.Abs(gp.Y - prev.Y) > 5.0)
-                        pts.Add(new Point3d(gp.X, prev.Y, 0.0));
-                    pts.Add(gp);
+                    pts.Add(centers[cr, cc]);
                     int nr = parentRowMaps[stairIdx][cr, cc];
                     int nc = parentColMaps[stairIdx][cr, cc];
                     cr = nr;
                     cc = nc;
                 }
-                Point3d lastP = pts[pts.Count - 1];
-                if (Math.Abs(dpt.X - lastP.X) > 5.0 && Math.Abs(dpt.Y - lastP.Y) > 5.0)
-                    pts.Add(new Point3d(dpt.X, lastP.Y, 0.0));
                 pts.Add(dpt);
-                return SimplifyOrthogonalPath(pts);
+                return SmoothEgressPath(pts);
             }
 
-            // حساب المسار المشترك والنهاية المغلقة من أي خلية في الطرقة
+            // حساب الجزء المشترك في الممر (Dead-End / Single-Direction Corridor Leg) من خلية محددة
             (double DeadEndM, List<Point3d> SharedPts) TraceSharedDeadEndFromCell(Point3d originDoor, int r0, int c0)
             {
-                // إيجاد السلم الأقرب لهذه الخلية
                 int nearestIdx = 0;
                 double bestD = double.MaxValue;
                 for (int i = 0; i < kCount; i++)
                 {
                     if (distMaps[i][r0, c0] < bestD) { bestD = distMaps[i][r0, c0]; nearestIdx = i; }
                 }
-                if (bestD > 1e20) return (0.0, new List<Point3d>());
+                if (bestD > 1e20) return (0.0, new List<Point3d> { originDoor });
 
                 var sharedPts = new List<Point3d> { originDoor };
                 int cr = r0, cc = c0;
@@ -1722,39 +1811,35 @@ namespace HvacDuctPlugin
 
                 while (cr >= 0 && cc >= 0 && guard-- > 0)
                 {
-                    Point3d gp = centers[cr, cc];
-                    Point3d prev = sharedPts[sharedPts.Count - 1];
-                    if (Math.Abs(gp.X - prev.X) > 5.0 && Math.Abs(gp.Y - prev.Y) > 5.0)
-                        sharedPts.Add(new Point3d(gp.X, prev.Y, 0.0));
-                    sharedPts.Add(gp);
-
+                    sharedPts.Add(centers[cr, cc]);
                     int nr = parentRowMaps[nearestIdx][cr, cc];
                     int nc = parentColMaps[nearestIdx][cr, cc];
                     if (nr < 0 || nc < 0) break;
 
-                    // إذا كانت هذه الخطوة تقرّب الشخص من ALL السلالم الأخرى أيضاً، فهو ما زال داخل نهاية مغلقة Dead-End!
-                    bool stillDeadEnd = kCount >= 2;
-                    for (int other = 0; other < kCount; other++)
+                    // عند وجود مخرج واحد فقط، كامل المسار هو Common Path؛ وعند مخرجين فأكثر يتوقف عند نقطة التفرع!
+                    bool stillShared = true;
+                    if (kCount >= 2)
                     {
-                        if (other == nearestIdx) continue;
-                        if (distMaps[other][nr, nc] >= distMaps[other][cr, cc] - 2.0)
+                        for (int other = 0; other < kCount; other++)
                         {
-                            stillDeadEnd = false;
-                            break;
+                            if (other == nearestIdx) continue;
+                            if (distMaps[other][nr, nc] >= distMaps[other][cr, cc] - 25.0)
+                            {
+                                stillShared = false;
+                                break;
+                            }
                         }
                     }
 
-                    if (!stillDeadEnd) break;
+                    if (!stillShared) break;
                     cr = nr;
                     cc = nc;
                 }
 
-                var simp = SimplifyOrthogonalPath(sharedPts);
-                double lenMm = 0.0;
-                for (int i = 0; i < simp.Count - 1; i++)
-                    lenMm += Math.Abs(simp[i + 1].X - simp[i].X) + Math.Abs(simp[i + 1].Y - simp[i].Y);
-
-                return (lenMm / 1000.0, simp);
+                if (kCount == 1) sharedPts.Add(stairDoors[nearestIdx]);
+                var simp = SmoothEgressPath(sharedPts);
+                double lenM = ComputeEuclideanLenM(simp, out _, out _);
+                return (lenM, simp);
             }
 
             // 3. تقييم كل الغرف وأبوابها لإيجاد: (أ) أسوأ Travel Distance، (ب) أطول Common Path
@@ -1765,12 +1850,15 @@ namespace HvacDuctPlugin
             {
                 foreach (var rm in rooms)
                 {
+                    if (rm.Poly == null || rm.Poly.Count < 3) continue;
                     Point3d rDoor = rm.HasDoor ? rm.DoorPoint : NearestPointOnPolygon(rm.Center, rm.Poly);
                     var roomPts = BuildWorstPathInsideRoom(rm.Poly, rm.Center, rDoor, wallOffsetMm, out double roomLegM);
-                    var cell = NearestWalkableCell(rDoor);
-                    if (cell.R < 0) continue;
 
-                    double doorSnapM = (Math.Abs(centers[cell.R, cell.C].X - rDoor.X) + Math.Abs(centers[cell.R, cell.C].Y - rDoor.Y)) / 1000.0;
+                    // البحث عن أقرب خلية صالحة للمشي عند باب الغرفة (أولوية لخلايا الممر)
+                    var cell = NearestCell(rDoor, corridorOnly: true);
+                    if (cell.R < 0 || centers[cell.R, cell.C].DistanceTo(rDoor) > Math.Max(2200.0, Math.Max(dx, dy) * 3.5))
+                        cell = NearestCell(rDoor, corridorOnly: false);
+                    if (cell.R < 0) continue;
 
                     var roomRoutes = new List<SolvedTravelRoute>();
                     for (int s = 0; s < kCount; s++)
@@ -1778,27 +1866,20 @@ namespace HvacDuctPlugin
                         if (distMaps[s][cell.R, cell.C] > 1e20) continue;
                         var corrPts = ReconstructCorridorPath(s, rDoor, cell.R, cell.C);
 
-                        // دمج مسار الغرفة الداخلي + مسار الطرقة حتى باب السلم
                         var fullPts = new List<Point3d>(roomPts);
                         for (int k = 1; k < corrPts.Count; k++)
                             fullPts.Add(corrPts[k]);
-                        fullPts = SimplifyOrthogonalPath(fullPts);
 
-                        double sumX = 0.0, sumY = 0.0;
-                        for (int k = 0; k < fullPts.Count - 1; k++)
-                        {
-                            sumX += Math.Abs(fullPts[k + 1].X - fullPts[k].X);
-                            sumY += Math.Abs(fullPts[k + 1].Y - fullPts[k].Y);
-                        }
-
+                        double euM = ComputeEuclideanLenM(fullPts, out double sumX, out double sumY);
                         roomRoutes.Add(new SolvedTravelRoute
                         {
                             StairIndex = s,
                             StairName = stairs[s].Name,
                             DoorPoint = stairDoors[s],
                             PathPoints = fullPts,
-                            TotalDxM = sumX / 1000.0,
-                            TotalDyM = sumY / 1000.0
+                            TotalDxM = sumX,
+                            TotalDyM = sumY,
+                            PathEuclideanM = euM
                         });
                     }
 
@@ -1814,84 +1895,127 @@ namespace HvacDuctPlugin
                         sol.Routes = roomRoutes;
                     }
 
-                    // فحص Common Path لهذه الغرفة (مسار الغرفة + الجزء المشترك في الطرقة)
+                    // Common Path لهذه الغرفة = مسار داخل الغرفة (دائماً مسار وحيد للباب) + الجزء المشترك في الطرقة
                     var deInfo = TraceSharedDeadEndFromCell(rDoor, cell.R, cell.C);
-                    double totalCommonM = roomLegM + deInfo.DeadEndM;
+                    var cpPts = new List<Point3d>(roomPts);
+                    for (int k = 1; k < deInfo.SharedPts.Count; k++) cpPts.Add(deInfo.SharedPts[k]);
+                    double totalCommonM = ComputeEuclideanLenM(cpPts, out _, out _);
                     if (totalCommonM > bestCommonPath)
                     {
                         bestCommonPath = totalCommonM;
                         sol.CommonPathRoomName = rm.Name;
                         sol.MaxCommonPathM = totalCommonM;
-                        var cpPts = new List<Point3d>(roomPts);
-                        for (int k = 1; k < deInfo.SharedPts.Count; k++) cpPts.Add(deInfo.SharedPts[k]);
-                        sol.CommonPathPoints = SimplifyOrthogonalPath(cpPts);
+                        sol.CommonPathPoints = cpPts;
                     }
                 }
             }
 
-            // 4. فحص جميع خلايا الطرقة لاكتشاف أطول Dead-End Corridor (نهاية مغلقة في الطرقة نفسها)
-            double maxDeadEndM = 0.0;
-            for (int r = 0; r < ny; r++)
+            // 4. فحص خلايا الممرات لاكتشاف أطول Dead-End Corridor (فقط عند وجود مخرجين فأكثر)
+            if (kCount >= 2)
             {
-                for (int c = 0; c < nx; c++)
-                {
-                    if (!walkable[r, c]) continue;
-                    var deInfo = TraceSharedDeadEndFromCell(centers[r, c], r, c);
-                    if (deInfo.DeadEndM > maxDeadEndM)
-                    {
-                        maxDeadEndM = deInfo.DeadEndM;
-                        sol.MaxDeadEndM = deInfo.DeadEndM;
-                        sol.DeadEndPoints = deInfo.SharedPts;
-                        sol.DeadEndZoneName = "CORRIDOR";
-                    }
-                }
-            }
-
-            // إذا لم تُدخل غرف (ممرات وسلالم فقط)، نستخدم أبعد نقطة في الطرقة كـ Worst-Case Travel Distance
-            if (sol.Routes.Count == 0)
-            {
-                int bestR = -1, bestC = -1;
-                double bestD = -1.0;
+                double maxDeadEndM = 0.0;
                 for (int r = 0; r < ny; r++)
                 {
                     for (int c = 0; c < nx; c++)
                     {
-                        if (!walkable[r, c]) continue;
-                        double nearD = double.MaxValue;
-                        for (int s = 0; s < kCount; s++)
-                            if (distMaps[s][r, c] < nearD) nearD = distMaps[s][r, c];
-                        if (nearD < 1e20 && nearD > bestD)
-                        { bestD = nearD; bestR = r; bestC = c; }
+                        if (cellType[r, c] != 1) continue;
+                        var deInfo = TraceSharedDeadEndFromCell(centers[r, c], r, c);
+                        if (deInfo.DeadEndM > maxDeadEndM)
+                        {
+                            maxDeadEndM = deInfo.DeadEndM;
+                            sol.MaxDeadEndM = deInfo.DeadEndM;
+                            sol.DeadEndPoints = deInfo.SharedPts;
+                            sol.DeadEndZoneName = "CORRIDOR";
+                        }
+                    }
+                }
+            }
+
+            // 5. إذا لم توجد غرف أو لم ينتج مسار غرفة، نستخدم أبعد نقطة في الممر/الدور كـ Worst-Case Travel Distance + Common Path!
+            if (sol.Routes.Count == 0)
+            {
+                int bestR = -1, bestC = -1;
+                double bestD = -1.0;
+                for (int pass = 0; pass < 2 && bestR < 0; pass++)
+                {
+                    for (int r = 0; r < ny; r++)
+                    {
+                        for (int c = 0; c < nx; c++)
+                        {
+                            if (pass == 0 ? (cellType[r, c] != 1) : (cellType[r, c] == 0)) continue;
+                            double nearD = double.MaxValue;
+                            for (int s = 0; s < kCount; s++)
+                                if (distMaps[s][r, c] < nearD) nearD = distMaps[s][r, c];
+                            if (nearD < 1e20 && nearD > bestD)
+                            { bestD = nearD; bestR = r; bestC = c; }
+                        }
                     }
                 }
 
                 if (bestR >= 0)
                 {
-                    sol.OriginRoomName = "CORRIDOR";
+                    sol.OriginRoomName = hasRealCorridors ? "CORRIDOR" : "FLOOR";
                     sol.WorstPoint = centers[bestR, bestC];
                     var routes = new List<SolvedTravelRoute>();
                     for (int s = 0; s < kCount; s++)
                     {
                         if (distMaps[s][bestR, bestC] > 1e20) continue;
                         var pts = ReconstructCorridorPath(s, sol.WorstPoint, bestR, bestC);
-                        double sx = 0.0, sy = 0.0;
-                        for (int k = 0; k < pts.Count - 1; k++)
-                        { sx += Math.Abs(pts[k + 1].X - pts[k].X); sy += Math.Abs(pts[k + 1].Y - pts[k].Y); }
+                        double euM = ComputeEuclideanLenM(pts, out double sx, out double sy);
                         routes.Add(new SolvedTravelRoute
                         {
                             StairIndex = s,
                             StairName = stairs[s].Name,
                             DoorPoint = stairDoors[s],
                             PathPoints = pts,
-                            TotalDxM = sx / 1000.0,
-                            TotalDyM = sy / 1000.0
+                            TotalDxM = sx,
+                            TotalDyM = sy,
+                            PathEuclideanM = euM
                         });
                     }
                     sol.Routes = routes.OrderBy(rt => rt.TotalLengthM).ToList();
+
+                    if (sol.MaxCommonPathM < 0.2)
+                    {
+                        var cpInfo = TraceSharedDeadEndFromCell(sol.WorstPoint, bestR, bestC);
+                        sol.CommonPathRoomName = sol.OriginRoomName;
+                        sol.MaxCommonPathM = cpInfo.DeadEndM;
+                        sol.CommonPathPoints = cpInfo.SharedPts;
+                    }
                 }
             }
 
             return sol;
+        }
+
+        private static List<Point3d> SimplifyPathDouglasPeucker3D(List<Point3d> seq, double eps)
+        {
+            if (seq.Count <= 2) return new List<Point3d>(seq);
+            Point3d a = seq[0], b = seq[seq.Count - 1];
+            double dx = b.X - a.X, dy = b.Y - a.Y;
+            double L = Math.Sqrt(dx * dx + dy * dy);
+
+            double maxD = -1.0;
+            int maxIdx = 0;
+            for (int i = 1; i < seq.Count - 1; i++)
+            {
+                Point3d p = seq[i];
+                double d = L < 1e-6
+                    ? p.DistanceTo(a)
+                    : Math.Abs(dy * p.X - dx * p.Y + b.X * a.Y - b.Y * a.X) / L;
+                if (d > maxD) { maxD = d; maxIdx = i; }
+            }
+
+            if (maxD > eps)
+            {
+                var left = SimplifyPathDouglasPeucker3D(seq.GetRange(0, maxIdx + 1), eps);
+                var right = SimplifyPathDouglasPeucker3D(seq.GetRange(maxIdx, seq.Count - maxIdx), eps);
+                var res = new List<Point3d>(left.Count + right.Count - 1);
+                for (int i = 0; i < left.Count - 1; i++) res.Add(left[i]);
+                res.AddRange(right);
+                return res;
+            }
+            return new List<Point3d> { a, b };
         }
 
         /// <summary>

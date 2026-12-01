@@ -2761,6 +2761,13 @@ namespace HvacDuctPlugin
                     : (corridors.Count > 0 ? WorstCaseTravelSolver.NearestPointOnPolygon(corridors[0].Center, st.Polygon) : st.Centroid)
             }).ToList();
 
+            // إذا لم يُرصد سلم هروب (مثلاً في الدور الأرضي أو سلم مائل غير معنون)، نرصد مخارج الطوارئ الخارجية تلقائياً!
+            if (stairs.Count == 0)
+            {
+                var autoExits = BuildFallbackExteriorExits(scan, corridors);
+                stairs.AddRange(autoExits);
+            }
+
             var rooms = new List<EgressRoomDoorInfo>();
             int rNo = 1;
             foreach (var rm in scan.LiveRooms.Where(x => x.Kind != ArchSpaceKind.Corridor && x.Kind != ArchSpaceKind.ElevatorLobby && x.AreaM2 >= 3.0))
@@ -2906,11 +2913,15 @@ namespace HvacDuctPlugin
             double defFactor = prof.GroupCode == "A" ? 0.65 : prof.GroupCode == "E" ? 1.90 : prof.GroupCode == "M" ? 5.60 : 14.0;
             var labelGuard = new LabelCollisionGuard(scan, db);
 
+            // ضمان وجود مخارج لحساب مسارات الهروب حتى لو لم يُرصد سلم داخلي (مخارج أرضية تلقائية)
+            var activeExits = stairs.Count > 0 ? stairs : BuildFallbackExteriorExits(scan, corridors);
+
             WorstCaseTravelSolution sol = null;
-            if (dlg.GenEgressPaths && stairs.Count > 0)
+            if (dlg.GenEgressPaths && activeExits.Count > 0)
             {
                 var floorPoly = scan.OuterFloor?.Polygon ?? scan.AllSpaces[0].Polygon;
-                sol = WorstCaseTravelSolver.SolveCorridorAndRoomsNetwork(floorPoly, rooms, corridors, stairs, 300.0);
+                // الالتزام بالممرات كجزء أساسي من شبكة الهروب بدون رسم أي Hatch فوقها!
+                sol = WorstCaseTravelSolver.SolveCorridorAndRoomsNetwork(floorPoly, rooms, corridors, activeExits, 300.0);
             }
 
             int totalPersons = 0;
@@ -2922,35 +2933,12 @@ namespace HvacDuctPlugin
 
                 if (dlg.GenFireWalls)
                 {
-                    // 1. عزل الجدران باللون الأحمر المتقطع السميك (ColorIndex = 1, LS_DASHED2, W = 100mm) مطابق لمخطط MODON DXF المعتمد
+                    // عزل الجدران باللون الأحمر المتقطع السميك (ColorIndex = 1, LS_DASHED2, W = 100mm) — بدون أي Hatch Area على الممرات أو السلالم!
                     foreach (var st in stairs)
                     {
-                        DrawFireRatedLoop(tr, db, space, st.Poly, FireWallRating.Hour2, st.Name);
+                        if (st.Poly != null && st.Poly.Count >= 3 && !st.Name.StartsWith("EXIT-"))
+                            DrawFireRatedLoop(tr, db, space, st.Poly, FireWallRating.Hour2, st.Name);
 
-                        // تهشير بئر سلم الهروب بخطوط مائلة خضراء هادئة (ANSI31, ColorIndex = 114) مطابق لطبقة EXIT STAIR في MODON DXF
-                        if (st.Poly != null && st.Poly.Count >= 3)
-                        {
-                            var sLoop = new DbPolyline(st.Poly.Count);
-                            for (int i = 0; i < st.Poly.Count; i++)
-                                sLoop.AddVertexAt(i, st.Poly[i], 0.0, 0.0, 0.0);
-                            sLoop.Closed = true;
-                            sLoop.Layer = LifeSafetyCatalog.StairLayer;
-                            sLoop.ColorIndex = 114;
-                            space.AppendEntity(sLoop); tr.AddNewlyCreatedDBObject(sLoop, true);
-                            try
-                            {
-                                var shatch = new Hatch { Layer = LifeSafetyCatalog.StairLayer, ColorIndex = 114 };
-                                space.AppendEntity(shatch); tr.AddNewlyCreatedDBObject(shatch, true);
-                                shatch.PatternScale = 420.0;
-                                shatch.SetHatchPattern(HatchPatternType.PreDefined, "ANSI31");
-                                shatch.Associative = false;
-                                shatch.AppendLoop(HatchLoopTypes.Outermost, new ObjectIdCollection { sLoop.ObjectId });
-                                shatch.EvaluateHatch(true);
-                            }
-                            catch { }
-                        }
-
-                        // كتابة FD 90 عند باب السلم المقاوم للحريق (90 دقيقة)
                         if (st.HasDoor)
                         {
                             PlaceGuardedTag(tr, space, LifeSafetyCatalog.TagLayer, st.DoorPoint + new Vector3d(0, -240.0, 0),
@@ -2989,22 +2977,23 @@ namespace HvacDuctPlugin
                     }
                 }
 
-                if (sol != null)
+                if (sol != null && (sol.Routes.Count > 0 || sol.CommonPathPoints.Count >= 2))
                 {
-                    bool hasDistinctCommon = sol.MaxCommonPathM > 0.3 && sol.CommonPathPoints.Count >= 2;
-                    Point3d splitPt = hasDistinctCommon
-                        ? sol.CommonPathPoints[sol.CommonPathPoints.Count - 1]
-                        : sol.WorstPoint;
+                    bool hasCommon = sol.MaxCommonPathM > 0.2 && sol.CommonPathPoints.Count >= 2;
+                    Point3d cpOrigin = hasCommon ? sol.CommonPathPoints[0] : sol.WorstPoint;
+                    Point3d splitPt = hasCommon ? sol.CommonPathPoints[sol.CommonPathPoints.Count - 1] : sol.WorstPoint;
+                    bool sameOriginRoom = hasCommon && sol.Routes.Count > 0 && cpOrigin.DistanceTo(sol.WorstPoint) < 450.0;
+                    bool hasDistinctCommon = sameOriginRoom;
 
-                    if (hasDistinctCommon)
+                    if (hasCommon)
                     {
-                        LifeSafetyCommands.DrawEgressStartCircle(tr, space, sol.WorstPoint, 200.0, 6, isPurpleOrigin: true);
-                        if (splitPt.DistanceTo(sol.WorstPoint) > 250.0)
-                            LifeSafetyCommands.DrawEgressStartCircle(tr, space, splitPt, 185.0, 3, isPurpleOrigin: false);
+                        LifeSafetyCommands.DrawEgressStartCircle(tr, space, cpOrigin, 200.0, 6, isPurpleOrigin: true);
+                        if (sameOriginRoom && splitPt.DistanceTo(cpOrigin) > 250.0)
+                            LifeSafetyCommands.DrawEgressStartCircle(tr, space, splitPt, 185.0, 116, isPurpleOrigin: false);
                     }
-                    else
+                    if (sol.Routes.Count > 0 && !sameOriginRoom)
                     {
-                        LifeSafetyCommands.DrawEgressStartCircle(tr, space, sol.WorstPoint, 200.0, 3, isPurpleOrigin: false);
+                        LifeSafetyCommands.DrawEgressStartCircle(tr, space, sol.WorstPoint, 200.0, 116, isPurpleOrigin: false);
                     }
 
                     // المسار المشترك Common Path باللون البنفسجي مع الأسهم وصندوق [CPT= XX.XX M]
@@ -3118,7 +3107,7 @@ namespace HvacDuctPlugin
                     ObjectId feDef = DuctTerminalsCommands.GetOrCreateBlock(
                         tr, db, "LS_SYM_FE", () => LifeSafetyCommands.BuildSymbolLocal(LifeSafetySymbolType.FE, isPreview: false));
 
-                    foreach (var st in stairs)
+                    foreach (var st in activeExits)
                     {
                         Point3d dPt = st.HasDoor ? st.DoorPoint : st.Center;
                         Vector3d outDir = (st.Center - dPt).Length > 10.0 ? (st.Center - dPt).GetNormal() : Vector3d.YAxis;
@@ -3232,6 +3221,94 @@ namespace HvacDuctPlugin
             ed.WriteMessage(
                 $"\n[Auto LS DXF] Complete! Stairs={stairs.Count}, Total Load={totalPersons}P, " +
                 $"EXIT={exitCountPlaced}, EM={emCountPlaced}, FE={feCountPlaced}, Worst Travel={(sol != null ? sol.NearestExitM : 0.0):0.0}m.");
+        }
+
+        /// <summary>
+        /// يكتشف مخارج الطوارئ الخارجية تلقائياً عندما لا يحتوي الدور على سلم هروب داخلي (مثل الدور الأرضي)
+        /// حتى تُحسب وتُرسم مسارات Travel Distance و Common Path دائماً دون توقف!
+        /// </summary>
+        private static List<EscapeStairInfo> BuildFallbackExteriorExits(
+            ArchPlanScanResult scan, List<EgressCorridorZone> corridors)
+        {
+            var exits = new List<EscapeStairInfo>();
+            var outerPoly = scan.OuterFloor?.Polygon;
+            var exitCandidates = new List<Point3d>();
+
+            // 1. البحث عن أبواب خارجية (تقع على محيط الدور الخارجي أو مفتوحة على الخارج من جهة واحدة)
+            foreach (var d in scan.Doors)
+            {
+                bool isExterior = (d.SwingsIntoSpace == null || d.ApproachFromSpace == null);
+                if (!isExterior && outerPoly != null && outerPoly.Count >= 3)
+                    isExterior = SprinklerPolygonCalculator.DistanceToEdgesMm(new Point2d(d.Position.X, d.Position.Y), outerPoly) <= 650.0;
+                if (isExterior)
+                    exitCandidates.Add(d.Position);
+            }
+
+            // اختيار أبعد بابين/مخرجين عن بعضهما (يمثلان المخرج الرئيسي والمخرج البديل)
+            if (exitCandidates.Count >= 2)
+            {
+                Point3d pA = exitCandidates[0], pB = exitCandidates[1];
+                double bestSep = -1.0;
+                for (int i = 0; i < exitCandidates.Count; i++)
+                {
+                    for (int j = i + 1; j < exitCandidates.Count; j++)
+                    {
+                        double dist = exitCandidates[i].DistanceTo(exitCandidates[j]);
+                        if (dist > bestSep) { bestSep = dist; pA = exitCandidates[i]; pB = exitCandidates[j]; }
+                    }
+                }
+                exits.Add(MakePointExit(1, "EXIT-01", pA));
+                if (bestSep > 2000.0) exits.Add(MakePointExit(2, "EXIT-02", pB));
+                return exits;
+            }
+            if (exitCandidates.Count == 1)
+            {
+                exits.Add(MakePointExit(1, "EXIT-01", exitCandidates[0]));
+                return exits;
+            }
+
+            // 2. إذا لم تُرصد أبواب خارجية، نأخذ أبعد نقطتين على أطراف الممر أو محيط الدور كمخرجين تلقائيين
+            var polySrc = (corridors != null && corridors.Count > 0 && corridors[0].Poly != null && corridors[0].Poly.Count >= 3)
+                ? corridors[0].Poly
+                : (outerPoly ?? scan.AllSpaces[0].Polygon);
+
+            if (polySrc != null && polySrc.Count >= 2)
+            {
+                Point2d a = polySrc[0], b = polySrc[1];
+                double maxD = -1.0;
+                for (int i = 0; i < polySrc.Count; i++)
+                {
+                    for (int j = i + 1; j < polySrc.Count; j++)
+                    {
+                        double d = polySrc[i].GetDistanceTo(polySrc[j]);
+                        if (d > maxD) { maxD = d; a = polySrc[i]; b = polySrc[j]; }
+                    }
+                }
+                exits.Add(MakePointExit(1, "EXIT-01", new Point3d(a.X, a.Y, 0.0)));
+                if (maxD > 3000.0) exits.Add(MakePointExit(2, "EXIT-02", new Point3d(b.X, b.Y, 0.0)));
+            }
+
+            return exits;
+        }
+
+        private static EscapeStairInfo MakePointExit(int idx, string name, Point3d pt)
+        {
+            const double r = 220.0;
+            return new EscapeStairInfo
+            {
+                Index = idx,
+                Name = name,
+                Center = pt,
+                HasDoor = true,
+                DoorPoint = pt,
+                Poly = new List<Point2d>
+                {
+                    new Point2d(pt.X - r, pt.Y - r),
+                    new Point2d(pt.X + r, pt.Y - r),
+                    new Point2d(pt.X + r, pt.Y + r),
+                    new Point2d(pt.X - r, pt.Y + r)
+                }
+            };
         }
 
         private static void DrawFireRatedLoop(
