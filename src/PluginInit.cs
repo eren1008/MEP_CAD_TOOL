@@ -27,6 +27,7 @@ using AcadApp = Autodesk.AutoCAD.ApplicationServices.Application;
 [assembly: CommandClass(typeof(HvacDuctPlugin.FireSuppressionCommands))]
 [assembly: CommandClass(typeof(HvacDuctPlugin.FirePumpCalculatorCommands))]
 [assembly: CommandClass(typeof(HvacDuctPlugin.FireAlarmAndCoCommands))]
+[assembly: CommandClass(typeof(HvacDuctPlugin.ElectricalElvCommands))]
 [assembly: CommandClass(typeof(HvacDuctPlugin.LifeSafetyCommands))]
 [assembly: CommandClass(typeof(HvacDuctPlugin.AutoDuctDesignCommands))]
 [assembly: CommandClass(typeof(HvacDuctPlugin.ArchPlanScannerCommands))]
