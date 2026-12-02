@@ -3087,31 +3087,8 @@ namespace HvacDuctPlugin
                 CreateLayer(tr, lt, ScanColumnLayer, 8);        // رمادي: الأعمدة الإنشائية (ARCH-COLUMNS)
                 CreateLayer(tr, lt, ScanFloorLayer, 5);         // أزرق: الحدود الخارجية للدور (ARCH-FLOOR-OUTLINE)
                 CreateLayer(tr, lt, ScanTagLayer, 7);           // أبيض: التسميات والمساحات (ARCH-LABELS)
-                if (drawShaftsAndCols)
-                {
-                    foreach (var sh in scan.Shafts)
-                    {
-                        if (sh.Polygon == null || sh.Polygon.Count < 3) continue;
-                        var sPl = new DbPolyline(sh.Polygon.Count);
-                        for (int i = 0; i < sh.Polygon.Count; i++) sPl.AddVertexAt(i, sh.Polygon[i], 0.0, 18.0, 18.0);
-                        sPl.Closed = true; sPl.Layer = ScanShaftLayer; sPl.ColorIndex = 6;
-                        space.AppendEntity(sPl); tr.AddNewlyCreatedDBObject(sPl, true);
-                        createdIds.Add(sPl.ObjectId);
-                    }
-                    foreach (var col in scan.Columns)
-                    {
-                        if (col.Polygon == null || col.Polygon.Count < 3) continue;
-                        var cPl = new DbPolyline(col.Polygon.Count);
-                        for (int i = 0; i < col.Polygon.Count; i++) cPl.AddVertexAt(i, col.Polygon[i], 0.0, 14.0, 14.0);
-                        cPl.Closed = true; cPl.Layer = ScanColumnLayer; cPl.ColorIndex = 8;
-                        space.AppendEntity(cPl); tr.AddNewlyCreatedDBObject(cPl, true);
-                        createdIds.Add(cPl.ObjectId);
-                    }
-                }
-
                 tr.Commit();
             }
-            return createdIds;
         }
 
         private static void CreateLayer(Transaction tr, LayerTable lt, string name, short colorIdx)
@@ -3585,6 +3562,28 @@ namespace HvacDuctPlugin
                     }
                 }
 
+                if (drawShaftsAndCols)
+                {
+                    foreach (var sh in scan.Shafts)
+                    {
+                        if (sh.Polygon == null || sh.Polygon.Count < 3) continue;
+                        var sPl = new DbPolyline(sh.Polygon.Count);
+                        for (int i = 0; i < sh.Polygon.Count; i++) sPl.AddVertexAt(i, sh.Polygon[i], 0.0, 18.0, 18.0);
+                        sPl.Closed = true; sPl.Layer = ScanShaftLayer; sPl.ColorIndex = 6;
+                        space.AppendEntity(sPl); tr.AddNewlyCreatedDBObject(sPl, true);
+                        createdIds.Add(sPl.ObjectId);
+                    }
+                    foreach (var col in scan.Columns)
+                    {
+                        if (col.Polygon == null || col.Polygon.Count < 3) continue;
+                        var cPl = new DbPolyline(col.Polygon.Count);
+                        for (int i = 0; i < col.Polygon.Count; i++) cPl.AddVertexAt(i, col.Polygon[i], 0.0, 14.0, 14.0);
+                        cPl.Closed = true; cPl.Layer = ScanColumnLayer; cPl.ColorIndex = 8;
+                        space.AppendEntity(cPl); tr.AddNewlyCreatedDBObject(cPl, true);
+                        createdIds.Add(cPl.ObjectId);
+                    }
+                }
+
                 // رسم علامات تنبيه صفراء عند أي غرفة بدون باب لتسهيل المراجعة والتعديل
                 foreach (var iss in scan.Issues.Where(x => x.Code == "DOORLESS_ROOM"))
                 {
@@ -3599,6 +3598,7 @@ namespace HvacDuctPlugin
 
                 tr.Commit();
             }
+            return createdIds;
         }
 
         private static Point3d FindNonOverlappingTagPoint(DetectedArchSpace sp, List<ArchTextRect> existingBoxes)
@@ -4055,7 +4055,7 @@ namespace HvacDuctPlugin
 
                     // نسخ العناصر إلى داخل البلوك المعماري ARCH_MODEL وحذف النسخ المفككة
                     var idMap = new IdMapping();
-                    db.DeepCloneObjects(archEntityIds, btrId, idMap, isPrimary: false);
+                    db.DeepCloneObjects(archEntityIds, btrId, idMap, false);
 
                     foreach (ObjectId oldId in archEntityIds)
                     {
