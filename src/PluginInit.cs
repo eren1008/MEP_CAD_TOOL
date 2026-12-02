@@ -319,6 +319,7 @@ namespace HvacDuctPlugin
 
             wallPanel.Items.Add(CreateRibbonButton("Scan Arch\nPlan", "SCAN_ARCH_PLAN "));
             wallPanel.Items.Add(CreateRibbonButton("Edit Arch\nScan", "EDIT_ARCH_SCAN "));
+            wallPanel.Items.Add(CreateRibbonButton("Build Arch\nModel", "BUILD_ARCH_MODEL "));
 
             wallPanel.Items.Add(CreateRibbonButton("Auto Life\nSafety Plan", "AUTO_LIFE_SAFETY_PLAN "));
             wallPanel.Items.Add(CreateRibbonButton("Fire Barrier\nWalls", "LS_FIRE_WALL "));
