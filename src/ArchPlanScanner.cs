@@ -116,8 +116,6 @@ namespace HvacDuctPlugin
     {
         public DetectedArchSpace OuterFloor { get; set; }
         public bool UsedPreScannedLayers { get; set; }
-        public bool UsedArchModelBlock { get; set; }
-        public Dictionary<string, int> ScannedLayerBreakdown { get; } = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         public List<ArchScanIssue> Issues { get; } = new List<ArchScanIssue>();
         public List<DetectedArchSpace> AllSpaces { get; } = new List<DetectedArchSpace>();
         public List<DetectedArchSpace> Corridors { get; } = new List<DetectedArchSpace>();
@@ -144,36 +142,21 @@ namespace HvacDuctPlugin
     }
 
     /// <summary>
-    /// قارئ المخطط المعماري الذكي (v11.0):
+    /// قارئ المخطط المعماري الذكي (v10.0):
     /// يستخرج الغرف والطرقة والسلالم والأبواب من الخطوط المفككة أو البلوكات ويلصق الحدود بدقة ملليمترية على الجدران الداخلية!
     /// </summary>
     public static class ArchPlanScanner
     {
-        // طبقات النموذج المعماري الموحد (`ARCH`) المقروء للإنسان والبرنامج معاً
-        public const string ScanRoomLayer = "ARCH-ROOMS";
-        public const string ScanCorridorLayer = "ARCH-CORRIDORS";
-        public const string ScanStairLayer = "ARCH-STAIRS";
-        public const string ScanDoorLayer = "ARCH-DOORS";
-        public const string ScanShaftLayer = "ARCH-SHAFTS";
-        public const string ScanColumnLayer = "ARCH-COLUMNS";
-        public const string ScanFloorLayer = "ARCH-FLOOR-OUTLINE";
-        public const string ScanTagLayer = "ARCH-LABELS";
-        public const string ArchBlockPrefix = "ARCH_MODEL";
-        public const string ArchXDataApp = "MEP_ARCH_MODEL";
-
-        // أسماء الطبقات السابقة للتوافق العكسي الكامل
-        public const string LegacyRoomLayer = "ARCH-SCAN-ROOM";
-        public const string LegacyCorridorLayer = "ARCH-SCAN-CORR";
-        public const string LegacyStairLayer = "ARCH-SCAN-STAIR";
-        public const string LegacyDoorLayer = "ARCH-SCAN-DOOR";
-        public const string LegacyTagLayer = "ARCH-SCAN-TAG";
+        public const string ScanRoomLayer = "ARCH-SCAN-ROOM";
+        public const string ScanCorridorLayer = "ARCH-SCAN-CORR";
+        public const string ScanStairLayer = "ARCH-SCAN-STAIR";
+        public const string ScanDoorLayer = "ARCH-SCAN-DOOR";
+        public const string ScanTagLayer = "ARCH-SCAN-TAG";
 
         private static readonly string[] IgnoredMepPrefixes =
         {
             "M-DUCT", "M-SMOKE", "M-HVAC", "P-FIRE", "P-CHW", "P-PVC", "P-PPR", "P-HDPE",
-            "P-PIPE", "P-DRAIN", "P-WATER", "FA-", "CO-", "LS-", "E-POWER", "E-LIGHT", "ELV-",
-            "MEP-LEGEND", "ARCH-SCAN-", "ARCH-ROOMS", "ARCH-CORRIDORS", "ARCH-STAIRS",
-            "ARCH-DOORS", "ARCH-SHAFTS", "ARCH-COLUMNS", "ARCH-FLOOR-OUTLINE", "ARCH-LABELS"
+            "P-PIPE", "P-DRAIN", "P-WATER", "FA-", "CO-", "LS-", "MEP-LEGEND", "ARCH-SCAN-"
         };
 
         private static readonly string[] IgnoredNonWallKeywords =
@@ -254,10 +237,85 @@ namespace HvacDuctPlugin
                 tr.Commit();
             }
 
-            // 1.5 كشف جميع زوايا الجدران (1°–180°) وتعلّم سماكات الجدران الفعلية في اللوحة (15سم / 20سم / 25سم / 30سم)
-            // مع الإبقاء على الإحداثيات الحقيقية في العالم بدون تدوير قد يسبّب أي انحراف رقمي في المباني المائلة أو متعددة الأجنحة!
+            // 1.5 كشف زاوية ميل المبنى الرئيسية (0°, 30°, 45°, أو أي زاوية مائلة) وتدوير الإحداثيات مؤقتاً لتصبح متعامدة 100%
             double domAngleRad = DetectDominantBuildingAngleRad(allSegments, res);
             res.DominantAngleRad = domAngleRad;
+            bool isTilted = Math.Abs(domAngleRad) > (1.5 * Math.PI / 180.0);
+            Point2d pivot = Point2d.Origin;
+
+            if (isTilted && allSegments.Count > 0)
+            {
+                double sx = 0.0, sy = 0.0;
+                int cnt = 0;
+                foreach (var s in allSegments)
+                {
+                    sx += s.A.X + s.B.X;
+                    sy += s.A.Y + s.B.Y;
+                    cnt += 2;
+                }
+                if (cnt > 0) pivot = new Point2d(sx / cnt, sy / cnt);
+
+                for (int i = 0; i < allSegments.Count; i++)
+                {
+                    var s = allSegments[i];
+                    s.A = RotatePoint2d(s.A, pivot, -domAngleRad);
+                    s.B = RotatePoint2d(s.B, pivot, -domAngleRad);
+                    allSegments[i] = s;
+                }
+
+                for (int i = 0; i < allArcs.Count; i++)
+                {
+                    var a = allArcs[i];
+                    a.Center = RotatePoint2d(a.Center, pivot, -domAngleRad);
+                    a.StartPt = RotatePoint2d(a.StartPt, pivot, -domAngleRad);
+                    a.EndPt = RotatePoint2d(a.EndPt, pivot, -domAngleRad);
+                    a.StartAngle -= domAngleRad;
+                    a.EndAngle -= domAngleRad;
+                    allArcs[i] = a;
+                }
+
+                for (int i = 0; i < doorSealSegments.Count; i++)
+                {
+                    doorSealSegments[i] = (
+                        RotatePoint2d(doorSealSegments[i].A, pivot, -domAngleRad),
+                        RotatePoint2d(doorSealSegments[i].B, pivot, -domAngleRad));
+                }
+
+                for (int i = 0; i < textItems.Count; i++)
+                {
+                    textItems[i] = (RotatePoint2d(textItems[i].Pos, pivot, -domAngleRad), textItems[i].Text);
+                }
+
+                foreach (var d in res.Doors)
+                {
+                    Point2d p2 = RotatePoint2d(new Point2d(d.Position.X, d.Position.Y), pivot, -domAngleRad);
+                    Point2d h2 = RotatePoint2d(new Point2d(d.HingePoint.X, d.HingePoint.Y), pivot, -domAngleRad);
+                    Point2d s2 = RotatePoint2d(new Point2d(d.StrikePoint.X, d.StrikePoint.Y), pivot, -domAngleRad);
+                    d.Position = new Point3d(p2.X, p2.Y, 0.0);
+                    d.HingePoint = new Point3d(h2.X, h2.Y, 0.0);
+                    d.StrikePoint = new Point3d(s2.X, s2.Y, 0.0);
+                    d.Rotation -= domAngleRad;
+                    d.SwingDirection = RotateVector3d(d.SwingDirection, -domAngleRad);
+                }
+
+                foreach (var col in res.Columns)
+                {
+                    col.Polygon = col.Polygon.Select(p => RotatePoint2d(p, pivot, -domAngleRad)).ToList();
+                    Point2d c2 = RotatePoint2d(new Point2d(col.Center.X, col.Center.Y), pivot, -domAngleRad);
+                    col.Center = new Point3d(c2.X, c2.Y, 0.0);
+                    SprinklerPolygonCalculator.GetBounds(col.Polygon, out double cx1, out double cy1, out double cx2, out double cy2);
+                    col.MinX = cx1; col.MinY = cy1; col.MaxX = cx2; col.MaxY = cy2;
+                }
+
+                foreach (var sp in closedPolySpaces)
+                {
+                    sp.Polygon = sp.Polygon.Select(p => RotatePoint2d(p, pivot, -domAngleRad)).ToList();
+                    Point2d c2 = RotatePoint2d(new Point2d(sp.Centroid.X, sp.Centroid.Y), pivot, -domAngleRad);
+                    sp.Centroid = new Point3d(c2.X, c2.Y, 0.0);
+                    SprinklerPolygonCalculator.GetBounds(sp.Polygon, out double sx1, out double sy1, out double sx2, out double sy2);
+                    sp.MinX = sx1; sp.MinY = sy1; sp.MaxX = sx2; sp.MaxY = sy2;
+                }
+            }
 
             // 2. كشف الأبواب الحقيقية (زاوية فتح 26° إلى 138° — يشمل أبواب 45° و 90°) وعزل ضلف الأبواب عن الجدران
             var doorLeafIndices = DetectGeometricDoorsAndRemoveLeaves(allArcs, allSegments, res.Doors, doorSealSegments, res);
@@ -401,6 +459,56 @@ namespace HvacDuctPlugin
 
             // 6. ربط كل باب بالغرفتين/الممرين على جانبيه (Door-to-Door Connectivity) وتحديد اتجاه الفتح مع الهروب
             LinkDoorsToAdjacentSpaces(res);
+
+            // 7. إعادة تدوير كافة المضلعات والأبواب والأعمدة والجدران إلى زاوية المبنى الأصلية (+domAngleRad)
+            if (isTilted)
+            {
+                foreach (var sp in res.AllSpaces)
+                {
+                    sp.Polygon = sp.Polygon.Select(p => RotatePoint2d(p, pivot, domAngleRad)).ToList();
+                    Point2d c2 = RotatePoint2d(new Point2d(sp.Centroid.X, sp.Centroid.Y), pivot, domAngleRad);
+                    sp.Centroid = new Point3d(c2.X, c2.Y, 0.0);
+                    SprinklerPolygonCalculator.GetBounds(sp.Polygon, out double sx1, out double sy1, out double sx2, out double sy2);
+                    sp.MinX = sx1; sp.MinY = sy1; sp.MaxX = sx2; sp.MaxY = sy2;
+                }
+
+                if (res.OuterFloor != null)
+                {
+                    res.OuterFloor.Polygon = res.OuterFloor.Polygon.Select(p => RotatePoint2d(p, pivot, domAngleRad)).ToList();
+                    Point2d oc2 = RotatePoint2d(new Point2d(res.OuterFloor.Centroid.X, res.OuterFloor.Centroid.Y), pivot, domAngleRad);
+                    res.OuterFloor.Centroid = new Point3d(oc2.X, oc2.Y, 0.0);
+                    SprinklerPolygonCalculator.GetBounds(res.OuterFloor.Polygon, out double ox1, out double oy1, out double ox2, out double oy2);
+                    res.OuterFloor.MinX = ox1; res.OuterFloor.MinY = oy1; res.OuterFloor.MaxX = ox2; res.OuterFloor.MaxY = oy2;
+                }
+
+                foreach (var d in res.Doors)
+                {
+                    Point2d p2 = RotatePoint2d(new Point2d(d.Position.X, d.Position.Y), pivot, domAngleRad);
+                    Point2d h2 = RotatePoint2d(new Point2d(d.HingePoint.X, d.HingePoint.Y), pivot, domAngleRad);
+                    Point2d s2 = RotatePoint2d(new Point2d(d.StrikePoint.X, d.StrikePoint.Y), pivot, domAngleRad);
+                    d.Position = new Point3d(p2.X, p2.Y, 0.0);
+                    d.HingePoint = new Point3d(h2.X, h2.Y, 0.0);
+                    d.StrikePoint = new Point3d(s2.X, s2.Y, 0.0);
+                    d.Rotation += domAngleRad;
+                    d.SwingDirection = RotateVector3d(d.SwingDirection, domAngleRad);
+                }
+
+                foreach (var col in res.Columns)
+                {
+                    col.Polygon = col.Polygon.Select(p => RotatePoint2d(p, pivot, domAngleRad)).ToList();
+                    Point2d c2 = RotatePoint2d(new Point2d(col.Center.X, col.Center.Y), pivot, domAngleRad);
+                    col.Center = new Point3d(c2.X, c2.Y, 0.0);
+                    SprinklerPolygonCalculator.GetBounds(col.Polygon, out double cx1, out double cy1, out double cx2, out double cy2);
+                    col.MinX = cx1; col.MinY = cy1; col.MaxX = cx2; col.MaxY = cy2;
+                }
+
+                for (int i = 0; i < res.WallSegments.Count; i++)
+                {
+                    res.WallSegments[i] = (
+                        RotatePoint2d(res.WallSegments[i].A, pivot, domAngleRad),
+                        RotatePoint2d(res.WallSegments[i].B, pivot, domAngleRad));
+                }
+            }
 
             foreach (var sp in res.AllSpaces)
                 UpdatePlanBounds(res, sp.MinX, sp.MinY, sp.MaxX, sp.MaxY);
@@ -761,10 +869,8 @@ namespace HvacDuctPlugin
             ArchPlanScanResult res)
         {
             if (ent == null || depth > 3) return;
-            string rawLayer = ent.Layer ?? "0";
-            string lyr = rawLayer.ToUpperInvariant();
+            string lyr = (ent.Layer ?? "0").ToUpperInvariant();
             if (IsMepGeneratedLayer(lyr)) return;
-            res.ScannedLayerBreakdown[rawLayer] = res.ScannedLayerBreakdown.TryGetValue(rawLayer, out int lc) ? lc + 1 : 1;
 
             if (ent is DBText dt)
             {
@@ -1400,7 +1506,7 @@ namespace HvacDuctPlugin
             if (barrierSegs.Count < 4) return result;
 
             // =========================================================================
-            // المحرك الجذري الجديد (v11.0): استخراج الفراغات هندسياً بالمتجهات الصافية (Exact Vector Planar Faces)
+            // المحرك الجذري الجديد (v10.0): استخراج الفراغات هندسياً بالمتجهات الصافية (Exact Vector Planar Faces)
             // يعمل بدقة 0.000مم على أي زاوية من 1° إلى 180° وحتى في المباني متعددة الأجنحة المائلة بدون أي تدرّج أو قص!
             // =========================================================================
             var vectorSpaces = ExtractSpacesExactVectorPlanar(
@@ -3079,39 +3185,13 @@ namespace HvacDuctPlugin
             using (Transaction tr = db.TransactionManager.StartTransaction())
             {
                 LayerTable lt = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
-                CreateLayer(tr, lt, ScanRoomLayer, 4);          // سماوي: الغرف (ARCH-ROOMS)
-                CreateLayer(tr, lt, ScanCorridorLayer, 3);      // أخضر: الطرقات والممرات (ARCH-CORRIDORS)
-                CreateLayer(tr, lt, ScanStairLayer, 2);         // أصفر: سلالم الهروب (ARCH-STAIRS)
-                CreateLayer(tr, lt, ScanDoorLayer, 1);          // أحمر: الأبواب واتجاه الفتح (ARCH-DOORS)
-                CreateLayer(tr, lt, ScanShaftLayer, 6);         // ماجنتا: المناور والمصاعد (ARCH-SHAFTS)
-                CreateLayer(tr, lt, ScanColumnLayer, 8);        // رمادي: الأعمدة الإنشائية (ARCH-COLUMNS)
-                CreateLayer(tr, lt, ScanFloorLayer, 5);         // أزرق: الحدود الخارجية للدور (ARCH-FLOOR-OUTLINE)
-                CreateLayer(tr, lt, ScanTagLayer, 7);           // أبيض: التسميات والمساحات (ARCH-LABELS)
-                if (drawShaftsAndCols)
-                {
-                    foreach (var sh in scan.Shafts)
-                    {
-                        if (sh.Polygon == null || sh.Polygon.Count < 3) continue;
-                        var sPl = new DbPolyline(sh.Polygon.Count);
-                        for (int i = 0; i < sh.Polygon.Count; i++) sPl.AddVertexAt(i, sh.Polygon[i], 0.0, 18.0, 18.0);
-                        sPl.Closed = true; sPl.Layer = ScanShaftLayer; sPl.ColorIndex = 6;
-                        space.AppendEntity(sPl); tr.AddNewlyCreatedDBObject(sPl, true);
-                        createdIds.Add(sPl.ObjectId);
-                    }
-                    foreach (var col in scan.Columns)
-                    {
-                        if (col.Polygon == null || col.Polygon.Count < 3) continue;
-                        var cPl = new DbPolyline(col.Polygon.Count);
-                        for (int i = 0; i < col.Polygon.Count; i++) cPl.AddVertexAt(i, col.Polygon[i], 0.0, 14.0, 14.0);
-                        cPl.Closed = true; cPl.Layer = ScanColumnLayer; cPl.ColorIndex = 8;
-                        space.AppendEntity(cPl); tr.AddNewlyCreatedDBObject(cPl, true);
-                        createdIds.Add(cPl.ObjectId);
-                    }
-                }
-
+                CreateLayer(tr, lt, ScanRoomLayer, 4);
+                CreateLayer(tr, lt, ScanCorridorLayer, 3);
+                CreateLayer(tr, lt, ScanStairLayer, 2);
+                CreateLayer(tr, lt, ScanDoorLayer, 1);
+                CreateLayer(tr, lt, ScanTagLayer, 7);
                 tr.Commit();
             }
-            return createdIds;
         }
 
         private static void CreateLayer(Transaction tr, LayerTable lt, string name, short colorIdx)
@@ -3128,9 +3208,8 @@ namespace HvacDuctPlugin
         }
 
         /// <summary>
-        /// يقرأ النموذج المعماري الموحد (`ARCH_MODEL` Block) أو الطبقات المعمارية المولّدة (`ARCH-ROOMS`, `ARCH-CORRIDORS`,
-        /// `ARCH-STAIRS`, `ARCH-DOORS`, `ARCH-SHAFTS`, `ARCH-COLUMNS`, `ARCH-FLOOR-OUTLINE`) بعد تعديل المستخدم
-        /// حتى تعمل عليها جميع أوامر الحريق والتكييف والإنذار والسلامة والكهرباء بدقة 100%!
+        /// يقرأ الحدود والأبواب التي قام المستخدم بتعديلها يدوياً على طبقات ARCH-SCAN-ROOM / CORR / STAIR / DOOR
+        /// حتى يعتمد عليها في جميع مخططات الحريق والتكييف والإنذار والسلامة والكهرباء مباشرة!
         /// </summary>
         private static bool TryLoadPreScannedFromDrawing(
             Database db,
@@ -3142,127 +3221,6 @@ namespace HvacDuctPlugin
             var preSpaces = new List<DetectedArchSpace>();
             var preDoors = new List<DetectedArchDoor>();
             var rawTexts = new List<(Point2d Pos, string Text)>();
-            bool foundArchBlock = false;
-
-            bool IsRoomLyr(string l) => l == ScanRoomLayer || l == LegacyRoomLayer;
-            bool IsCorrLyr(string l) => l == ScanCorridorLayer || l == LegacyCorridorLayer;
-            bool IsStairLyr(string l) => l == ScanStairLayer || l == LegacyStairLayer;
-            bool IsDoorLyr(string l) => l == ScanDoorLayer || l == LegacyDoorLayer;
-            bool IsShaftLyr(string l) => l == ScanShaftLayer;
-            bool IsColLyr(string l) => l == ScanColumnLayer;
-            bool IsFloorLyr(string l) => l == ScanFloorLayer;
-            bool IsTagLyr(string l) => l == ScanTagLayer || l == LegacyTagLayer;
-
-            void ExtractFromEntity(Transaction tr, Entity ent, Matrix3d xf, int depth)
-            {
-                if (ent == null || depth > 3) return;
-                string lyr = (ent.Layer ?? "").ToUpperInvariant();
-
-                if (ent is BlockReference br)
-                {
-                    string bName = GetEffectiveBlockName(tr, br).ToUpperInvariant();
-                    if (bName.StartsWith(ArchBlockPrefix))
-                    {
-                        foundArchBlock = true;
-                        ObjectId btrId = br.IsDynamicBlock ? br.DynamicBlockTableRecord : br.BlockTableRecord;
-                        if (!btrId.IsNull && tr.GetObject(btrId, OpenMode.ForRead) is BlockTableRecord btr && !btr.IsLayout)
-                        {
-                            Matrix3d childXf = xf * br.BlockTransform;
-                            foreach (ObjectId cid in btr)
-                            {
-                                if (cid.IsNull || cid.IsErased) continue;
-                                Entity ce = tr.GetObject(cid, OpenMode.ForRead) as Entity;
-                                if (ce != null) ExtractFromEntity(tr, ce, childXf, depth + 1);
-                            }
-                        }
-                        return;
-                    }
-                }
-
-                if (ent is DBText dt)
-                {
-                    string t = CleanMText(dt.TextString);
-                    Point3d p = dt.Position.TransformBy(xf);
-                    if (!string.IsNullOrWhiteSpace(t) && !IsTagLyr(lyr))
-                        rawTexts.Add((new Point2d(p.X, p.Y), t));
-                }
-                else if (ent is MText mt)
-                {
-                    string t = CleanMText(mt.Text);
-                    Point3d p = mt.Location.TransformBy(xf);
-                    if (!string.IsNullOrWhiteSpace(t) && !IsTagLyr(lyr))
-                        rawTexts.Add((new Point2d(p.X, p.Y), t));
-                }
-                else if (ent is DbPolyline pl && (IsRoomLyr(lyr) || IsCorrLyr(lyr) || IsStairLyr(lyr) || IsShaftLyr(lyr) || IsColLyr(lyr) || IsFloorLyr(lyr)))
-                {
-                    if (pl.NumberOfVertices < 3) return;
-                    var rawPoly = SprinklerPolygonCalculator.ExtractPolygonPoints(pl);
-                    var poly = rawPoly.Select(pt =>
-                    {
-                        Point3d tp = new Point3d(pt.X, pt.Y, 0.0).TransformBy(xf);
-                        return new Point2d(tp.X, tp.Y);
-                    }).ToList();
-
-                    double areaM2 = SprinklerPolygonCalculator.ComputeAreaM2(poly);
-                    if (areaM2 < 0.04 || areaM2 > 100000.0) return;
-                    SprinklerPolygonCalculator.GetBounds(poly, out double x1, out double y1, out double x2, out double y2);
-
-                    if (IsColLyr(lyr))
-                    {
-                        AddColumnIfUnique(res.Columns, pl.ObjectId, x1, y1, x2, y2, lyr, poly);
-                        return;
-                    }
-
-                    if (IsFloorLyr(lyr))
-                    {
-                        res.OuterFloor = new DetectedArchSpace
-                        {
-                            PolylineId = pl.ObjectId,
-                            Polygon = poly,
-                            Centroid = new Point3d((x1 + x2) * 0.5, (y1 + y2) * 0.5, 0.0),
-                            MinX = x1, MinY = y1, MaxX = x2, MaxY = y2,
-                            AreaM2 = areaM2,
-                            LayerName = lyr,
-                            Kind = ArchSpaceKind.OuterFloorBoundary,
-                            CleanTitle = "FLOOR BOUNDARY",
-                            IsAutoExtracted = false
-                        };
-                        return;
-                    }
-
-                    if (areaM2 < 1.2) return;
-                    ArchSpaceKind kind = IsStairLyr(lyr) ? ArchSpaceKind.ExitStair
-                        : (IsCorrLyr(lyr) ? ArchSpaceKind.Corridor
-                        : (IsShaftLyr(lyr) ? ArchSpaceKind.ServiceShaft : ArchSpaceKind.GenericLiveRoom));
-
-                    preSpaces.Add(new DetectedArchSpace
-                    {
-                        PolylineId = pl.ObjectId,
-                        Polygon = poly,
-                        Centroid = new Point3d((x1 + x2) * 0.5, (y1 + y2) * 0.5, 0.0),
-                        MinX = x1, MinY = y1, MaxX = x2, MaxY = y2,
-                        AreaM2 = areaM2,
-                        LayerName = lyr,
-                        Kind = kind,
-                        IsAutoExtracted = false
-                    });
-                }
-                else if (ent is Circle cir && IsDoorLyr(lyr))
-                {
-                    Point3d c3 = cir.Center.TransformBy(xf);
-                    preDoors.Add(new DetectedArchDoor
-                    {
-                        ObjectId = cir.ObjectId,
-                        Position = new Point3d(c3.X, c3.Y, 0.0),
-                        HingePoint = new Point3d(c3.X - 450.0, c3.Y, 0.0),
-                        StrikePoint = new Point3d(c3.X + 450.0, c3.Y, 0.0),
-                        WidthMm = 900.0,
-                        LayerName = lyr,
-                        BlockName = "ARCH_MODEL_DOOR",
-                        DetectedByGeometry = true
-                    });
-                }
-            }
 
             using (Transaction tr = db.TransactionManager.StartTransaction())
             {
@@ -3273,7 +3231,60 @@ namespace HvacDuctPlugin
                 {
                     if (id.IsNull || id.IsErased) continue;
                     Entity ent = tr.GetObject(id, OpenMode.ForRead) as Entity;
-                    if (ent != null) ExtractFromEntity(tr, ent, Matrix3d.Identity, 0);
+                    if (ent == null) continue;
+                    string lyr = (ent.Layer ?? "").ToUpperInvariant();
+
+                    if (ent is DBText dt)
+                    {
+                        string t = CleanMText(dt.TextString);
+                        if (!string.IsNullOrWhiteSpace(t) && lyr != ScanTagLayer)
+                            rawTexts.Add((new Point2d(dt.Position.X, dt.Position.Y), t));
+                    }
+                    else if (ent is MText mt)
+                    {
+                        string t = CleanMText(mt.Text);
+                        if (!string.IsNullOrWhiteSpace(t) && lyr != ScanTagLayer)
+                            rawTexts.Add((new Point2d(mt.Location.X, mt.Location.Y), t));
+                    }
+                    else if (ent is DbPolyline pl && (lyr == ScanRoomLayer || lyr == ScanCorridorLayer || lyr == ScanStairLayer))
+                    {
+                        if (pl.NumberOfVertices < 3) continue;
+                        var poly = SprinklerPolygonCalculator.ExtractPolygonPoints(pl);
+                        double areaM2 = SprinklerPolygonCalculator.ComputeAreaM2(poly);
+                        if (areaM2 < 1.2 || areaM2 > 50000.0) continue;
+
+                        SprinklerPolygonCalculator.GetBounds(poly, out double x1, out double y1, out double x2, out double y2);
+                        // تجاهل الخط الداخلي المزدوج (Inner Offset Line) إذا كان هناك مضلع خارجي يحيط به على نفس الطبقة
+                        ArchSpaceKind kind = lyr == ScanStairLayer
+                            ? ArchSpaceKind.ExitStair
+                            : (lyr == ScanCorridorLayer ? ArchSpaceKind.Corridor : ArchSpaceKind.GenericLiveRoom);
+
+                        preSpaces.Add(new DetectedArchSpace
+                        {
+                            PolylineId = pl.ObjectId,
+                            Polygon = poly,
+                            Centroid = new Point3d((x1 + x2) * 0.5, (y1 + y2) * 0.5, 0.0),
+                            MinX = x1, MinY = y1, MaxX = x2, MaxY = y2,
+                            AreaM2 = areaM2,
+                            LayerName = lyr,
+                            Kind = kind,
+                            IsAutoExtracted = false
+                        });
+                    }
+                    else if (ent is Circle cir && lyr == ScanDoorLayer)
+                    {
+                        preDoors.Add(new DetectedArchDoor
+                        {
+                            ObjectId = cir.ObjectId,
+                            Position = new Point3d(cir.Center.X, cir.Center.Y, 0.0),
+                            HingePoint = new Point3d(cir.Center.X - 450.0, cir.Center.Y, 0.0),
+                            StrikePoint = new Point3d(cir.Center.X + 450.0, cir.Center.Y, 0.0),
+                            WidthMm = 900.0,
+                            LayerName = lyr,
+                            BlockName = "EDITED_SCAN_DOOR",
+                            DetectedByGeometry = true
+                        });
+                    }
                 }
                 tr.Commit();
             }
@@ -3290,9 +3301,9 @@ namespace HvacDuctPlugin
                     outer != sp &&
                     outer.LayerName == sp.LayerName &&
                     outer.AreaM2 > sp.AreaM2 &&
-                    outer.AreaM2 <= sp.AreaM2 * 1.48 &&
+                    outer.AreaM2 <= sp.AreaM2 * 1.45 &&
                     SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(new Point2d(sp.Centroid.X, sp.Centroid.Y), outer.Polygon) &&
-                    SprinklerPolygonCalculator.DistanceToEdgesMm(new Point2d(sp.Centroid.X, sp.Centroid.Y), outer.Polygon) > 55.0);
+                    SprinklerPolygonCalculator.DistanceToEdgesMm(new Point2d(sp.Centroid.X, sp.Centroid.Y), outer.Polygon) > 60.0);
 
                 if (!isInnerOffset)
                     filteredSpaces.Add(sp);
@@ -3302,16 +3313,11 @@ namespace HvacDuctPlugin
                 return false;
 
             res.UsedPreScannedLayers = true;
-            res.UsedArchModelBlock = foundArchBlock;
             res.ExtractedFromLooseLines = false;
             res.Doors.AddRange(preDoors);
 
             foreach (var sp in filteredSpaces)
             {
-                // بناء مقاطع الجدران من مضلع الغرفة حتى يعمل التوجيه المعماري واحترام الجدران والأبواب بدقة!
-                for (int i = 0; i < sp.Polygon.Count; i++)
-                    res.WallSegments.Add((sp.Polygon[i], sp.Polygon[(i + 1) % sp.Polygon.Count]));
-
                 var insideTexts = rawTexts
                     .Where(ti =>
                         ti.Pos.X >= sp.MinX - 80.0 && ti.Pos.X <= sp.MaxX + 80.0 &&
@@ -3337,7 +3343,6 @@ namespace HvacDuctPlugin
                 ClassifySpaceSmart(sp, new List<Seg2D>(), defaultOccGroupCode, defaultOccFactor, res);
                 if (presetKind == ArchSpaceKind.ExitStair) { sp.Kind = ArchSpaceKind.ExitStair; sp.CleanTitle = "EXIT STAIR"; sp.OccGroupCode = "EXIT"; sp.OccLoadFactor = 0.0; }
                 else if (presetKind == ArchSpaceKind.Corridor) { sp.Kind = ArchSpaceKind.Corridor; sp.CleanTitle = "CORRIDOR"; }
-                else if (presetKind == ArchSpaceKind.ServiceShaft) { sp.Kind = ArchSpaceKind.ServiceShaft; sp.CleanTitle = "MEP SHAFT"; sp.OccGroupCode = "SHAFT"; sp.OccLoadFactor = 0.0; }
 
                 res.AllSpaces.Add(sp);
                 if (sp.Kind == ArchSpaceKind.ExitStair) { res.Stairs.Add(sp); res.ProtectedRooms.Add(sp); }
@@ -3420,7 +3425,7 @@ namespace HvacDuctPlugin
         /// يرسم حدود الغرف والطرقات والسلالم بنمط Double-Line احترافي قابل للتعديل مرة واحدة من المستخدم
         /// + دوائر الأبواب وأسهم الفتح + علامات التنبيه بالأخطاء إن وجدت
         /// </summary>
-        public static List<ObjectId> DrawDetectedBoundariesOnDrawing(
+        public static void DrawDetectedBoundariesOnDrawing(
             Database db,
             ArchPlanScanResult scan,
             bool drawRooms,
@@ -3428,30 +3433,14 @@ namespace HvacDuctPlugin
             bool drawStairs,
             bool drawDoors,
             bool doubleLineWalls = true,
-            double doubleLineOffsetMm = 100.0,
-            bool drawShaftsAndCols = true)
+            double doubleLineOffsetMm = 100.0)
         {
             EnsureScanLayersExist(db);
 
-            var createdIds = new List<ObjectId>();
             using (Transaction tr = db.TransactionManager.StartTransaction())
             {
                 BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
                 int idx = 1;
-
-                // رسم المحيط الخارجي للدور على طبقة ARCH-FLOOR-OUTLINE
-                if (scan.OuterFloor != null && scan.OuterFloor.Polygon != null && scan.OuterFloor.Polygon.Count >= 3)
-                {
-                    var fPl = new DbPolyline(scan.OuterFloor.Polygon.Count);
-                    for (int i = 0; i < scan.OuterFloor.Polygon.Count; i++)
-                        fPl.AddVertexAt(i, scan.OuterFloor.Polygon[i], 0.0, 28.0, 28.0);
-                    fPl.Closed = true;
-                    fPl.Layer = ScanFloorLayer;
-                    fPl.ColorIndex = 5;
-                    space.AppendEntity(fPl);
-                    tr.AddNewlyCreatedDBObject(fPl, true);
-                    createdIds.Add(fPl.ObjectId);
-                }
 
                 foreach (var sp in scan.AllSpaces)
                 {
@@ -3475,7 +3464,6 @@ namespace HvacDuctPlugin
                     pl.ColorIndex = col;
                     space.AppendEntity(pl);
                     tr.AddNewlyCreatedDBObject(pl, true);
-                    createdIds.Add(pl.ObjectId);
 
                     // 2. الخط الداخلي الموازي (Double-Line Inner Wall Face بمسافة 100مم)
                     if (doubleLineWalls)
@@ -3501,7 +3489,6 @@ namespace HvacDuctPlugin
                                             innerPl.ConstantWidth = 8.0;
                                             space.AppendEntity(innerPl);
                                             tr.AddNewlyCreatedDBObject(innerPl, true);
-                                            createdIds.Add(innerPl.ObjectId);
                                         }
                                         else
                                         {
@@ -3532,7 +3519,6 @@ namespace HvacDuctPlugin
                     };
                     space.AppendEntity(mt);
                     tr.AddNewlyCreatedDBObject(mt, true);
-                    createdIds.Add(mt.ObjectId);
                     idx++;
                 }
 
@@ -3548,7 +3534,6 @@ namespace HvacDuctPlugin
                         };
                         space.AppendEntity(c);
                         tr.AddNewlyCreatedDBObject(c, true);
-                        createdIds.Add(c.ObjectId);
 
                         Vector3d sw = door.SwingDirection.Length > 0.1
                             ? door.SwingDirection.GetNormal()
@@ -3561,9 +3546,9 @@ namespace HvacDuctPlugin
                         var shaft = new Line(aStart, aTip) { Layer = ScanDoorLayer, ColorIndex = swCol };
                         var head1 = new Line(aTip, aTip - sw * 85.0 + swPerp * 45.0) { Layer = ScanDoorLayer, ColorIndex = swCol };
                         var head2 = new Line(aTip, aTip - sw * 85.0 - swPerp * 45.0) { Layer = ScanDoorLayer, ColorIndex = swCol };
-                        space.AppendEntity(shaft); tr.AddNewlyCreatedDBObject(shaft, true); createdIds.Add(shaft.ObjectId);
-                        space.AppendEntity(head1); tr.AddNewlyCreatedDBObject(head1, true); createdIds.Add(head1.ObjectId);
-                        space.AppendEntity(head2); tr.AddNewlyCreatedDBObject(head2, true); createdIds.Add(head2.ObjectId);
+                        space.AppendEntity(shaft); tr.AddNewlyCreatedDBObject(shaft, true);
+                        space.AppendEntity(head1); tr.AddNewlyCreatedDBObject(head1, true);
+                        space.AppendEntity(head2); tr.AddNewlyCreatedDBObject(head2, true);
 
                         string swingTag = door.SwingsIntoSpace != null
                             ? (door.SwingsIntoSpace.Kind == ArchSpaceKind.ExitStair ? "→STAIR" : (door.SwingsIntoSpace.Kind == ArchSpaceKind.Corridor ? "→CORR" : "→IN"))
@@ -3580,7 +3565,6 @@ namespace HvacDuctPlugin
                         };
                         space.AppendEntity(lbl);
                         tr.AddNewlyCreatedDBObject(lbl, true);
-                        createdIds.Add(lbl.ObjectId);
                         dNo++;
                     }
                 }
@@ -3645,7 +3629,7 @@ namespace HvacDuctPlugin
 
         public ArchPlanScanPreviewDialog(ArchPlanScanResult scan)
         {
-            Title = "Smart Arch Plan Scanner — Wall-Snapped Rooms, Corridors, Stairs & Doors (v11.0)";
+            Title = "Smart Arch Plan Scanner — Wall-Snapped Rooms, Corridors, Stairs & Doors (v10.0)";
             Width = 560;
             SizeToContent = SizeToContent.Height;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
@@ -3762,23 +3746,11 @@ namespace HvacDuctPlugin
                 Margin = new Thickness(0, 0, 0, 8)
             });
 
-            string topLyrs = scan.ScannedLayerBreakdown.Count > 0
-                ? string.Join(", ", scan.ScannedLayerBreakdown.OrderByDescending(kv => kv.Value).Take(5).Select(kv => $"{kv.Key}({kv.Value})"))
-                : "Auto";
-            root.Children.Add(new TextBlock
-            {
-                Text = $"• Scanned Architectural Layers ({scan.ScannedLayerBreakdown.Count}): {topLyrs}",
-                FontSize = 11.2,
-                Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(175, 205, 235)),
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 0, 0, 6)
-            });
-
-            _chkDoubleLine = MakeChk("Draw Editable Double-Line Walls (100mm — عدّل الحدود ثم اضغط Build Arch Model)", true);
-            _chkRooms = MakeChk("Draw Room Boundaries on layer ARCH-ROOMS (Cyan)", true);
-            _chkCorridors = MakeChk("Draw Corridor Boundaries on layer ARCH-CORRIDORS (Green)", true);
-            _chkStairs = MakeChk("Draw Stair Enclosures on layer ARCH-STAIRS (Yellow)", true);
-            _chkDoors = MakeChk("Draw Door Location Circles & Swing Arrows on layer ARCH-DOORS (Red)", true);
+            _chkDoubleLine = MakeChk("Draw Editable Double-Line Room/Corridor/Stair Walls (100mm — قابل للتعديل لمرة واحدة)", true);
+            _chkRooms = MakeChk("Draw Room Boundaries on layer ARCH-SCAN-ROOM (Cyan)", true);
+            _chkCorridors = MakeChk("Draw Corridor Boundaries on layer ARCH-SCAN-CORR (Green)", true);
+            _chkStairs = MakeChk("Draw Stair Enclosures on layer ARCH-SCAN-STAIR (Yellow)", true);
+            _chkDoors = MakeChk("Draw Door Location Circles & Swing Arrows on layer ARCH-SCAN-DOOR (Red)", true);
 
             root.Children.Add(_chkDoubleLine);
             root.Children.Add(_chkRooms);
@@ -3879,8 +3851,7 @@ namespace HvacDuctPlugin
                         {
                             if (id.IsNull || id.IsErased) continue;
                             Entity ent = tr.GetObject(id, OpenMode.ForRead) as Entity;
-                            string ul = (ent?.Layer ?? "").ToUpperInvariant();
-                            if (ul.StartsWith("ARCH-SCAN-") || ul.StartsWith("ARCH-ROOMS") || ul.StartsWith("ARCH-CORRIDORS") || ul.StartsWith("ARCH-STAIRS") || ul.StartsWith("ARCH-DOORS") || ul.StartsWith("ARCH-SHAFTS") || ul.StartsWith("ARCH-COLUMNS") || ul.StartsWith("ARCH-FLOOR-OUTLINE") || ul.StartsWith("ARCH-LABELS"))
+                            if (ent != null && (ent.Layer ?? "").StartsWith("ARCH-SCAN-", StringComparison.OrdinalIgnoreCase))
                             {
                                 ent.UpgradeOpen();
                                 ent.Erase();
@@ -3969,175 +3940,6 @@ namespace HvacDuctPlugin
                     ed.WriteMessage($"\n  -> Double-line {choice} boundary added on {lyr}.");
                 }
             }
-        }
-
-        /// <summary>
-        /// أمر بناء النموذج المعماري الموحد (`BUILD_ARCH_MODEL`):
-        /// يجمع كل الحدود المعدّلة على طبقات `ARCH-*` في بلوك معماري نظيف باسم `ARCH_MODEL` + بيانات XData + جدول حصر الغرف
-        /// ليكون مفهوماً لأي مهندس يفتح الملف وجاهزاً لجميع أوامر التصميم الأوتوماتيكي (حريق / تكييف / إنذار / سلامة / كهرباء) فوراً!
-        /// </summary>
-        [CommandMethod("BUILD_ARCH_MODEL")]
-        public void BuildUnifiedArchModelBlock()
-        {
-            if (!LicenseGuard.EnsureAuthorized()) return;
-            Document doc = AcadApp.DocumentManager.MdiActiveDocument;
-            Database db = doc.Database;
-            Editor ed = doc.Editor;
-
-            ArchPlanScanner.EnsureScanLayersExist(db);
-
-            // جمع كافة عناصر طبقات النموذج المعماري ARCH-* (أو ARCH-SCAN-*)
-            var archEntityIds = new ObjectIdCollection();
-            using (Transaction tr = db.TransactionManager.StartTransaction())
-            {
-                BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForRead);
-                foreach (ObjectId id in space)
-                {
-                    if (id.IsNull || id.IsErased) continue;
-                    Entity ent = tr.GetObject(id, OpenMode.ForRead) as Entity;
-                    if (ent == null) continue;
-                    string u = (ent.Layer ?? "").ToUpperInvariant();
-                    if (u.StartsWith("ARCH-ROOMS") || u.StartsWith("ARCH-CORRIDORS") ||
-                        u.StartsWith("ARCH-STAIRS") || u.StartsWith("ARCH-DOORS") ||
-                        u.StartsWith("ARCH-SHAFTS") || u.StartsWith("ARCH-COLUMNS") ||
-                        u.StartsWith("ARCH-FLOOR-OUTLINE") || u.StartsWith("ARCH-LABELS") ||
-                        u.StartsWith("ARCH-SCAN-"))
-                    {
-                        archEntityIds.Add(id);
-                    }
-                }
-                tr.Commit();
-            }
-
-            if (archEntityIds.Count == 0)
-            {
-                ed.WriteMessage("\n[Build Arch Model] No ARCH-* boundaries found yet. Running SCAN_ARCH_PLAN first...");
-                ScanLooseArchitecturalPlan();
-                return;
-            }
-
-            // قراءة وتحليل النموذج المعماري للتحقق من جودته قبل التغليف في بلوك ARCH_MODEL
-            ArchPlanScanResult scan = ArchPlanScanner.Scan(db, archEntityIds.Cast<ObjectId>(), "B", 14.0);
-            if (scan.AllSpaces.Count == 0)
-            {
-                ed.WriteMessage("\n[Build Arch Model] Could not validate enclosed spaces on ARCH-* layers.");
-                return;
-            }
-
-            // سؤال المهندس: هل يريد تغليفها في بلوك واحد باسم ARCH_MODEL أم إبقاءها مفتوحة؟
-            var pko = new PromptKeywordOptions(
-                $"\n[Build Arch Model] Validated {scan.AllSpaces.Count} Spaces, {scan.Corridors.Count} Corridors, {scan.Stairs.Count} Stairs, {scan.Doors.Count} Doors. Pack into unified 'ARCH_MODEL' block + Space Schedule? [Yes/No] <Yes>: ");
-            pko.Keywords.Add("Yes");
-            pko.Keywords.Add("No");
-            pko.Keywords.Default = "Yes";
-            pko.AllowNone = true;
-
-            PromptResult pkr = ed.GetKeywords(pko);
-            if (pkr.Status == PromptStatus.Cancel) return;
-            bool packBlock = pkr.Status != PromptStatus.OK || pkr.StringResult == "Yes";
-
-            using (Transaction tr = db.TransactionManager.StartTransaction())
-            {
-                BlockTable bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForWrite);
-                BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
-
-                if (packBlock)
-                {
-                    string blkName = $"{ArchPlanScanner.ArchBlockPrefix}_{DateTime.Now:HHmmss}";
-                    var btr = new BlockTableRecord
-                    {
-                        Name = blkName,
-                        Origin = Point3d.Origin,
-                        Comments = $"Unified Architectural Model: {scan.AllSpaces.Count} Spaces, {scan.Corridors.Count} Corridors, {scan.Stairs.Count} Stairs, {scan.Doors.Count} Doors"
-                    };
-                    ObjectId btrId = bt.Add(btr);
-                    tr.AddNewlyCreatedDBObject(btr, true);
-
-                    // نسخ العناصر إلى داخل البلوك المعماري ARCH_MODEL وحذف النسخ المفككة
-                    var idMap = new IdMapping();
-                    db.DeepCloneObjects(archEntityIds, btrId, idMap, isPrimary: false);
-
-                    foreach (ObjectId oldId in archEntityIds)
-                    {
-                        if (!oldId.IsNull && !oldId.IsErased)
-                            (tr.GetObject(oldId, OpenMode.ForWrite) as Entity)?.Erase();
-                    }
-
-                    var modelRef = new BlockReference(Point3d.Origin, btrId)
-                    {
-                        Layer = ArchPlanScanner.ScanFloorLayer
-                    };
-                    space.AppendEntity(modelRef);
-                    tr.AddNewlyCreatedDBObject(modelRef, true);
-                    LifeSafetyCatalog.AttachXData(
-                        tr, db, modelRef, "ARCH_MODEL", blkName,
-                        $"Spaces:{scan.AllSpaces.Count}|Corr:{scan.Corridors.Count}|Stairs:{scan.Stairs.Count}|Doors:{scan.Doors.Count}",
-                        scan.AllSpaces.Sum(s => s.AreaM2), scan.Doors.Count);
-                }
-
-                // إدراج جدول حصر الفراغات المعمارية المعتمد بجانب المخطط ليفهمه أي مهندس فوراً
-                double w1 = 900.0, w2 = 2400.0, w3 = 1450.0, w4 = 1250.0, totalW = w1 + w2 + w3 + w4;
-                double titleH = 520.0, rowH = 340.0;
-                double x0 = scan.PlanMaxX + 700.0, yCur = scan.PlanMaxY;
-
-                void AddBox(double a, double b, double c, double d, double th, short col)
-                {
-                    var pl = new DbPolyline(4);
-                    pl.AddVertexAt(0, new Point2d(a, b), 0, th, th);
-                    pl.AddVertexAt(1, new Point2d(c, b), 0, th, th);
-                    pl.AddVertexAt(2, new Point2d(c, d), 0, th, th);
-                    pl.AddVertexAt(3, new Point2d(a, d), 0, th, th);
-                    pl.Closed = true; pl.Layer = ArchPlanScanner.ScanTagLayer; pl.ColorIndex = col;
-                    space.AppendEntity(pl); tr.AddNewlyCreatedDBObject(pl, true);
-                }
-                void AddTxt(string t, double x, double y, double h, AttachmentPoint att, short col)
-                {
-                    var mt = new MText { Layer = ArchPlanScanner.ScanTagLayer, Location = new Point3d(x, y, 0), TextHeight = h, Attachment = att, ColorIndex = col, Contents = t };
-                    space.AppendEntity(mt); tr.AddNewlyCreatedDBObject(mt, true);
-                }
-
-                AddBox(x0, yCur - titleH, x0 + totalW, yCur, 16.0, 4);
-                AddTxt("UNIFIED ARCHITECTURAL MODEL SCHEDULE (ARCH_MODEL)", x0 + totalW * 0.5, yCur - titleH * 0.5, 138.0, AttachmentPoint.MiddleCenter, 4);
-                yCur -= titleH;
-
-                // Header row
-                AddBox(x0, yCur - rowH, x0 + totalW, yCur, 10.0, 7);
-                AddTxt("NO.", x0 + w1 * 0.5, yCur - rowH * 0.5, 98.0, AttachmentPoint.MiddleCenter, 2);
-                AddTxt("SPACE / ROOM NAME", x0 + w1 + 110.0, yCur - rowH * 0.5, 98.0, AttachmentPoint.MiddleLeft, 2);
-                AddTxt("AREA (m²)", x0 + w1 + w2 + w3 * 0.5, yCur - rowH * 0.5, 98.0, AttachmentPoint.MiddleCenter, 2);
-                AddTxt("DOORS", x0 + w1 + w2 + w3 + w4 * 0.5, yCur - rowH * 0.5, 98.0, AttachmentPoint.MiddleCenter, 2);
-                yCur -= rowH;
-
-                int rNo = 1;
-                foreach (var sp in scan.AllSpaces)
-                {
-                    double yBot = yCur - rowH, yMid = yCur - rowH * 0.5;
-                    short rCol = sp.Kind == ArchSpaceKind.ExitStair ? (short)2 : (sp.Kind == ArchSpaceKind.Corridor ? (short)3 : (short)7);
-                    var hl = new Line(new Point3d(x0, yBot, 0), new Point3d(x0 + totalW, yBot, 0)) { Layer = ArchPlanScanner.ScanTagLayer, ColorIndex = 8 };
-                    space.AppendEntity(hl); tr.AddNewlyCreatedDBObject(hl, true);
-
-                    AddTxt($"{rNo:00}", x0 + w1 * 0.5, yMid, 92.0, AttachmentPoint.MiddleCenter, rCol);
-                    AddTxt($"{sp.CleanTitle} [{sp.OccGroupCode}]", x0 + w1 + 110.0, yMid, 92.0, AttachmentPoint.MiddleLeft, rCol);
-                    AddTxt($"{sp.AreaM2:0.00}", x0 + w1 + w2 + w3 * 0.5, yMid, 92.0, AttachmentPoint.MiddleCenter, rCol);
-                    AddTxt($"{sp.ConnectedDoors.Count}", x0 + w1 + w2 + w3 + w4 * 0.5, yMid, 92.0, AttachmentPoint.MiddleCenter, sp.ConnectedDoors.Count > 0 ? (short)3 : (short)1);
-                    yCur = yBot;
-                    rNo++;
-                }
-
-                // Vertical grid dividers & outer border
-                double yTopTable = scan.PlanMaxY - titleH;
-                foreach (double vx in new[] { x0 + w1, x0 + w1 + w2, x0 + w1 + w2 + w3 })
-                {
-                    var vl = new Line(new Point3d(vx, yTopTable, 0), new Point3d(vx, yCur, 0)) { Layer = ArchPlanScanner.ScanTagLayer, ColorIndex = 8 };
-                    space.AppendEntity(vl); tr.AddNewlyCreatedDBObject(vl, true);
-                }
-                AddBox(x0, yCur, x0 + totalW, scan.PlanMaxY, 18.0, 4);
-
-                tr.Commit();
-            }
-
-            ed.WriteMessage(
-                $"\n[Build Arch Model] SUCCESS! Unified 'ARCH_MODEL' block + Architectural Schedule created ({scan.AllSpaces.Count} spaces, {scan.Doors.Count} doors). Ready for all MEP/Fire/LS/ELV commands!");
         }
 
     }
