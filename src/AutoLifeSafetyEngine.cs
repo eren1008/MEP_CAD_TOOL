@@ -546,34 +546,8 @@ namespace HvacDuctPlugin
             Transaction tr, Database db, BlockTableRecord space,
             Point3d center, string title, string grpCode, double factor, double areaM2, int persons)
         {
-            // ضبط حجم الرمز ديناميكياً ليناسب الغرف الصغيرة والكبيرة
-            double scale = areaM2 < 20.0 ? 0.65 : areaM2 > 120.0 ? 1.15 : 0.90;
-            double r = 240.0 * scale;
-            double boxX1 = center.X + r + 45.0 * scale;
-            double boxX2 = center.X + r + 1020.0 * scale;
-            double topY = center.Y + r;
-            double botY = center.Y - r;
-            double pBot = botY - 210.0 * scale;
-
-            var cOuter = new Circle(center, Vector3d.ZAxis, r) { Layer = LifeSafetyCatalog.OccLoadLayer, ColorIndex = 4 };
-            space.AppendEntity(cOuter);
-            tr.AddNewlyCreatedDBObject(cOuter, true);
-
-            LifeSafetyCatalog.AttachXData(tr, db, cOuter, "OCC_LOAD", grpCode, $"{title} ({factor:0.00} m²/P)", areaM2, persons);
-
-            AddTxt(tr, space, $"{factor:0.00}", new Point3d(center.X, center.Y + 45.0 * scale, 0), 92.0 * scale, AttachmentPoint.MiddleCenter, 7);
-            AddTxt(tr, space, "m²/P", new Point3d(center.X, center.Y - 62.0 * scale, 0), 75.0 * scale, AttachmentPoint.MiddleCenter, 4);
-
-            AddLn(tr, space, center.X + r, center.Y, boxX1, center.Y, 4);
-            AddBox(tr, space, boxX1, botY, boxX2, topY, 10.0 * scale, 4);
-            AddLn(tr, space, boxX1, center.Y, boxX2, center.Y, 4);
-
-            double midX = (boxX1 + boxX2) * 0.5;
-            AddTxt(tr, space, $"{title} [{grpCode}]", new Point3d(midX, (center.Y + topY) * 0.5, 0), 82.0 * scale, AttachmentPoint.MiddleCenter, 2);
-            AddTxt(tr, space, $"Area: {areaM2:0.0} m²", new Point3d(midX, (center.Y + botY) * 0.5, 0), 88.0 * scale, AttachmentPoint.MiddleCenter, 7);
-
-            AddBox(tr, space, center.X - r, pBot, boxX2, botY - 20.0 * scale, 12.0 * scale, 3);
-            AddTxt(tr, space, $"OCCUPANTS: {persons} P", new Point3d((center.X - r + boxX2) * 0.5, (pBot + botY - 20.0 * scale) * 0.5, 0), 92.0 * scale, AttachmentPoint.MiddleCenter, 3);
+            LifeSafetyCommands.DrawDividedOccupantCircle(
+                tr, db, space, center, factor, areaM2, persons, grpCode, title);
         }
 
         private static Point3d FindFarthestCornerFromStairs(DetectedArchSpace room, List<DetectedArchSpace> stairs)
@@ -583,7 +557,6 @@ namespace HvacDuctPlugin
 
             foreach (Point2d v in room.Polygon)
             {
-                // إزاحة بسيطة 450 مم للداخل عن الركن
                 Vector3d toC = (room.Centroid - new Point3d(v.X, v.Y, 0.0));
                 Point3d testPt = toC.Length > 600.0
                     ? new Point3d(v.X, v.Y, 0.0) + toC.GetNormal() * 450.0
@@ -616,18 +589,20 @@ namespace HvacDuctPlugin
                 ranked.Add((st, target, aIn ? elA : elB, dx, dy, dx + dy));
             }
 
+            LifeSafetyCommands.DrawEgressStartCircle(tr, space, personPt, 195.0, 3, isPurpleOrigin: false);
+
             var top2 = ranked.OrderBy(r => r.TotM).Take(2).ToList();
             for (int i = 0; i < top2.Count; i++)
             {
                 var rt = top2[i];
                 bool pass = rt.TotM <= maxTravelM + 0.05;
-                short col = !pass ? (short)1 : (i == 0 ? (short)3 : (short)30);
+                short col = !pass ? (short)1 : (short)3;
                 string lyr = pass ? LifeSafetyCatalog.TravelPassLayer : LifeSafetyCatalog.TravelFailLayer;
 
                 var pl = new DbPolyline(3);
-                pl.AddVertexAt(0, new Point2d(personPt.X, personPt.Y), 0, 30.0, 30.0);
-                pl.AddVertexAt(1, new Point2d(rt.Elbow.X, rt.Elbow.Y), 0, 30.0, 30.0);
-                pl.AddVertexAt(2, new Point2d(rt.Target.X, rt.Target.Y), 0, 30.0, 30.0);
+                pl.AddVertexAt(0, new Point2d(personPt.X, personPt.Y), 0, 52.0, 52.0);
+                pl.AddVertexAt(1, new Point2d(rt.Elbow.X, rt.Elbow.Y), 0, 52.0, 52.0);
+                pl.AddVertexAt(2, new Point2d(rt.Target.X, rt.Target.Y), 0, 52.0, 52.0);
                 pl.Layer = lyr;
                 pl.ColorIndex = col;
                 space.AppendEntity(pl);
@@ -635,9 +610,10 @@ namespace HvacDuctPlugin
 
                 LifeSafetyCatalog.AttachXData(tr, db, pl, "TRAVEL_PATH", i == 0 ? "PRIMARY" : "SECONDARY", $"{pTag}->{rt.Stair.CleanTitle}", rt.TotM, maxTravelM);
 
-                Point3d mid = rt.Elbow + ((rt.Target - rt.Elbow) * 0.5);
-                string status = pass ? "OK" : "EXCEEDS!";
-                AddTxt(tr, space, $"{pTag}: X({rt.DxM:0.0})+Y({rt.DyM:0.0})={rt.TotM:0.0}m [{status}]", mid + new Vector3d(0, 120.0, 0), 95.0, AttachmentPoint.BottomCenter, col);
+                string tdPrefix = i == 0 ? "TD1" : $"TD{i + 1}";
+                LifeSafetyCommands.DrawDirectionalArrowsAlongSegment(tr, space, personPt, rt.Elbow, lyr, col);
+                LifeSafetyCommands.DrawDirectionalArrowsAlongSegment(tr, space, rt.Elbow, rt.Target, lyr, col);
+                LifeSafetyCommands.PlaceBoxedInlineTravelLabel(tr, space, rt.Elbow, rt.Target, $"{tdPrefix}= {rt.TotM:0.00} M", 90.0, col);
             }
         }
 
