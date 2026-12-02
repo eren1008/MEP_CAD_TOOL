@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>لوحة توليد مفاتيح MEP CAD Tool</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --primary: #0ea5e9;
+      --green: #10b981;
+      --amber: #f59e0b;
+      --red: #ef4444;
+    }
+    * { box-sizing: border-box; font-family: 'Segoe UI', Tahoma, Arial, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); padding: 14px; }
+    .wrap { max-width: 820px; margin: 0 auto; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px;
+      margin-bottom: 16px;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.28);
+    }
+    h1 { margin: 0 0 4px 0; font-size: 20px; color: #38bdf8; }
+    h2 { margin: 0 0 12px 0; font-size: 15.5px; color: #fcd34d; }
+    .sub { color: var(--muted); font-size: 12.5px; margin-bottom: 12px; }
+    label { display: block; font-size: 13px; color: #cbd5e1; margin: 10px 0 4px; font-weight: 600; }
+    input, select, textarea {
+      width: 100%; padding: 10px 12px; border-radius: 8px;
+      border: 1px solid #475569; background: #0f172a; color: #fff; font-size: 14px;
+    }
+    input.mono, textarea.mono { font-family: Consolas, monospace; direction: ltr; text-align: left; }
+    .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    @media (max-width: 600px) { .grid2 { grid-template-columns: 1fr; } }
+    .pkg-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 8px; }
+    @media (max-width: 550px) { .pkg-grid { grid-template-columns: repeat(2, 1fr); } }
+    .pkg-btn {
+      padding: 10px 8px; border-radius: 8px; border: 1px solid #475569;
+      background: #0f172a; color: #e2e8f0; cursor: pointer; font-size: 12.5px; font-weight: 600;
+      transition: all 0.15s;
+    }
+    .pkg-btn.active { background: #0284c7; border-color: #38bdf8; color: #fff; }
+    .btn {
+      display: inline-block; padding: 11px 18px; border-radius: 8px; border: none;
+      color: #fff; font-weight: bold; font-size: 14px; cursor: pointer;
+    }
+    .btn-green { background: var(--green); }
+    .btn-blue { background: var(--primary); }
+    .btn-gray { background: #475569; }
+    .btn-red { background: #dc2626; padding: 5px 9px; font-size: 11.5px; }
+    .btn-full { width: 100%; margin-top: 12px; font-size: 15px; padding: 13px; }
+    .row-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+    .check-row { display: flex; align-items: center; gap: 8px; margin-top: 12px; font-size: 13.5px; }
+    .check-row input { width: auto; transform: scale(1.2); }
+    .status-msg { margin-top: 10px; font-size: 13px; font-weight: 600; min-height: 20px; }
+    .ok { color: #34d399; }
+    .err { color: #f87171; }
+    .req-item {
+      background: #0f172a; border: 1px solid #334155; border-radius: 9px;
+      padding: 11px 13px; margin-bottom: 9px; cursor: pointer;
+      transition: border-color 0.15s;
+    }
+    .req-item:hover { border-color: #38bdf8; }
+    .req-top { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px; }
+    .badge { padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: bold; }
+    .b-pending { background: #78350f; color: #fde68a; }
+    .b-approved { background: #064e3b; color: #6ee7b7; }
+    .b-dup { background: #7f1d1d; color: #fca5a5; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <h1>🔑 لوحة إدارة وتوليد مفاتيح MEP CAD Tool (أونلاين)</h1>
+    <div class="sub">م. أحمد رضا — يعمل من الجوال أو المتصفح مباشرة بدون برنامج على الكمبيوتر | التشفير RSA-2048 على السيرفر</div>
+  </div>
+
+  <!-- شاشة الرقم السري -->
+  <div id="loginCard" class="card">
+    <h2>تسجيل دخول المالك (Admin PIN)</h2>
+    <label for="pinInput">أدخل الرقم السري للوحة التحكم:</label>
+    <input id="pinInput" type="password" placeholder="أدخل الرقم السري (الافتراضي 1956)" onkeydown="if(event.key==='Enter') doAdminLogin();" />
+    <button class="btn btn-blue btn-full" onclick="doAdminLogin()">دخول إلى لوحة المفاتيح</button>
+    <div id="loginMsg" class="status-msg err"></div>
+  </div>
+
+  <!-- لوحة التحكم الرئيسية -->
+  <div id="adminArea" class="hidden">
+    <div class="card">
+      <h2>1. إصدار كود تفعيل (KEY SN) وإرساله على إيميل العميل</h2>
+      <div class="grid2">
+        <div>
+          <label for="midInput">بصمة الجهاز (Machine ID) — إلزامي:</label>
+          <input id="midInput" class="mono" placeholder="MEP-XXXX-XXXX-XXXX-XXXX" value="<?= prefillMid ?>" />
+        </div>
+        <div>
+          <label for="emailInput">إيميل العميل (لإرسال الكود إليه تلقائياً):</label>
+          <input id="emailInput" class="mono" placeholder="customer@gmail.com" value="<?= prefillEmail ?>" />
+        </div>
+      </div>
+
+      <label>اختر الباقة المناسبة (المدة ونوع الترخيص):</label>
+      <div class="pkg-grid">
+        <button type="button" class="pkg-btn active" id="pkg_trial7" onclick="selectPkg('TRIAL', 7, this)">🎁 تجربة مجانية<br>7 أيام (أسبوع)</button>
+        <button type="button" class="pkg-btn" id="pkg_pro30" onclick="selectPkg('PRO', 30, this)">⭐ اشتراك PRO<br>30 يوم (شهر)</button>
+        <button type="button" class="pkg-btn" id="pkg_pro90" onclick="selectPkg('PRO', 90, this)">⭐ اشتراك PRO<br>90 يوم (3 شهور)</button>
+        <button type="button" class="pkg-btn" id="pkg_pro180" onclick="selectPkg('PRO', 180, this)">⭐ اشتراك PRO<br>180 يوم (6 شهور)</button>
+        <button type="button" class="pkg-btn" id="pkg_pro365" onclick="selectPkg('PRO', 365, this)">👑 اشتراك PRO<br>365 يوم (سنة)</button>
+        <button type="button" class="pkg-btn" id="pkg_pro3650" onclick="selectPkg('PRO', 3650, this)">♾️ اشتراك PRO<br>دائم (10 سنوات)</button>
+      </div>
+
+      <div class="grid2" style="margin-top:8px;">
+        <div>
+          <label for="tierSelect">نوع المفتاح:</label>
+          <select id="tierSelect">
+            <option value="TRIAL">TRIAL — تجربة مجانية (مرة واحدة للجهاز)</option>
+            <option value="PRO">PRO — اشتراك مدفوع (يفتح بعد التجربة وقابل للتجديد)</option>
+          </select>
+        </div>
+        <div>
+          <label for="daysInput">عدد الأيام:</label>
+          <input id="daysInput" type="number" min="1" max="9999" value="7" />
+        </div>
+      </div>
+
+      <label class="check-row">
+        <input id="chkAutoEmail" type="checkbox" checked />
+        <span>إرسال كود التفعيل (KEY SN) تلقائياً إلى إيميل العميل فور التوليد</span>
+      </label>
+
+      <input type="hidden" id="activeReqId" value="<?= prefillReqId ?>" />
+
+      <button id="btnGenerate" class="btn btn-green btn-full" onclick="doGenerate()">🚀 توليد الكود وإرساله للعميل الآن</button>
+      <div id="genMsg" class="status-msg"></div>
+
+      <div id="outputBox" class="hidden" style="margin-top:12px;">
+        <label>كود التفعيل المُولّد (KEY SN):</label>
+        <textarea id="keyOutput" class="mono" rows="4" readonly></textarea>
+        <div class="row-actions">
+          <button type="button" class="btn btn-blue" onclick="copyText('keyOutput', 'تم نسخ الكود!')">📋 نسخ الكود</button>
+          <button type="button" class="btn btn-gray" onclick="copyReply()">💬 نسخ رسالة الرد كاملة</button>
+          <button type="button" class="btn btn-green" onclick="sendWhatsApp()">📱 إرسال عبر واتساب</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- سجل الطلبات الواردة من أوتوكاد -->
+    <div class="card">
+      <div class="req-top" style="margin-bottom:10px;">
+        <h2 style="margin:0;">2. طلبات التفعيل الواردة (اضغط على أي طلب لتعبئة بياناته)</h2>
+        <button type="button" class="btn btn-gray" style="padding:6px 12px;font-size:12px;" onclick="refreshRequests()">🔄 تحديث القائمة</button>
+      </div>
+      <div id="requestsList"><div class="sub">لا توجد طلبات مسجلة بعد.</div></div>
+    </div>
+  </div>
+</div>
+
+<script>
+  var savedPin = "";
+  var lastReplyText = "";
+  var prefillType = "<?= prefillType ?>";
+
+  window.onload = function() {
+    if (prefillType === "PRO") {
+      selectPkg("PRO", 30, document.getElementById("pkg_pro30"));
+    }
+    var cached = sessionStorage.getItem("mep_admin_pin");
+    if (cached) {
+      document.getElementById("pinInput").value = cached;
+      doAdminLogin();
+    }
+  };
+
+  function selectPkg(tier, days, btnEl) {
+    document.getElementById("tierSelect").value = tier;
+    document.getElementById("daysInput").value = days;
+    var all = document.querySelectorAll(".pkg-btn");
+    for (var i = 0; i < all.length; i++) all[i].classList.remove("active");
+    if (btnEl) btnEl.classList.add("active");
+  }
+
+  function doAdminLogin() {
+    var pin = document.getElementById("pinInput").value.trim();
+    var msg = document.getElementById("loginMsg");
+    msg.textContent = "جاري التحقق...";
+    google.script.run
+      .withSuccessHandler(function(res) {
+        if (!res || !res.ok) {
+          msg.textContent = (res && res.error) ? res.error : "فشل تسجيل الدخول.";
+          return;
+        }
+        savedPin = pin;
+        sessionStorage.setItem("mep_admin_pin", pin);
+        document.getElementById("loginCard").classList.add("hidden");
+        document.getElementById("adminArea").classList.remove("hidden");
+        renderRequests(res.requests || []);
+      })
+      .withFailureHandler(function(e) { msg.textContent = "خطأ: " + e.message; })
+      .adminLoginAndFetch(pin);
+  }
+
+  function refreshRequests() {
+    google.script.run
+      .withSuccessHandler(function(res) { if (res && res.ok) renderRequests(res.requests || []); })
+      .adminLoginAndFetch(savedPin);
+  }
+
+  function renderRequests(list) {
+    var box = document.getElementById("requestsList");
+    if (!list || list.length === 0) {
+      box.innerHTML = "<div class='sub'>لا توجد طلبات واردة حتى الآن.</div>";
+      return;
+    }
+    var html = "";
+    for (var i = 0; i < list.length; i++) {
+      var r = list[i];
+      var statusBadge = r.status === "APPROVED"
+        ? "<span class='badge b-approved'>✓ تم التفعيل (" + r.issuedTier + " " + r.issuedDays + "d)</span>"
+        : "<span class='badge b-pending'>⏳ بانتظار الموافقة</span>";
+      var dupBadge = r.isDuplicate ? " <span class='badge b-dup'>⚠️ جهاز مكرر</span>" : "";
+
+      html += "<div class='req-item' onclick='fillFromRequest(" + JSON.stringify(r) + ")'>" +
+        "<div class='req-top'>" +
+          "<div><b style='color:#fcd34d;font-family:Consolas,monospace;'>" + esc(r.machineId) + "</b> — " + esc(r.email) + "</div>" +
+          "<div>" + statusBadge + dupBadge + " <button class='btn btn-red' onclick='event.stopPropagation();deleteReq(\"" + esc(r.id) + "\")'>حذف</button></div>" +
+        "</div>" +
+        "<div class='sub' style='margin:4px 0 0;'>" + esc(r.requestType) + " | " + esc(r.pcName) + " | " + esc(r.dateUtc) + "</div>" +
+      "</div>";
+    }
+    box.innerHTML = html;
+  }
+
+  function fillFromRequest(r) {
+    document.getElementById("midInput").value = r.machineId || "";
+    document.getElementById("emailInput").value = (r.email && r.email !== "—") ? r.email : "";
+    document.getElementById("activeReqId").value = r.id || "";
+    if (r.isDuplicate || (r.requestType || "").toUpperCase().indexOf("PRO") >= 0) {
+      selectPkg("PRO", 30, document.getElementById("pkg_pro30"));
+    } else {
+      selectPkg("TRIAL", 7, document.getElementById("pkg_trial7"));
+    }
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  function deleteReq(reqId) {
+    google.script.run
+      .withSuccessHandler(function(res) { if (res && res.ok) renderRequests(res.requests || []); })
+      .adminDeleteRequest(savedPin, reqId);
+  }
+
+  function doGenerate() {
+    var mid = document.getElementById("midInput").value.trim().toUpperCase();
+    var email = document.getElementById("emailInput").value.trim();
+    var tier = document.getElementById("tierSelect").value;
+    var days = parseInt(document.getElementById("daysInput").value, 10) || 7;
+    var sendMail = document.getElementById("chkAutoEmail").checked;
+    var reqId = document.getElementById("activeReqId").value.trim();
+
+    var msg = document.getElementById("genMsg");
+    var btn = document.getElementById("btnGenerate");
+    btn.disabled = true;
+    msg.className = "status-msg";
+    msg.style.color = "#fcd34d";
+    msg.textContent = "جاري توقيع المفتاح وإرسال البريد...";
+
+    google.script.run
+      .withSuccessHandler(function(res) {
+        btn.disabled = false;
+        if (!res || !res.ok) {
+          msg.className = "status-msg err";
+          msg.textContent = (res && res.error) ? res.error : "حدث خطأ غير متوقع.";
+          return;
+        }
+        document.getElementById("keyOutput").value = res.keySn;
+        document.getElementById("outputBox").classList.remove("hidden");
+        lastReplyText = res.replyText || res.keySn;
+        msg.className = "status-msg ok";
+        if (res.emailed) {
+          msg.textContent = "✅ تم توليد كود " + res.tier + " (" + res.days + " يوم حتى " + res.expiryDate + ") وإرساله تلقائياً إلى: " + email;
+        } else if (res.emailError) {
+          msg.textContent = "⚠️ تم توليد الكود بنجاح، لكن فشل الإرسال للإيميل (" + res.emailError + ") — يمكنك نسخه أو إرساله واتساب.";
+        } else {
+          msg.textContent = "✅ تم توليد كود " + res.tier + " (" + res.days + " يوم حتى " + res.expiryDate + ") بنجاح — جاهز للنسخ أو الواتساب.";
+        }
+        if (res.requests) renderRequests(res.requests);
+      })
+      .withFailureHandler(function(e) {
+        btn.disabled = false;
+        msg.className = "status-msg err";
+        msg.textContent = "خطأ في الاتصال: " + e.message;
+      })
+      .adminGenerateAndSendKey(savedPin, mid, email, tier, days, sendMail, reqId);
+  }
+
+  function copyText(id, doneMsg) {
+    var el = document.getElementById(id);
+    navigator.clipboard.writeText(el.value).then(function() {
+      document.getElementById("genMsg").textContent = "📋 " + doneMsg;
+    });
+  }
+
+  function copyReply() {
+    navigator.clipboard.writeText(lastReplyText).then(function() {
+      document.getElementById("genMsg").textContent = "📋 تم نسخ رسالة الرد الكاملة!";
+    });
+  }
+
+  function sendWhatsApp() {
+    if (!lastReplyText) return;
+    window.open("https://wa.me/?text=" + encodeURIComponent(lastReplyText), "_blank");
+  }
+
+  function esc(s) {
+    return (s || "").toString().replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+  }
+</script>
+</body>
+</html>

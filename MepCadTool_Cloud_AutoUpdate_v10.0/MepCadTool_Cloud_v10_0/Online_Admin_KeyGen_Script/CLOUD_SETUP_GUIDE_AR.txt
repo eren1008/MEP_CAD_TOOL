@@ -1,0 +1,36 @@
+=========================================================================
+دليل التجهيز السحابي لمرة واحدة فقط — MEP CAD Tool v8.3 Cloud Edition
+=========================================================================
+
+أولاً: تشغيل لوحة KeyGen أونلاين + استقبال وإرسال الإيميلات (Google Apps Script)
+-------------------------------------------------------------------------
+1. افتح مشروعك على https://script.google.com
+2. في ملف Code.gs امسح الكود القديم والصق كامل محتوى:
+   Online_Admin_KeyGen_Script\Code.gs
+   (تأكد من إيميلك في OWNER_EMAIL وعدّل ADMIN_PIN للرقم السري الذي يناسبك).
+3. اضغط علامة (+) بجانب Files واختر HTML وسمّ الملف بالضبط:
+   AdminPanel
+   وامسح محتواه والصق كامل محتوى:
+   Online_Admin_KeyGen_Script\AdminPanel.html
+4. اضغط Save (Ctrl+S)، ثم اختر الدالة testOnlineKeyGenAndEmail واضغط Run ووافق على الصلاحيات.
+5. اضغط Deploy -> Manage deployments -> Edit (أيقونة القلم) -> Version: New version -> Deploy
+   (تأكد: Execute as = Me | Who has access = Anyone).
+6. انسخ الرابط (ينتهي بـ /exec):
+   - هذا الرابط يعمل كـ Webhook للإضافة (تضعه في GitHub Secrets أو LicenseConfig.cs).
+   - وعند فتح نفس الرابط في متصفح جوالك أو الكمبيوتر تفتح لك لوحة KeyGen أونلاين بالرقم السري!
+
+ثانياً: تفعيل البناء السحابي وزر "تحديث (Update)" بدون بناء يدوي على الكمبيوتر (GitHub Actions)
+-------------------------------------------------------------------------
+1. أنشئ مستودعاً (Repository) عاماً Public على GitHub (مثلاً: mep-cad-tool).
+2. ارفع محتويات مجلد المشروع إليه (ملف .gitignore يمنع تلقائياً رفع Owner_KeyGen_Tool و Online_Admin_KeyGen_Script لحماية مفتاحك الخاص!).
+3. من إعدادات المستودع على GitHub:
+   Settings -> Secrets and variables -> Actions -> New repository secret
+   - Name: NOTIFICATION_WEBHOOK_URL
+   - Value: الصق رابط Google Apps Script الذي ينتهي بـ /exec
+4. من تبويب Actions في GitHub اضغط:
+   Build & Publish AutoCAD MEP Tool Release -> Run workflow
+   - اكتب رقم الإصدار (مثلاً 8.3.0) وملاحظات التحديث واضغط Run!
+5. خلال دقيقتين فقط يقوم GitHub ببناء ملفات DLL لأوتوكاد 2020-2027 وتوليد ملف التثبيت
+   MepCadTool_Setup_Latest.exe وملف version.json ونشرهما في Releases تلقائياً!
+6. مستقبلاً: عند أي تعديل أو إصلاح، عدّل الملف على GitHub واضغط Run workflow برقم إصدار جديد (مثلاً 8.4.0)،
+   وسيضغط كل مستخدم على زر "تحديث (Update)" داخل أوتوكاد ليحصل على الإصدار الجديد بضغطة زر!
