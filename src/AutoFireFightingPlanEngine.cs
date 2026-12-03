@@ -152,10 +152,10 @@ namespace HvacDuctPlugin
             AddRow(grid, r++, "Default Fire Hazard Class:", _cmbHazard);
 
             _txtMaxSx = MakeBox("3.40");
-            AddRow(grid, r++, "Max Sprinkler Spacing Sx (m):", _txtMaxSx);
+            AddRow(grid, r++, "Exact Sprinkler Spacing Sx (m) [حسب المستخدم]:", _txtMaxSx);
 
             _txtMaxSy = MakeBox("3.40");
-            AddRow(grid, r++, "Max Sprinkler Spacing Sy (m):", _txtMaxSy);
+            AddRow(grid, r++, "Exact Sprinkler Spacing Sy (m) [حسب المستخدم]:", _txtMaxSy);
 
             _txtPipeElv = MakeBox("3100");
             AddRow(grid, r++, "Fire Pipe Elevation CL (mm):", _txtPipeElv);
@@ -280,7 +280,7 @@ namespace HvacDuctPlugin
                 // 1. توزيع الرشاشات وشبكة المواسير بالكيعان والمشتركات داخل كل غرفة مائية
                 foreach (var room in wetRooms)
                 {
-                    var calc = SprinklerPolygonCalculator.ComputeGridAutoOffset(room.Polygon, dlg.MaxSpacingXM, dlg.MaxSpacingYM);
+                    var calc = SprinklerPolygonCalculator.ComputeGridExactSpacing(room.Polygon, dlg.MaxSpacingXM, dlg.MaxSpacingYM);
                     if (calc.TotalCount == 0) continue;
 
                     foreach (Point2d pt in calc.Points)

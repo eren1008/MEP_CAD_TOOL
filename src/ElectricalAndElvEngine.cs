@@ -598,7 +598,6 @@ namespace HvacDuctPlugin
             if (AcadApp.ShowModalWindow(dlg) != true) return;
 
             var router = new ObstacleAwareOrthogonalRouter(scan, columnClearanceMm: 160.0);
-            var guard = new LabelCollisionGuard(scan, db);
 
             int pwrCnt = 0, ltgCnt = 0, cctvCnt = 0, dataCnt = 0, telCnt = 0, wifiCnt = 0;
 
@@ -620,7 +619,6 @@ namespace HvacDuctPlugin
                 ObjectId nvrId = DuctTerminalsCommands.GetOrCreateBlock(tr, db, "CCTV_NVR_RACK", () => ElectricalElvBuilder.BuildCctvLocal(CctvDeviceType.NVR_RACK, false));
 
                 ObjectId dataDualId = DuctTerminalsCommands.GetOrCreateBlock(tr, db, "ELV_DATA_TEL_DUAL", () => ElectricalElvBuilder.BuildDataTelLocal(DataTelDeviceType.DATA_TEL_DUAL, false));
-                ObjectId dataRj45Id = DuctTerminalsCommands.GetOrCreateBlock(tr, db, "ELV_DATA_RJ45", () => ElectricalElvBuilder.BuildDataTelLocal(DataTelDeviceType.DATA_RJ45, false));
                 ObjectId wifiId = DuctTerminalsCommands.GetOrCreateBlock(tr, db, "ELV_WIFI_AP", () => ElectricalElvBuilder.BuildDataTelLocal(DataTelDeviceType.WIFI_AP, false));
                 ObjectId idfId = DuctTerminalsCommands.GetOrCreateBlock(tr, db, "ELV_IDF_RACK", () => ElectricalElvBuilder.BuildDataTelLocal(DataTelDeviceType.IDF_RACK, false));
 

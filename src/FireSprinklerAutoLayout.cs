@@ -23,6 +23,10 @@ namespace HvacDuctPlugin
         public double BoxWidthM { get; set; }
         public double BoxHeightM { get; set; }
         public double WallOffsetCm { get; set; }
+        public double WallOffsetXCm { get; set; }
+        public double WallOffsetYCm { get; set; }
+        public double WallDistXM => WallOffsetXCm / 100.0;
+        public double WallDistYM => WallOffsetYCm / 100.0;
 
         public int Cols { get; set; }
         public int Rows { get; set; }
@@ -154,6 +158,91 @@ namespace HvacDuctPlugin
         }
 
         /// <summary>
+        /// التوزيع الدقيق بالمسافات التي أدخلها المستخدم (Exact User Sx × Sy بدون فرض تقليص إجباري)
+        /// ثم حساب مسافات الجدران الناتجة تلقائياً (Wall X و Wall Y) بدقة ملليمترية!
+        /// </summary>
+        public static SprinklerGridCalculation ComputeGridExactSpacing(
+            List<Point2d> poly,
+            double userSxM,
+            double userSyM)
+        {
+            GetBounds(poly, out double minX, out double minY, out double maxX, out double maxY);
+
+            double widthMm = Math.Max(200.0, maxX - minX);
+            double heightMm = Math.Max(200.0, maxY - minY);
+            double areaM2 = ComputeAreaM2(poly);
+
+            double exactSxMm = Math.Max(300.0, userSxM * 1000.0);
+            double exactSyMm = Math.Max(300.0, userSyM * 1000.0);
+
+            int nx = Math.Max(1, (int)Math.Ceiling(widthMm / exactSxMm));
+            double wallXMm = (widthMm - (nx - 1) * exactSxMm) * 0.5;
+            while (nx > 1 && wallXMm < 100.0)
+            {
+                nx--;
+                wallXMm = (widthMm - (nx - 1) * exactSxMm) * 0.5;
+            }
+            if (nx == 1) wallXMm = widthMm * 0.5;
+
+            int ny = Math.Max(1, (int)Math.Ceiling(heightMm / exactSyMm));
+            double wallYMm = (heightMm - (ny - 1) * exactSyMm) * 0.5;
+            while (ny > 1 && wallYMm < 100.0)
+            {
+                ny--;
+                wallYMm = (heightMm - (ny - 1) * exactSyMm) * 0.5;
+            }
+            if (ny == 1) wallYMm = heightMm * 0.5;
+
+            var calc = new SprinklerGridCalculation
+            {
+                RoomAreaM2 = areaM2,
+                BoxWidthM = widthMm / 1000.0,
+                BoxHeightM = heightMm / 1000.0,
+                WallOffsetXCm = wallXMm / 10.0,
+                WallOffsetYCm = wallYMm / 10.0,
+                WallOffsetCm = Math.Max(wallXMm, wallYMm) / 10.0,
+                Cols = nx,
+                Rows = ny,
+                ActualSxM = nx > 1 ? exactSxMm / 1000.0 : widthMm / 1000.0,
+                ActualSyM = ny > 1 ? exactSyMm / 1000.0 : heightMm / 1000.0
+            };
+
+            for (int r = 0; r < ny; r++)
+            {
+                double y = minY + wallYMm + (r * exactSyMm);
+                var rowPts = new List<Point2d>();
+
+                for (int c = 0; c < nx; c++)
+                {
+                    double x = minX + wallXMm + (c * exactSxMm);
+                    var pt = new Point2d(x, y);
+
+                    if (IsPointInsideOrNearBoundary(pt, poly))
+                    {
+                        calc.Points.Add(pt);
+                        rowPts.Add(pt);
+                    }
+                }
+
+                if (rowPts.Count > 0)
+                    calc.RowGroups.Add(rowPts);
+            }
+
+            if (calc.Points.Count == 0 && poly.Count > 0)
+            {
+                Point2d center = new Point2d((minX + maxX) * 0.5, (minY + maxY) * 0.5);
+                if (!IsPointInsideOrNearBoundary(center, poly))
+                    center = new Point2d(poly.Average(p => p.X), poly.Average(p => p.Y));
+                calc.Points.Add(center);
+                calc.RowGroups.Add(new List<Point2d> { center });
+                calc.Cols = 1;
+                calc.Rows = 1;
+            }
+
+            return calc;
+        }
+
+        /// <summary>
         /// حساب شبكة الرشاشات من مسافتي Sx و Sy فقط مع حساب مسافة الجدار تلقائياً (<= Sx/2 و Sy/2) وضمان أعداد صحيحة بدون كسور
         /// </summary>
         public static SprinklerGridCalculation ComputeGridAutoOffset(
@@ -183,6 +272,8 @@ namespace HvacDuctPlugin
                 RoomAreaM2 = areaM2,
                 BoxWidthM = widthMm / 1000.0,
                 BoxHeightM = heightMm / 1000.0,
+                WallOffsetXCm = autoOffXMm / 10.0,
+                WallOffsetYCm = autoOffYMm / 10.0,
                 WallOffsetCm = Math.Min(autoOffXMm, autoOffYMm) / 10.0,
                 Cols = nx,
                 Rows = ny,
@@ -721,13 +812,13 @@ namespace HvacDuctPlugin
             double maxSx = ParseDouble(_txtMaxSx.Text, 3.35);
             double maxSy = ParseDouble(_txtMaxSy.Text, 3.30);
 
-            LatestCalculation = SprinklerPolygonCalculator.ComputeGridAutoOffset(_poly, maxSx, maxSy);
+            LatestCalculation = SprinklerPolygonCalculator.ComputeGridExactSpacing(_poly, maxSx, maxSy);
             var c = LatestCalculation;
 
-            _lblArea.Text = $"Selected Polyline Area: {c.RoomAreaM2:0.00} m²   |   Bounding Size: {c.BoxWidthM:0.00} m × {c.BoxHeightM:0.00} m";
-            _lblCount.Text = $"Total Sprinklers: {c.TotalCount} Nos (Integer: {c.Cols} Cols × {c.Rows} Rows)  |  Auto Wall Offset: {c.WallOffsetCm:0} cm";
-            _lblSpacing.Text = $"Exact Spacing: Sx = {c.ActualSxM:0.00} m  ×  Sy = {c.ActualSyM:0.00} m";
-            _lblCoverage.Text = $"Coverage per Sprinkler: {c.CoveragePerSprinklerM2:0.00} m²/spk   (Grid Cell: {c.CellAreaM2:0.00} m²)";
+            _lblArea.Text = $"Selected Polyline Area: {c.RoomAreaM2:0.00} m²   |   Room Size: {c.BoxWidthM:0.00} m × {c.BoxHeightM:0.00} m";
+            _lblCount.Text = $"Total Sprinklers: {c.TotalCount} Nos ({c.Cols} Cols × {c.Rows} Rows)  |  Exact Sx = {maxSx:0.00} m × Sy = {maxSy:0.00} m";
+            _lblSpacing.Text = $"Calculated Wall Distance (مسافة الجدران): Wall X = {c.WallDistXM:0.00} m ({c.WallOffsetXCm:0.#} cm)  |  Wall Y = {c.WallDistYM:0.00} m ({c.WallOffsetYCm:0.#} cm)";
+            _lblCoverage.Text = $"Coverage per Sprinkler: {c.CoveragePerSprinklerM2:0.00} m²/spk   (Max Wall ≤ S/2: {maxSx * 0.5:0.00}m / {maxSy * 0.5:0.00}m)";
 
             // NFPA 13 / SBC 801 Compliance Check
             var warnings = new List<string>();
@@ -739,6 +830,10 @@ namespace HvacDuctPlugin
                 warnings.Add($"Sy ({c.ActualSyM:0.00}m) < 1.80m min spacing (Cold Soldering risk)");
             if (c.ActualSxM > SelectedOptions.MaxAllowedSpacingM + 0.01 || c.ActualSyM > SelectedOptions.MaxAllowedSpacingM + 0.01)
                 warnings.Add($"Spacing exceeds max {SelectedOptions.MaxAllowedSpacingM:0.0}m");
+            if (c.WallDistXM > maxSx * 0.5 + 0.01)
+                warnings.Add($"Wall X ({c.WallDistXM:0.00}m) > Sx/2 ({maxSx * 0.5:0.00}m)");
+            if (c.WallDistYM > maxSy * 0.5 + 0.01)
+                warnings.Add($"Wall Y ({c.WallDistYM:0.00}m) > Sy/2 ({maxSy * 0.5:0.00}m)");
             if (c.CoveragePerSprinklerM2 > SelectedOptions.MaxAllowedAreaM2 + 0.05)
                 warnings.Add($"Coverage {c.CoveragePerSprinklerM2:0.00} m² exceeds max {SelectedOptions.MaxAllowedAreaM2:0.0} m²");
 
@@ -888,9 +983,9 @@ namespace HvacDuctPlugin
                     string summaryText =
                         $"SPRINKLER ZONE SUMMARY ({opt.HazardName})\\P" +
                         $"Area: {calc.RoomAreaM2:0.00} m² ({calc.BoxWidthM:0.0}m x {calc.BoxHeightM:0.0}m)\\P" +
-                        $"Wall Offset: {opt.WallOffsetCm:0.#} cm\\P" +
+                        $"Exact Spacing (User): Sx={calc.ActualSxM:0.00}m x Sy={calc.ActualSyM:0.00}m\\P" +
+                        $"Wall Distance: X={calc.WallDistXM:0.00}m ({calc.WallOffsetXCm:0.#}cm) | Y={calc.WallDistYM:0.00}m ({calc.WallOffsetYCm:0.#}cm)\\P" +
                         $"Sprinklers: {calc.TotalCount} Nos ({opt.SpkType})\\P" +
-                        $"Spacing: {calc.ActualSxM:0.00}m x {calc.ActualSyM:0.00}m\\P" +
                         $"Coverage: {calc.CoveragePerSprinklerM2:0.00} m²/Spk";
 
                     var mtext = new MText
