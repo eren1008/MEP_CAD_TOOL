@@ -21,7 +21,20 @@ namespace HvacDuctPlugin
     {
         SprinklersOnly = 0,
         FhcOnly = 1,
-        Combined = 2
+        Combined = 2,
+        HydrantOnly = 3
+    }
+
+    public enum Nfpa14HydraulicCase
+    {
+        AutoByAreaAndSystem = 0,
+        BasicVerticalRiser = 1,      // الصاعد الرأسي: Q = 500 GPM, Hr = 6.9 bar (100 psi)
+        BasicHorizontalRiser = 2,    // الصاعد الأفقي: Q = 750 GPM, Hr = 6.9 bar (100 psi)
+        Case1_Under80k_NonSprk = 3,  // الحالة 1: Area <= 80,000 ft2، بدون رشاشات + خراطيم فقط (حد أقصى 1250 GPM)
+        Case2_Under80k_Sprk = 4,     // الحالة 2: Area <= 80,000 ft2، رشاشات + خراطيم (حد أقصى 1000 GPM)
+        Case3_Over80k_NonSprk = 5,   // الحالة 3: Area > 80,000 ft2، بدون رشاشات + خراطيم فقط (500+500+250، حد أقصى 1250 GPM)
+        Case4_Over80k_Sprk = 6,      // الحالة 4: Area > 80,000 ft2، رشاشات + خراطيم (500+500+250، حد أقصى 1000 GPM)
+        Special_HighLowZone = 7      // حالة خاصة: 2 Part High & Low Zones (Area <= 80,000 ft2، بدون رشاشات)
     }
 
     public class OccupancyPreset
@@ -61,12 +74,23 @@ namespace HvacDuctPlugin
         public double SingleSpkFlowGpm { get; set; }
         public double SprinklerFlowGpm { get; set; }
         public double NfpaHoseAllowanceGpm { get; set; }
+        public bool DirectAlgebraicSum { get; set; }
 
-        // FHC / Standpipe branch
+        // FHC / Standpipe branch (NFPA 14)
         public string FhcClassName { get; set; }
+        public Nfpa14HydraulicCase Nfpa14Case { get; set; }
+        public string Nfpa14CaseSummary { get; set; }
+        public double FloorAreaFt2 { get; set; }
         public int FhcCount { get; set; }
         public double FhcFlowGpm { get; set; }
         public double FhcResidualPsi { get; set; }
+
+        // External Fire Hydrant branch (عسكري الحريق)
+        public bool IncludeHydrant { get; set; }
+        public int HydrantCount { get; set; }
+        public double FlowPerHydrantGpm { get; set; }
+        public double HydrantFlowGpm { get; set; }
+        public double HydrantResidualPsi { get; set; }
 
         // Hydraulics
         public double HighestFloorHeightM { get; set; }
@@ -176,9 +200,10 @@ namespace HvacDuctPlugin
             new PipeSizeItem { Label = "DN250 (10\" SCH40 - ID 254.5mm)", NominalDn = 250, InternalDiameterIn = 10.020 }
         };
 
+        // شامل 350 GPM لضمان اختيار دقيق عند الجمع الجبري (مثلاً 250 رشاشات + 100 صندوق واحد = 350 GPM) بدون فرض مضخة أكبر
         private static readonly int[] Nfpa20StandardRatings =
         {
-            25, 50, 100, 150, 200, 250, 300, 400, 450, 500, 750, 1000, 1250, 1500, 2000, 2500, 3000
+            25, 50, 100, 150, 200, 250, 300, 350, 400, 450, 500, 750, 1000, 1250, 1500, 2000, 2500, 3000
         };
 
         public static FirePumpCalcResult Calculate(
@@ -189,9 +214,16 @@ namespace HvacDuctPlugin
             double kFactor,
             double areaPerSpkM2,
             double hydraulicImbalancePct,
-            int fhcTypeIndex, // 0: 1.5" FHC Class II (65 psi, 100 GPM/cab), 1: 2.5" Class I/III (100 psi, 500+250), 2: 1.5" FHC (65 psi, 65 GPM/cab)
+            int fhcTypeIndex, // 0: Class II 1.5" (100 GPM/cab), 1: Class I/III 2.5" Standpipe (NFPA 14 Cases @ 6.9 bar), 2: Class II 1.5" Light (65 GPM/cab)
             int fhcCount,
+            Nfpa14HydraulicCase nfpa14Case,
+            double floorAreaFt2,
             bool nfpa14FullySprinkleredCap,
+            bool directAlgebraicSum,
+            bool includeHydrant,
+            int hydrantCount,
+            double flowPerHydrantGpm,
+            double hydrantResidualPsi,
             double highestFloorHeightM,
             double pipeLengthM,
             double fittingsPct,
@@ -210,7 +242,14 @@ namespace HvacDuctPlugin
                 KFactor = Math.Max(2.8, kFactor),
                 AreaPerSpkM2 = Math.Max(4.0, areaPerSpkM2),
                 NfpaHoseAllowanceGpm = preset.NfpaHoseAllowanceGpm,
+                DirectAlgebraicSum = directAlgebraicSum,
+                Nfpa14Case = nfpa14Case,
+                FloorAreaFt2 = Math.Max(100.0, floorAreaFt2),
                 FhcCount = Math.Max(1, fhcCount),
+                IncludeHydrant = includeHydrant || mode == FireSystemCalcMode.HydrantOnly,
+                HydrantCount = Math.Max(1, hydrantCount),
+                FlowPerHydrantGpm = Math.Max(100.0, flowPerHydrantGpm),
+                HydrantResidualPsi = Math.Max(20.0, hydrantResidualPsi),
                 HighestFloorHeightM = Math.Max(0.0, highestFloorHeightM),
                 PipeLengthM = Math.Max(1.0, pipeLengthM),
                 FittingsPercent = Math.Max(0.0, fittingsPct),
@@ -232,78 +271,106 @@ namespace HvacDuctPlugin
             double rawSpkFlow = Math.Max(r.DensityGpmFt2 * r.DesignAreaFt2, r.OperatingSprinklers * r.SingleSpkFlowGpm);
             r.SprinklerFlowGpm = rawSpkFlow * (1.0 + Math.Max(0.0, hydraulicImbalancePct) / 100.0);
 
-            // 2. حساب فرع صناديق الحريق / الـ Standpipe (NFPA 14)
+            // 2. حساب فرع صناديق الحريق / الصواعد (NFPA 14 — كافة الحالات المرجعية)
             if (fhcTypeIndex == 0)
             {
-                // وفق NFPA 14 Section 7.10.2 & SBC 801: الحد الأدنى لنظام Class II هو 100 GPM إجمالي (وليس مضروباً في عدد الصناديق)
-                r.FhcClassName = "Class II — 1.5\" FHC (65 psi | 100 GPM Total per NFPA 14)";
+                r.FhcClassName = "Class II — 1.5\" FHC (65 psi / 4.5 bar | 100 GPM per cabinet)";
                 r.FhcResidualPsi = 65.0;
-                r.FhcFlowGpm = r.FhcCount > 0 ? 100.0 : 0.0;
+                // في الجمع الجبري: صندوق واحد = 100 GPM، صندوقين = 200 GPM (أو حسب عدد الصناديق الفعالة التي يحددها المهندس)
+                r.FhcFlowGpm = r.FhcCount * 100.0;
+                r.Nfpa14CaseSummary = $"Class II FHC ({r.FhcCount} Cabinet(s) × 100 GPM = {r.FhcFlowGpm:0} GPM @ 4.5 bar)";
             }
             else if (fhcTypeIndex == 1)
             {
-                r.FhcClassName = "Class I / III — 2.5\" Standpipe / Landing Valve (100 psi)";
-                r.FhcResidualPsi = 100.0;
-                double rawStandpipe = 500.0 + Math.Max(0, r.FhcCount - 1) * 250.0;
-                double cap = (mode == FireSystemCalcMode.Combined && nfpa14FullySprinkleredCap) ? 1000.0 : 1250.0;
-                r.FhcFlowGpm = Math.Min(cap, rawStandpipe);
+                r.FhcClassName = "Class I / III — 2.5\" Standpipe / Landing Valve (100 psi / 6.9 bar)";
+                r.FhcResidualPsi = 100.0; // 6.9 bar
+                r.FhcFlowGpm = EvaluateNfpa14StandpipeCase(
+                    nfpa14Case, r.FhcCount, r.FloorAreaFt2,
+                    isSprinklered: (mode == FireSystemCalcMode.Combined || nfpa14FullySprinkleredCap),
+                    out string caseSummary);
+                r.Nfpa14CaseSummary = caseSummary;
             }
             else
             {
-                // خراطيم صغيرة 1.5" Light/Hose Reel: تشغيل متزامن بحد أقصى صندوقين (65 أو 130 GPM)
-                r.FhcClassName = "Class II — 1.5\" Light Hose Reel (65 psi | Max 2 Simultaneous)";
+                r.FhcClassName = "Class II — 1.5\" Light Hose Reel (65 psi / 4.5 bar | 65 GPM/cab)";
                 r.FhcResidualPsi = 65.0;
-                int simCount = Math.Min(2, Math.Max(1, r.FhcCount));
-                r.FhcFlowGpm = simCount * 65.0;
+                r.FhcFlowGpm = r.FhcCount * 65.0;
+                r.Nfpa14CaseSummary = $"Light Hose Reel ({r.FhcCount} × 65 GPM = {r.FhcFlowGpm:0} GPM @ 4.5 bar)";
             }
 
-            // 3. تحديد التدفق الكلي والضغط الحاكم حسب حالة النظام
+            // 3. حساب فرع عساكر الحريق الخارجية (Fire Hydrants — NFPA 24 / SBC 801)
+            if (r.IncludeHydrant)
+            {
+                r.HydrantFlowGpm = r.HydrantCount * r.FlowPerHydrantGpm;
+            }
+            else
+            {
+                r.HydrantFlowGpm = 0.0;
+            }
+
+            // 4. تحديد التدفق الكلي والضغط الحاكم حسب حالة النظام
             if (mode == FireSystemCalcMode.SprinklersOnly)
             {
-                r.TotalFlowGpm = r.SprinklerFlowGpm;
-                r.GoverningResidualPsi = r.GoverningSpkHeadPsi;
-                r.GoverningSource = $"Most Remote Sprinkler Head ({r.GoverningSpkHeadPsi:0.0} psi >= 7 psi NFPA 13)";
+                r.TotalFlowGpm = r.SprinklerFlowGpm + r.HydrantFlowGpm;
+                r.GoverningResidualPsi = r.IncludeHydrant
+                    ? Math.Max(r.GoverningSpkHeadPsi, r.HydrantResidualPsi)
+                    : r.GoverningSpkHeadPsi;
+                r.GoverningSource = r.IncludeHydrant && r.HydrantResidualPsi > r.GoverningSpkHeadPsi
+                    ? $"External Fire Hydrant ({r.HydrantResidualPsi:0} psi) + Sprinklers ({r.GoverningSpkHeadPsi:0.0} psi)"
+                    : $"Most Remote Sprinkler Head ({r.GoverningSpkHeadPsi:0.0} psi >= 7 psi NFPA 13)";
             }
             else if (mode == FireSystemCalcMode.FhcOnly)
             {
-                r.TotalFlowGpm = r.FhcFlowGpm;
-                r.GoverningResidualPsi = r.FhcResidualPsi;
-                r.GoverningSource = $"Highest Remote {r.FhcClassName.Split('—')[0].Trim()} ({r.FhcResidualPsi:0} psi NFPA 14)";
+                r.TotalFlowGpm = r.FhcFlowGpm + r.HydrantFlowGpm;
+                r.GoverningResidualPsi = r.IncludeHydrant
+                    ? Math.Max(r.FhcResidualPsi, r.HydrantResidualPsi)
+                    : r.FhcResidualPsi;
+                r.GoverningSource = $"NFPA 14 Standpipe/FHC ({r.FhcResidualPsi:0} psi / {r.FhcResidualPsi / 14.50377:0.1} bar)" +
+                                    (r.IncludeHydrant ? $" + Hydrant ({r.HydrantFlowGpm:0} GPM)" : "");
+            }
+            else if (mode == FireSystemCalcMode.HydrantOnly)
+            {
+                r.TotalFlowGpm = r.HydrantFlowGpm;
+                r.GoverningResidualPsi = r.HydrantResidualPsi;
+                r.GoverningSource = $"External Fire Hydrant ({r.HydrantCount} × {r.FlowPerHydrantGpm:0} GPM @ {r.HydrantResidualPsi:0} psi / {r.HydrantResidualPsi / 14.50377:0.1} bar)";
             }
             else
             {
-                // الحالة المجمّعة (رشاشات + صناديق حريق)
-                if (fhcTypeIndex == 1 && nfpa14FullySprinkleredCap)
+                // الحالة المجمّعة (Combined: رشاشات + صناديق حريق + عسكري حريق اختياري)
+                if (fhcTypeIndex == 1 && !directAlgebraicSum)
                 {
-                    // قاعدة NFPA 14 للمباني المغطاة بالكامل بالرشاشات مع Class I/III:
-                    // القيمة الأكبر بين (تدفق الصاعد المحسوب) أو (الرشاشات + سماحية الخراطيم NFPA 13)
+                    // قاعدة NFPA 14 للمباني المغطاة بالكامل بالرشاشات مع Standpipe Class I/III:
+                    // القيمة الأكبر بين (تدفق الصواعد NFPA 14) أو (الرشاشات + سماحية الخراطيم NFPA 13) + أي عسكري خارجي
                     double spkPlusAllow = r.SprinklerFlowGpm + r.NfpaHoseAllowanceGpm;
-                    r.TotalFlowGpm = Math.Max(r.FhcFlowGpm, spkPlusAllow);
+                    r.TotalFlowGpm = Math.Max(r.FhcFlowGpm, spkPlusAllow) + r.HydrantFlowGpm;
+                }
+                else if (directAlgebraicSum)
+                {
+                    // الجمع الجبري المباشر تماماً كما يختار المهندس (مثال: 250 رشاشات + 100 صندوق واحد = 350 GPM بدون فرض قيمة أكبر!)
+                    r.TotalFlowGpm = r.SprinklerFlowGpm + r.FhcFlowGpm + r.HydrantFlowGpm;
                 }
                 else
                 {
-                    // رشاشات + صناديق 1.5" FHC (الجمع المباشر مع ضمان عدم النزول عن سماحية NFPA 13)
+                    // تطبيق الحد الأدنى لسماحية خراطيم NFPA 13 عند إلغاء الجمع الجبري المباشر
                     double hosePart = Math.Max(r.FhcFlowGpm, r.NfpaHoseAllowanceGpm);
                     if (r.FhcFlowGpm < r.NfpaHoseAllowanceGpm)
-                    {
-                        r.Warnings.Add($"FHC flow ({r.FhcFlowGpm:0} GPM) < NFPA 13 hose allowance ({r.NfpaHoseAllowanceGpm:0} GPM); NFPA allowance applied.");
-                    }
-                    r.TotalFlowGpm = r.SprinklerFlowGpm + hosePart;
+                        r.Warnings.Add($"NFPA 13 hose allowance ({r.NfpaHoseAllowanceGpm:0} GPM) applied instead of {r.FhcFlowGpm:0} GPM — check 'Direct Algebraic Sum' for exact sum.");
+                    r.TotalFlowGpm = r.SprinklerFlowGpm + hosePart + r.HydrantFlowGpm;
                 }
 
-                if (r.FhcResidualPsi >= r.GoverningSpkHeadPsi)
-                {
-                    r.GoverningResidualPsi = r.FhcResidualPsi;
-                    r.GoverningSource = $"Highest FHC/Standpipe ({r.FhcResidualPsi:0} psi) — also satisfies Top Sprinkler ({r.GoverningSpkHeadPsi:0.0} psi)";
-                }
+                double maxRes = Math.Max(r.GoverningSpkHeadPsi, r.FhcResidualPsi);
+                if (r.IncludeHydrant) maxRes = Math.Max(maxRes, r.HydrantResidualPsi);
+                r.GoverningResidualPsi = maxRes;
+
+                if (r.IncludeHydrant && r.HydrantResidualPsi >= r.FhcResidualPsi && r.HydrantResidualPsi >= r.GoverningSpkHeadPsi)
+                    r.GoverningSource = $"External Fire Hydrant ({r.HydrantResidualPsi:0} psi) + Combined System";
+                else if (r.FhcResidualPsi >= r.GoverningSpkHeadPsi)
+                    r.GoverningSource = $"Highest FHC/Standpipe ({r.FhcResidualPsi:0} psi / {r.FhcResidualPsi / 14.50377:0.1} bar) — satisfies Sprinklers ({r.GoverningSpkHeadPsi:0.0} psi)";
                 else
-                {
-                    r.GoverningResidualPsi = r.GoverningSpkHeadPsi;
                     r.GoverningSource = $"Highest Remote Sprinkler ({r.GoverningSpkHeadPsi:0.0} psi)";
-                }
             }
 
-            // 4. الحسابات الهيدروليكية: الضغط الاستاتيكي + الفواقد بالاحتكاك (Hazen-Williams)
+            // 5. الحسابات الهيدروليكية: الضغط الاستاتيكي + الفواقد بالاحتكاك (Hazen-Williams)
             r.StaticHeadPsi = r.HighestFloorHeightM * 1.422334;
             r.EquivalentLengthFt = r.PipeLengthM * 3.28084 * (1.0 + r.FittingsPercent / 100.0);
 
@@ -317,7 +384,7 @@ namespace HvacDuctPlugin
             double subTotalPsi = r.GoverningResidualPsi + r.StaticHeadPsi + r.FrictionLossPsi;
             r.TotalHeadPsi = subTotalPsi * (1.0 + r.SafetyMarginPercent / 100.0);
 
-            // 5. اختيار المضخة القياسية وفق NFPA 20 + الجوكي + قدرة الموتور + حجم الخزان
+            // 6. اختيار المضخة القياسية وفق NFPA 20 + الجوكي + قدرة الموتور + حجم الخزان
             r.Nfpa20RatedGpm = PickNfpa20Rating(r.TotalFlowGpm);
             r.RatedHeadBar = Math.Ceiling(r.TotalHeadBar * 2.0) / 2.0; // تقريب لأقرب 0.5 بار أعلى
             if (r.RatedHeadBar < 2.0) r.RatedHeadBar = 2.0;
@@ -326,11 +393,9 @@ namespace HvacDuctPlugin
             if (r.JockeyGpm > 50) r.JockeyGpm = 50;
             r.JockeyBar = r.RatedHeadBar + 0.7;
 
-            // قدرة الموتور التقديرية عند نقطة التشغيل القياسية (كفاءة 70%)
             r.EstimatedMotorHp = (r.Nfpa20RatedGpm * r.RatedHeadPsi) / (1714.0 * 0.70);
             r.EstimatedMotorKw = r.EstimatedMotorHp * 0.7457;
 
-            // حجم خزان الحريق
             r.TankVolumeGallons = r.TotalFlowGpm * r.DurationMinutes;
 
             // تنبيهات هندسية ذكية
@@ -345,11 +410,79 @@ namespace HvacDuctPlugin
             return r;
         }
 
+        /// <summary>
+        /// محرك حالات الحسابات الهيدروليكية لصناديق الحريق والصواعد وفق NFPA 14 (مطابق 100% للملخص المرجعي)
+        /// </summary>
+        public static double EvaluateNfpa14StandpipeCase(
+            Nfpa14HydraulicCase selectedCase,
+            int riserCount,
+            double floorAreaFt2,
+            bool isSprinklered,
+            out string summary)
+        {
+            int risers = Math.Max(1, riserCount);
+
+            if (selectedCase == Nfpa14HydraulicCase.BasicVerticalRiser)
+            {
+                summary = "NFPA 14 Basic 1 — Vertical Riser (2×250 = 500 GPM @ 6.9 bar / 100 psi)";
+                return 500.0;
+            }
+            if (selectedCase == Nfpa14HydraulicCase.BasicHorizontalRiser)
+            {
+                summary = "NFPA 14 Basic 2 — Horizontal Standpipe (3×250 = 750 GPM @ 6.9 bar / 100 psi)";
+                return 750.0;
+            }
+            if (selectedCase == Nfpa14HydraulicCase.Special_HighLowZone)
+            {
+                double q = Math.Min(1250.0, 500.0 + Math.Max(0, risers - 1) * 250.0);
+                summary = $"NFPA 14 Special — 2-Part High/Low Zones (Area ≤ 80,000 ft², Non-Sprk): Q={q:0} GPM @ 6.9 bar (Note: 2nd riser outlet from any floor)";
+                return q;
+            }
+
+            // التحديد التلقائي أو الصريح للحالات 1 / 2 / 3 / 4
+            bool over80k = selectedCase == Nfpa14HydraulicCase.Case3_Over80k_NonSprk ||
+                           selectedCase == Nfpa14HydraulicCase.Case4_Over80k_Sprk ||
+                           (selectedCase == Nfpa14HydraulicCase.AutoByAreaAndSystem && floorAreaFt2 > 80000.0);
+
+            bool sprkCap = selectedCase == Nfpa14HydraulicCase.Case2_Under80k_Sprk ||
+                           selectedCase == Nfpa14HydraulicCase.Case4_Over80k_Sprk ||
+                           (selectedCase == Nfpa14HydraulicCase.AutoByAreaAndSystem && isSprinklered);
+
+            // حالة خاصة شائعة في المنشآت الأفقية الكبيرة (> 19,000 ft² بدون رشاشات وصاعد أفقي واحد): 750 GPM
+            if (selectedCase == Nfpa14HydraulicCase.AutoByAreaAndSystem && risers == 1 && !sprkCap && floorAreaFt2 > 19000.0)
+            {
+                summary = $"NFPA 14 Horizontal / Large Single Zone (Area {floorAreaFt2:0} ft² > 19,000 ft², Non-Sprk): Q = 750 GPM @ 6.9 bar";
+                return 750.0;
+            }
+
+            double cap = sprkCap ? 1000.0 : 1250.0;
+            double rawFlow;
+            string caseNo;
+
+            if (!over80k)
+            {
+                // الحالة 1 و 2: Area <= 80,000 ft² -> 500 من الصاعد الأبعد + 250 لكل صاعد إضافي
+                rawFlow = 500.0 + Math.Max(0, risers - 1) * 250.0;
+                caseNo = sprkCap ? "Case 2 (≤80,000 ft², Sprk)" : "Case 1 (≤80,000 ft², Non-Sprk)";
+            }
+            else
+            {
+                // الحالة 3 و 4: Area > 80,000 ft² -> 500 من الصاعد الأبعد + 500 من الصاعد الثاني + 250 لكل صاعد إضافي
+                if (risers == 1) rawFlow = 500.0;
+                else rawFlow = 500.0 + 500.0 + Math.Max(0, risers - 2) * 250.0;
+                caseNo = sprkCap ? "Case 4 (>80,000 ft², Sprk)" : "Case 3 (>80,000 ft², Non-Sprk)";
+            }
+
+            double finalQ = Math.Min(cap, rawFlow);
+            summary = $"NFPA 14 {caseNo}: {risers} Riser(s) -> Q = {finalQ:0} GPM (Max {cap:0}) @ 6.9 bar (100 psi)";
+            return finalQ;
+        }
+
         private static int PickNfpa20Rating(double flowGpm)
         {
             foreach (int rating in Nfpa20StandardRatings)
             {
-                if (rating >= flowGpm)
+                if (rating >= flowGpm - 0.5)
                     return rating;
             }
             return (int)(Math.Ceiling(flowGpm / 500.0) * 500.0);
@@ -363,11 +496,12 @@ namespace HvacDuctPlugin
             sb.AppendLine("==========================================================");
             string modeStr = r.Mode == FireSystemCalcMode.SprinklersOnly ? "Sprinklers Only (NFPA 13)"
                 : r.Mode == FireSystemCalcMode.FhcOnly ? "Fire Hose Cabinets / Standpipe Only (NFPA 14)"
-                : "Combined System: Sprinklers + FHC / Standpipe (NFPA 13 & 14)";
+                : r.Mode == FireSystemCalcMode.HydrantOnly ? "External Fire Hydrants Only (NFPA 24)"
+                : "Combined System: Sprinklers + FHC/Standpipe" + (r.IncludeHydrant ? " + Fire Hydrant" : "");
             sb.AppendLine($"System Mode        : {modeStr}");
             sb.AppendLine($"Occupancy / Hazard : {r.HazardClass}");
 
-            if (r.Mode != FireSystemCalcMode.FhcOnly)
+            if (r.Mode == FireSystemCalcMode.SprinklersOnly || r.Mode == FireSystemCalcMode.Combined)
             {
                 sb.AppendLine($"Spray Density      : {r.DensityGpmFt2:0.00} gpm/ft² ({r.DensityMmMin:0.0} mm/min)");
                 sb.AppendLine($"Design Area        : {r.DesignAreaFt2:0} ft² ({r.DesignAreaM2:0.0} m²)");
@@ -376,10 +510,15 @@ namespace HvacDuctPlugin
                 sb.AppendLine($"Sprinkler Flow     : {r.SprinklerFlowGpm:0.0} GPM");
             }
 
-            if (r.Mode != FireSystemCalcMode.SprinklersOnly)
+            if (r.Mode == FireSystemCalcMode.FhcOnly || r.Mode == FireSystemCalcMode.Combined)
             {
-                sb.AppendLine($"FHC / Standpipe    : {r.FhcClassName} x {r.FhcCount} Nos");
-                sb.AppendLine($"FHC Demand         : {r.FhcFlowGpm:0.0} GPM @ {r.FhcResidualPsi:0} psi");
+                sb.AppendLine($"FHC / Standpipe    : {r.Nfpa14CaseSummary}");
+                sb.AppendLine($"FHC Demand         : {r.FhcFlowGpm:0.0} GPM @ {r.FhcResidualPsi:0} psi ({r.FhcResidualPsi / 14.50377:0.1} bar)");
+            }
+
+            if (r.IncludeHydrant)
+            {
+                sb.AppendLine($"Fire Hydrants      : {r.HydrantCount} × {r.FlowPerHydrantGpm:0} GPM = {r.HydrantFlowGpm:0.0} GPM @ {r.HydrantResidualPsi:0} psi");
             }
 
             sb.AppendLine("----------------------------------------------------------");
@@ -401,7 +540,7 @@ namespace HvacDuctPlugin
     }
 
     /// <summary>
-    /// نافذة حاسبة مضخة الحريق المستقلة (WPF) داخل تابة Fire Fighting
+    /// نافذة حاسبة مضخة الحريق المستقلة (WPF) داخل تابة Fire Fighting — شاملة NFPA 13 / NFPA 14 / Fire Hydrant / NFPA 20
     /// </summary>
     public class FirePumpCalculatorDialog : Window
     {
@@ -414,8 +553,16 @@ namespace HvacDuctPlugin
         private readonly TextBox _txtImbalance;
 
         private readonly ComboBox _cmbFhcType;
+        private readonly ComboBox _cmbNfpa14Case;
+        private readonly TextBox _txtFloorAreaFt2;
         private readonly TextBox _txtFhcCount;
         private readonly CheckBox _chkFullySprinklered;
+        private readonly CheckBox _chkDirectAlgebraic;
+
+        private readonly CheckBox _chkIncludeHydrant;
+        private readonly TextBox _txtHydrantCount;
+        private readonly ComboBox _cmbHydrantFlow;
+        private readonly TextBox _txtHydrantPsi;
 
         private readonly TextBox _txtHeightM;
         private readonly TextBox _txtPipeLenM;
@@ -427,6 +574,7 @@ namespace HvacDuctPlugin
 
         private readonly Border _spkSectionBorder;
         private readonly Border _fhcSectionBorder;
+        private readonly Border _hydrantSectionBorder;
 
         private readonly TextBlock _lblHazardSummary;
         private readonly TextBlock _lblDemandSummary;
@@ -441,12 +589,12 @@ namespace HvacDuctPlugin
 
         public FirePumpCalculatorDialog()
         {
-            Title = "Fire Pump Sizing & Hydraulic Calculator (NFPA 13 / 14 / 20)";
-            Width = 650;
-            Height = 720;
-            MinWidth = 580;
-            MinHeight = 560;
-            MaxHeight = Math.Max(660, SystemParameters.WorkArea.Height * 0.92);
+            Title = "Fire Pump Sizing, NFPA 14 Standpipe & Fire Hydrant Calculator (v12.0)";
+            Width = 685;
+            Height = 760;
+            MinWidth = 600;
+            MinHeight = 580;
+            MaxHeight = Math.Max(680, SystemParameters.WorkArea.Height * 0.93);
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
             ResizeMode = ResizeMode.CanResize;
             Background = new SolidColorBrush(WpfColor.FromRgb(24, 28, 34));
@@ -473,14 +621,9 @@ namespace HvacDuctPlugin
             var btnCopy = new Button
             {
                 Content = "Copy Report (نسخ التقرير)",
-                Width = 175,
-                Height = 36,
-                Margin = new Thickness(0, 0, 10, 0),
+                Width = 175, Height = 36, Margin = new Thickness(0, 0, 10, 0),
                 Background = new SolidColorBrush(WpfColor.FromRgb(42, 118, 196)),
-                Foreground = WpfBrushes.White,
-                FontWeight = FontWeights.SemiBold,
-                BorderThickness = new Thickness(0),
-                Cursor = System.Windows.Input.Cursors.Hand
+                Foreground = WpfBrushes.White, FontWeight = FontWeights.SemiBold, BorderThickness = new Thickness(0)
             };
             btnCopy.Click += (s, e) =>
             {
@@ -494,32 +637,17 @@ namespace HvacDuctPlugin
             var btnInsert = new Button
             {
                 Content = "Insert Table in CAD (إدراج باللوحة)",
-                Width = 215,
-                Height = 36,
-                Margin = new Thickness(0, 0, 10, 0),
+                Width = 215, Height = 36, Margin = new Thickness(0, 0, 10, 0),
                 Background = new SolidColorBrush(WpfColor.FromRgb(205, 48, 48)),
-                Foreground = WpfBrushes.White,
-                FontWeight = FontWeights.Bold,
-                BorderThickness = new Thickness(0),
-                Cursor = System.Windows.Input.Cursors.Hand
+                Foreground = WpfBrushes.White, FontWeight = FontWeights.Bold, BorderThickness = new Thickness(0)
             };
-            btnInsert.Click += (s, e) =>
-            {
-                RequestInsertToCad = true;
-                DialogResult = true;
-                Close();
-            };
+            btnInsert.Click += (s, e) => { RequestInsertToCad = true; DialogResult = true; Close(); };
 
             var btnClose = new Button
             {
-                Content = "Close",
-                Width = 85,
-                Height = 36,
+                Content = "Close", Width = 85, Height = 36,
                 Background = new SolidColorBrush(WpfColor.FromRgb(72, 78, 88)),
-                Foreground = WpfBrushes.White,
-                BorderThickness = new Thickness(0),
-                IsCancel = true,
-                Cursor = System.Windows.Input.Cursors.Hand
+                Foreground = WpfBrushes.White, BorderThickness = new Thickness(0), IsCancel = true
             };
             btnClose.Click += (s, e) => { RequestInsertToCad = false; DialogResult = false; Close(); };
 
@@ -529,31 +657,28 @@ namespace HvacDuctPlugin
             bottomBorder.Child = btnBar;
             dockRoot.Children.Add(bottomBorder);
 
-            // 2. منطقة الإدخال والنتائج القابلة للتمرير
+            // 2. المحتوى القابل للتمرير
             var scroll = new ScrollViewer
             {
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
             };
 
-            var root = new StackPanel { Margin = new Thickness(16, 14, 16, 14) };
+            var root = new StackPanel { Margin = new Thickness(16, 12, 16, 12) };
 
             root.Children.Add(new TextBlock
             {
-                Text = "Fire Pump Load & Hydraulic Calculator (حاسبة مضخة الحريق)",
-                FontSize = 17,
-                FontWeight = FontWeights.Bold,
+                Text = "Fire Pump, NFPA 14 Standpipe & Fire Hydrant Calculator",
+                FontSize = 17, FontWeight = FontWeights.Bold,
                 Foreground = new SolidColorBrush(WpfColor.FromRgb(255, 110, 110)),
                 Margin = new Thickness(0, 0, 0, 3)
             });
 
             root.Children.Add(new TextBlock
             {
-                Text = "Standalone NFPA 13 / 14 / 20 & SBC 801 calculator — calculates Density, End-Head Pressure, Static + Friction Head, Pump Duty, Jockey & Tank.",
-                FontSize = 11.5,
-                Foreground = new SolidColorBrush(WpfColor.FromRgb(175, 195, 220)),
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 0, 0, 10)
+                Text = "NFPA 13 / NFPA 14 (Vertical, Horizontal 750 GPM, ≤80k & >80k ft² Cases, High/Low Zones) / Fire Hydrant / NFPA 20",
+                FontSize = 11.5, Foreground = new SolidColorBrush(WpfColor.FromRgb(175, 195, 220)),
+                TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 9)
             });
 
             // --- القسم 1: نوع النظام والنشاط ---
@@ -562,16 +687,17 @@ namespace HvacDuctPlugin
 
             _cmbMode = new ComboBox { Height = 27 };
             _cmbMode.Items.Add("1. Sprinklers Only (شبكة رشاشات فقط — Min 7 psi)");
-            _cmbMode.Items.Add("2. Fire Hose Cabinets Only (صناديق حريق FHC فقط — 65 / 100 psi)");
-            _cmbMode.Items.Add("3. Combined: Sprinklers + FHC / Standpipe (مجمّعة: رش + صناديق حريق)");
-            _cmbMode.SelectedIndex = 2; // Combined default
+            _cmbMode.Items.Add("2. FHC / Standpipe Only (صناديق حريق وصواعد فقط — NFPA 14)");
+            _cmbMode.Items.Add("3. Combined: Sprinklers + FHC / Standpipe (+ Hydrant اختياري)");
+            _cmbMode.Items.Add("4. External Fire Hydrants Only (عساكر الحريق الخارجية فقط)");
+            _cmbMode.SelectedIndex = 2;
             _cmbMode.SelectionChanged += (s, e) => { UpdateSectionVisibility(); RecalculateLive(); };
             AddRow(sysGrid, rIdx++, "System Case (حالة النظام):", _cmbMode);
 
             _cmbOccupancy = new ComboBox { Height = 27 };
             foreach (var p in FirePumpHydraulicCalculator.Presets)
                 _cmbOccupancy.Items.Add(p.DisplayName);
-            _cmbOccupancy.SelectedIndex = 1; // OH1 default
+            _cmbOccupancy.SelectedIndex = 1;
             _cmbOccupancy.SelectionChanged += OnOccupancyChanged;
             AddRow(sysGrid, rIdx++, "Building Activity (نوع النشاط):", _cmbOccupancy);
 
@@ -597,59 +723,118 @@ namespace HvacDuctPlugin
             AddRow(spkGrid, sRow++, "Sprinkler Type / K-Factor (نوع الرشاش):", _cmbKFactor);
 
             _txtSpkArea = MakeBox("12.1");
-            AddRow(spkGrid, sRow++, "Coverage Area / Sprinkler (m²) — تغطية الرشاش:", _txtSpkArea);
+            AddRow(spkGrid, sRow++, "Coverage Area / Sprinkler (m²):", _txtSpkArea);
 
             _txtImbalance = MakeBox("10");
-            AddRow(spkGrid, sRow++, "Hydraulic Imbalance Factor (%) — معامل التوزيع:", _txtImbalance);
+            AddRow(spkGrid, sRow++, "Hydraulic Imbalance Factor (%):", _txtImbalance);
 
-            _spkSectionBorder = WrapSection("2. Sprinkler Demand Parameters (NFPA 13 — Min 7 psi at Top Head)", spkGrid);
+            _spkSectionBorder = WrapSection("2. Sprinkler Demand Parameters (NFPA 13 — Min 7 psi)", spkGrid);
             root.Children.Add(_spkSectionBorder);
 
-            // --- القسم 3: بيانات صناديق الحريق (NFPA 14) ---
+            // --- القسم 3: بيانات صناديق الحريق والصواعد (NFPA 14 — مطابقة للصورة المرجعية) ---
             var fhcGrid = CreateFormGrid();
             int fRow = 0;
 
             _cmbFhcType = new ComboBox { Height = 26 };
-            _cmbFhcType.Items.Add("Class II — 1.5\" FHC (65 psi | 100 GPM per cabinet)");
-            _cmbFhcType.Items.Add("Class I/III — 2.5\" Landing Valve (100 psi | 500 + 250/add. riser)");
-            _cmbFhcType.Items.Add("Class II — 1.5\" FHC Light (65 psi | 65 GPM per cabinet)");
+            _cmbFhcType.Items.Add("Class II — 1.5\" FHC (65 psi / 4.5 bar | 100 GPM per cabinet)");
+            _cmbFhcType.Items.Add("Class I/III — 2.5\" Standpipe / Landing Valve (100 psi / 6.9 bar — NFPA 14)");
+            _cmbFhcType.Items.Add("Class II — 1.5\" Light Hose Reel (65 psi / 4.5 bar | 65 GPM/cab)");
             _cmbFhcType.SelectedIndex = 0;
             _cmbFhcType.SelectionChanged += (s, e) => RecalculateLive();
-            AddRow(fhcGrid, fRow++, "FHC / Standpipe Type (نوع الصندوق):", _cmbFhcType);
+            AddRow(fhcGrid, fRow++, "FHC / Standpipe Class (نوع الصندوق):", _cmbFhcType);
 
-            _txtFhcCount = MakeBox("2");
-            AddRow(fhcGrid, fRow++, "Simultaneous Cabinets / Risers (عدد الصناديق):", _txtFhcCount);
+            _cmbNfpa14Case = new ComboBox { Height = 26 };
+            _cmbNfpa14Case.Items.Add("Auto by Floor Area & Sprinklers (تلقائي حسب المساحة والنظام)");
+            _cmbNfpa14Case.Items.Add("Basic 1: Vertical Riser — صاعد رأسي (Q=500 GPM, Hr=6.9 bar)");
+            _cmbNfpa14Case.Items.Add("Basic 2: Horizontal Riser — صاعد أفقي (Q=750 GPM, Hr=6.9 bar)");
+            _cmbNfpa14Case.Items.Add("Case 1: Area ≤ 80,000 ft² — بدون رشاشات + خراطيم فقط (Max 1250 GPM)");
+            _cmbNfpa14Case.Items.Add("Case 2: Area ≤ 80,000 ft² — رشاشات + خراطيم (Max 1000 GPM)");
+            _cmbNfpa14Case.Items.Add("Case 3: Area > 80,000 ft² — بدون رشاشات (500+500+250, Max 1250 GPM)");
+            _cmbNfpa14Case.Items.Add("Case 4: Area > 80,000 ft² — رشاشات + خراطيم (500+500+250, Max 1000 GPM)");
+            _cmbNfpa14Case.Items.Add("Special: 2-Part High & Low Zones (Area ≤ 80,000 ft² بدون رشاشات)");
+            _cmbNfpa14Case.SelectedIndex = 0;
+            _cmbNfpa14Case.SelectionChanged += (s, e) => RecalculateLive();
+            AddRow(fhcGrid, fRow++, "NFPA 14 Standpipe Case (حالة الكود):", _cmbNfpa14Case);
+
+            _txtFloorAreaFt2 = MakeBox("15000");
+            AddRow(fhcGrid, fRow++, "Largest Floor Area (ft²) — مساحة الدور:", _txtFloorAreaFt2);
+
+            _txtFhcCount = MakeBox("1");
+            AddRow(fhcGrid, fRow++, "Active Cabinets / Risers (عدد الصناديق/الصواعد):", _txtFhcCount);
+
+            _chkDirectAlgebraic = new CheckBox
+            {
+                Content = "Direct Algebraic Sum in Combined Mode (الجمع الجبري المباشر: رش + صناديق + عسكري بدون فرض زيادة)",
+                IsChecked = true,
+                Foreground = new SolidColorBrush(WpfColor.FromRgb(135, 240, 175)),
+                FontSize = 11.8, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 4, 0, 2)
+            };
+            _chkDirectAlgebraic.Checked += (s, e) => RecalculateLive();
+            _chkDirectAlgebraic.Unchecked += (s, e) => RecalculateLive();
 
             _chkFullySprinklered = new CheckBox
             {
-                Content = "Fully Sprinklered Building (Apply NFPA 14 1000 GPM Cap for Class I/III)",
+                Content = "Building Fully Sprinklered (Apply NFPA 14 1000 GPM Cap instead of 1250 GPM)",
                 IsChecked = true,
                 Foreground = new SolidColorBrush(WpfColor.FromRgb(215, 225, 238)),
-                FontSize = 12,
-                Margin = new Thickness(0, 4, 0, 2)
+                FontSize = 11.8, Margin = new Thickness(0, 2, 0, 2)
             };
             _chkFullySprinklered.Checked += (s, e) => RecalculateLive();
             _chkFullySprinklered.Unchecked += (s, e) => RecalculateLive();
 
             var fhcStack = new StackPanel();
             fhcStack.Children.Add(fhcGrid);
+            fhcStack.Children.Add(_chkDirectAlgebraic);
             fhcStack.Children.Add(_chkFullySprinklered);
 
-            _fhcSectionBorder = WrapSection("3. Fire Hose Cabinets / Standpipe (NFPA 14 — 65 / 100 psi)", fhcStack);
+            _fhcSectionBorder = WrapSection("3. FHC & NFPA 14 Standpipe Cases (صناديق الحريق وحالات NFPA 14)", fhcStack);
             root.Children.Add(_fhcSectionBorder);
 
-            // --- القسم 4: الارتفاع وفواقد الاحتكاك ---
+            // --- القسم 4: عسكري الحريق الخارجي (External Fire Hydrant) ---
+            var hydrGrid = CreateFormGrid();
+            int hyRow = 0;
+
+            _chkIncludeHydrant = new CheckBox
+            {
+                Content = "Include External Fire Hydrant Demand (إضافة عسكري حريق خارجي للشبكة)",
+                IsChecked = false,
+                Foreground = new SolidColorBrush(WpfColor.FromRgb(255, 215, 110)),
+                FontSize = 12, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 5)
+            };
+            _chkIncludeHydrant.Checked += (s, e) => RecalculateLive();
+            _chkIncludeHydrant.Unchecked += (s, e) => RecalculateLive();
+
+            _txtHydrantCount = MakeBox("1");
+            AddRow(hydrGrid, hyRow++, "Active Fire Hydrants (عدد عساكر الحريق):", _txtHydrantCount);
+
+            _cmbHydrantFlow = new ComboBox { Height = 26 };
+            _cmbHydrantFlow.Items.Add("250 GPM per Hydrant (1× 2.5\" Outlet — SBC 801 / Standard)");
+            _cmbHydrantFlow.Items.Add("500 GPM per Hydrant (2× 2.5\" Outlets — Industrial / High Hazard)");
+            _cmbHydrantFlow.SelectedIndex = 0;
+            _cmbHydrantFlow.SelectionChanged += (s, e) => RecalculateLive();
+            AddRow(hydrGrid, hyRow++, "Flow per Fire Hydrant (تدفق العسكري):", _cmbHydrantFlow);
+
+            _txtHydrantPsi = MakeBox("65");
+            AddRow(hydrGrid, hyRow++, "Hydrant Residual Pressure (psi — 65 أو 100):", _txtHydrantPsi);
+
+            var hydrStack = new StackPanel();
+            hydrStack.Children.Add(_chkIncludeHydrant);
+            hydrStack.Children.Add(hydrGrid);
+            _hydrantSectionBorder = WrapSection("4. External Fire Hydrant (عسكري الحريق الخارجي — NFPA 24 / SBC 801)", hydrStack);
+            root.Children.Add(_hydrantSectionBorder);
+
+            // --- القسم 5: الارتفاع وفواقد الاحتكاك ---
             var hydGrid = CreateFormGrid();
             int hRow = 0;
 
-            _txtHeightM = MakeBox("20");
-            AddRow(hydGrid, hRow++, "Highest Fire Floor Elevation (m) — ارتفاع آخر دور:", _txtHeightM);
+            _txtHeightM = MakeBox("15");
+            AddRow(hydGrid, hRow++, "Highest Fire Floor Elevation (m) — الارتفاع:", _txtHeightM);
 
             _txtPipeLenM = MakeBox("100");
-            AddRow(hydGrid, hRow++, "Approx. Pipe Run to Farthest Point (m) — طول الماسورة:", _txtPipeLenM);
+            AddRow(hydGrid, hRow++, "Approx. Pipe Run to Farthest Point (m):", _txtPipeLenM);
 
             _txtFittingsPct = MakeBox("25");
-            AddRow(hydGrid, hRow++, "Fittings & Valves Equivalent Length (%) — الوصلات:", _txtFittingsPct);
+            AddRow(hydGrid, hRow++, "Fittings & Valves Equivalent Length (%):", _txtFittingsPct);
 
             _cmbPipeSize = new ComboBox { Height = 26 };
             foreach (var ps in FirePumpHydraulicCalculator.PipeSizes)
@@ -664,15 +849,15 @@ namespace HvacDuctPlugin
             _cmbCFactor.Items.Add("C = 150 (HDPE / CPVC / Copper)");
             _cmbCFactor.SelectedIndex = 0;
             _cmbCFactor.SelectionChanged += (s, e) => RecalculateLive();
-            AddRow(hydGrid, hRow++, "Pipe Roughness C-Factor (معامل هازن ويليامز):", _cmbCFactor);
+            AddRow(hydGrid, hRow++, "Pipe Roughness C-Factor (هازن ويليامز):", _cmbCFactor);
 
             _txtSafetyPct = MakeBox("10");
-            AddRow(hydGrid, hRow++, "Safety Factor on Total Head (%) — معامل الأمان:", _txtSafetyPct);
+            AddRow(hydGrid, hRow++, "Safety Factor on Total Head (%):", _txtSafetyPct);
 
             _txtDurationMin = MakeBox("60");
             AddRow(hydGrid, hRow++, "Water Supply Duration (min) — زمن التخزين:", _txtDurationMin);
 
-            root.Children.Add(WrapSection("4. Building Height & Friction Loss (الارتفاع وفقد الضغط)", hydGrid));
+            root.Children.Add(WrapSection("5. Building Height & Friction Loss (الارتفاع وفقد الضغط)", hydGrid));
 
             // --- بطاقة النتائج الحية (Live Results Card) ---
             var resBorder = new Border
@@ -681,7 +866,7 @@ namespace HvacDuctPlugin
                 BorderBrush = new SolidColorBrush(WpfColor.FromRgb(205, 65, 65)),
                 BorderThickness = new Thickness(1.5),
                 CornerRadius = new CornerRadius(6),
-                Padding = new Thickness(14, 12, 14, 12),
+                Padding = new Thickness(14, 11, 14, 11),
                 Margin = new Thickness(0, 4, 0, 4)
             };
 
@@ -689,18 +874,17 @@ namespace HvacDuctPlugin
             resStack.Children.Add(new TextBlock
             {
                 Text = "Live Fire Pump Duty Point & NFPA 20 Selection (نتائج حساب المضخة)",
-                FontSize = 13.5,
-                FontWeight = FontWeights.Bold,
+                FontSize = 13.5, FontWeight = FontWeights.Bold,
                 Foreground = new SolidColorBrush(WpfColor.FromRgb(255, 210, 100)),
-                Margin = new Thickness(0, 0, 0, 6)
+                Margin = new Thickness(0, 0, 0, 5)
             });
 
-            _lblHazardSummary = MakeResultText(12, FontWeights.Normal, new SolidColorBrush(WpfColor.FromRgb(185, 215, 245)));
-            _lblDemandSummary = MakeResultText(12.5, FontWeights.SemiBold, WpfBrushes.White);
-            _lblHeadBreakdown = MakeResultText(12, FontWeights.Normal, new SolidColorBrush(WpfColor.FromRgb(215, 225, 235)));
+            _lblHazardSummary = MakeResultText(11.8, FontWeights.Normal, new SolidColorBrush(WpfColor.FromRgb(185, 215, 245)));
+            _lblDemandSummary = MakeResultText(12.2, FontWeights.SemiBold, WpfBrushes.White);
+            _lblHeadBreakdown = MakeResultText(11.8, FontWeights.Normal, new SolidColorBrush(WpfColor.FromRgb(215, 225, 235)));
             _lblMainPump = MakeResultText(14.5, FontWeights.Bold, new SolidColorBrush(WpfColor.FromRgb(120, 240, 155)));
-            _lblJockeyAndTank = MakeResultText(12.5, FontWeights.SemiBold, new SolidColorBrush(WpfColor.FromRgb(140, 215, 255)));
-            _lblWarnings = MakeResultText(12, FontWeights.SemiBold, new SolidColorBrush(WpfColor.FromRgb(255, 175, 90)));
+            _lblJockeyAndTank = MakeResultText(12.2, FontWeights.SemiBold, new SolidColorBrush(WpfColor.FromRgb(140, 215, 255)));
+            _lblWarnings = MakeResultText(11.8, FontWeights.SemiBold, new SolidColorBrush(WpfColor.FromRgb(255, 175, 90)));
 
             resStack.Children.Add(_lblHazardSummary);
             resStack.Children.Add(_lblDemandSummary);
@@ -715,8 +899,12 @@ namespace HvacDuctPlugin
             dockRoot.Children.Add(scroll);
             Content = dockRoot;
 
-            // ربط التحديث اللحظي بكل حقول الإدخال
-            foreach (var tb in new[] { _txtDensity, _txtDesignArea, _txtSpkArea, _txtImbalance, _txtFhcCount, _txtHeightM, _txtPipeLenM, _txtFittingsPct, _txtSafetyPct, _txtDurationMin })
+            foreach (var tb in new[]
+            {
+                _txtDensity, _txtDesignArea, _txtSpkArea, _txtImbalance,
+                _txtFloorAreaFt2, _txtFhcCount, _txtHydrantCount, _txtHydrantPsi,
+                _txtHeightM, _txtPipeLenM, _txtFittingsPct, _txtSafetyPct, _txtDurationMin
+            })
             {
                 tb.TextChanged += (s, e) => RecalculateLive();
             }
@@ -728,7 +916,7 @@ namespace HvacDuctPlugin
         private Grid CreateFormGrid()
         {
             var g = new Grid();
-            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(290) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(300) });
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             return g;
         }
@@ -738,11 +926,9 @@ namespace HvacDuctPlugin
             var sp = new StackPanel();
             sp.Children.Add(new TextBlock
             {
-                Text = title,
-                FontSize = 12.5,
-                FontWeight = FontWeights.Bold,
+                Text = title, FontSize = 12.2, FontWeight = FontWeights.Bold,
                 Foreground = new SolidColorBrush(WpfColor.FromRgb(130, 195, 255)),
-                Margin = new Thickness(0, 0, 0, 6)
+                Margin = new Thickness(0, 0, 0, 5)
             });
             sp.Children.Add(body);
 
@@ -752,55 +938,37 @@ namespace HvacDuctPlugin
                 BorderBrush = new SolidColorBrush(WpfColor.FromRgb(60, 70, 84)),
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(5),
-                Padding = new Thickness(12, 8, 12, 10),
-                Margin = new Thickness(0, 0, 0, 9),
+                Padding = new Thickness(12, 8, 12, 9),
+                Margin = new Thickness(0, 0, 0, 8),
                 Child = sp
             };
         }
 
         private void AddRow(Grid g, int row, string label, UIElement ctrl)
         {
-            g.RowDefinitions.Add(new RowDefinition { Height = new GridLength(31) });
+            g.RowDefinitions.Add(new RowDefinition { Height = new GridLength(30) });
             var tb = new TextBlock
             {
-                Text = label,
-                VerticalAlignment = VerticalAlignment.Center,
-                FontSize = 12,
-                Foreground = new SolidColorBrush(WpfColor.FromRgb(225, 232, 240))
+                Text = label, VerticalAlignment = VerticalAlignment.Center,
+                FontSize = 11.8, Foreground = new SolidColorBrush(WpfColor.FromRgb(225, 232, 240))
             };
-            Grid.SetRow(tb, row);
-            Grid.SetColumn(tb, 0);
-            Grid.SetRow(ctrl, row);
-            Grid.SetColumn(ctrl, 1);
-            g.Children.Add(tb);
-            g.Children.Add(ctrl);
+            Grid.SetRow(tb, row); Grid.SetColumn(tb, 0);
+            Grid.SetRow(ctrl, row); Grid.SetColumn(ctrl, 1);
+            g.Children.Add(tb); g.Children.Add(ctrl);
         }
 
-        private TextBox MakeBox(string val)
+        private TextBox MakeBox(string val) => new TextBox
         {
-            return new TextBox
-            {
-                Text = val,
-                Height = 25,
-                VerticalContentAlignment = VerticalAlignment.Center,
-                Padding = new Thickness(6, 0, 6, 0),
-                Background = new SolidColorBrush(WpfColor.FromRgb(42, 49, 60)),
-                Foreground = WpfBrushes.White,
-                BorderBrush = new SolidColorBrush(WpfColor.FromRgb(82, 94, 112))
-            };
-        }
+            Text = val, Height = 24, VerticalContentAlignment = VerticalAlignment.Center, Padding = new Thickness(6, 0, 6, 0),
+            Background = new SolidColorBrush(WpfColor.FromRgb(42, 49, 60)), Foreground = WpfBrushes.White,
+            BorderBrush = new SolidColorBrush(WpfColor.FromRgb(82, 94, 112))
+        };
 
-        private TextBlock MakeResultText(double size, FontWeight weight, Brush brush)
+        private TextBlock MakeResultText(double size, FontWeight weight, Brush brush) => new TextBlock
         {
-            return new TextBlock
-            {
-                FontSize = size,
-                FontWeight = weight,
-                Foreground = brush,
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 2, 0, 2)
-            };
-        }
+            FontSize = size, FontWeight = weight, Foreground = brush,
+            TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 2, 0, 2)
+        };
 
         private void OnOccupancyChanged(object sender, SelectionChangedEventArgs e)
         {
@@ -816,18 +984,19 @@ namespace HvacDuctPlugin
                 _txtSpkArea.Text = p.DefaultSpkAreaM2.ToString("0.0", CultureInfo.InvariantCulture);
                 _txtDurationMin.Text = p.DurationMinutes.ToString(CultureInfo.InvariantCulture);
             }
-            finally
-            {
-                _updating = false;
-            }
+            finally { _updating = false; }
             RecalculateLive();
         }
 
         private void UpdateSectionVisibility()
         {
             var mode = (FireSystemCalcMode)Math.Max(0, _cmbMode.SelectedIndex);
-            _spkSectionBorder.Visibility = (mode == FireSystemCalcMode.FhcOnly) ? System.Windows.Visibility.Collapsed : System.Windows.Visibility.Visible;
-            _fhcSectionBorder.Visibility = (mode == FireSystemCalcMode.SprinklersOnly) ? System.Windows.Visibility.Collapsed : System.Windows.Visibility.Visible;
+            _spkSectionBorder.Visibility = (mode == FireSystemCalcMode.SprinklersOnly || mode == FireSystemCalcMode.Combined)
+                ? System.Windows.Visibility.Visible : System.Windows.Visibility.Collapsed;
+            _fhcSectionBorder.Visibility = (mode == FireSystemCalcMode.FhcOnly || mode == FireSystemCalcMode.Combined)
+                ? System.Windows.Visibility.Visible : System.Windows.Visibility.Collapsed;
+            if (mode == FireSystemCalcMode.HydrantOnly)
+                _chkIncludeHydrant.IsChecked = true;
         }
 
         private void RecalculateLive()
@@ -844,6 +1013,7 @@ namespace HvacDuctPlugin
             double cFactor = cVals[Math.Max(0, _cmbCFactor.SelectedIndex)];
 
             var pipeSize = FirePumpHydraulicCalculator.PipeSizes[Math.Max(0, _cmbPipeSize.SelectedIndex)];
+            double hydFlowEach = _cmbHydrantFlow.SelectedIndex == 1 ? 500.0 : 250.0;
 
             LatestResult = FirePumpHydraulicCalculator.Calculate(
                 mode: mode,
@@ -852,11 +1022,18 @@ namespace HvacDuctPlugin
                 designAreaFt2: ParseDbl(_txtDesignArea.Text, preset.DesignAreaFt2),
                 kFactor: kFactor,
                 areaPerSpkM2: ParseDbl(_txtSpkArea.Text, preset.DefaultSpkAreaM2),
-                hydraulicImbalancePct: ParseDbl(_txtImbalance.Text, 10.0),
+                hydraulicImbalancePct: ParseDblNonNeg(_txtImbalance.Text, 10.0),
                 fhcTypeIndex: Math.Max(0, _cmbFhcType.SelectedIndex),
-                fhcCount: (int)Math.Max(1, Math.Round(ParseDbl(_txtFhcCount.Text, 2.0))),
+                fhcCount: (int)Math.Max(1, Math.Round(ParseDbl(_txtFhcCount.Text, 1.0))),
+                nfpa14Case: (Nfpa14HydraulicCase)Math.Max(0, _cmbNfpa14Case.SelectedIndex),
+                floorAreaFt2: ParseDbl(_txtFloorAreaFt2.Text, 15000.0),
                 nfpa14FullySprinkleredCap: _chkFullySprinklered.IsChecked == true,
-                highestFloorHeightM: ParseDblNonNeg(_txtHeightM.Text, 20.0),
+                directAlgebraicSum: _chkDirectAlgebraic.IsChecked == true,
+                includeHydrant: _chkIncludeHydrant.IsChecked == true,
+                hydrantCount: (int)Math.Max(1, Math.Round(ParseDbl(_txtHydrantCount.Text, 1.0))),
+                flowPerHydrantGpm: hydFlowEach,
+                hydrantResidualPsi: ParseDbl(_txtHydrantPsi.Text, 65.0),
+                highestFloorHeightM: ParseDblNonNeg(_txtHeightM.Text, 15.0),
                 pipeLengthM: ParseDbl(_txtPipeLenM.Text, 100.0),
                 fittingsPct: ParseDblNonNeg(_txtFittingsPct.Text, 25.0),
                 pipeSize: pipeSize,
@@ -867,26 +1044,35 @@ namespace HvacDuctPlugin
             var r = LatestResult;
 
             _lblHazardSummary.Text =
-                $"Classification: {r.HazardClass}  |  Density: {r.DensityGpmFt2:0.00} gpm/ft² ({r.DensityMmMin:0.0} mm/min)  |  Area: {r.DesignAreaFt2:0} ft² ({r.DesignAreaM2:0} m²)";
+                $"Classification: {r.HazardClass}  |  Density: {r.DensityGpmFt2:0.00} gpm/ft² ({r.DensityMmMin:0.0} mm/min)  |  Area: {r.DesignAreaFt2:0} ft² ({r.DesignAreaM2:0.0} m²)";
 
             if (r.Mode == FireSystemCalcMode.SprinklersOnly)
             {
                 _lblDemandSummary.Text =
-                    $"Sprinkler Demand: {r.SprinklerFlowGpm:0.0} GPM ({r.OperatingSprinklers} heads @ {r.GoverningSpkHeadPsi:0.0} psi, Min 7 psi OK)";
+                    $"Sprinkler Demand: {r.SprinklerFlowGpm:0.0} GPM ({r.OperatingSprinklers} heads @ {r.GoverningSpkHeadPsi:0.0} psi)" +
+                    (r.IncludeHydrant ? $" + Hydrant ({r.HydrantFlowGpm:0} GPM) = {r.TotalFlowGpm:0.0} GPM" : "");
             }
             else if (r.Mode == FireSystemCalcMode.FhcOnly)
             {
                 _lblDemandSummary.Text =
-                    $"FHC / Standpipe Demand: {r.FhcFlowGpm:0.0} GPM ({r.FhcCount} Nos) @ {r.FhcResidualPsi:0} psi Residual";
+                    $"{r.Nfpa14CaseSummary}" + (r.IncludeHydrant ? $"  +  Hydrant ({r.HydrantFlowGpm:0} GPM)  →  Total = {r.TotalFlowGpm:0.0} GPM" : "");
+            }
+            else if (r.Mode == FireSystemCalcMode.HydrantOnly)
+            {
+                _lblDemandSummary.Text =
+                    $"Fire Hydrant Demand: {r.HydrantCount} × {r.FlowPerHydrantGpm:0} GPM = {r.HydrantFlowGpm:0.0} GPM @ {r.HydrantResidualPsi:0} psi ({r.HydrantResidualPsi / 14.50377:0.1} bar)";
             }
             else
             {
+                string hydPart = r.IncludeHydrant ? $" + Hydrant ({r.HydrantFlowGpm:0} GPM)" : "";
+                string sumTag = r.DirectAlgebraicSum ? "Algebraic Sum" : "NFPA 13/14";
                 _lblDemandSummary.Text =
-                    $"Combined Demand: Spk ({r.SprinklerFlowGpm:0.0} GPM @ {r.GoverningSpkHeadPsi:0.0} psi) + FHC ({r.FhcFlowGpm:0.0} GPM @ {r.FhcResidualPsi:0} psi) → Total = {r.TotalFlowGpm:0.0} GPM";
+                    $"Combined ({sumTag}): Spk ({r.SprinklerFlowGpm:0.0}) + FHC ({r.FhcFlowGpm:0.0}){hydPart}  →  Total = {r.TotalFlowGpm:0.0} GPM\n" +
+                    $"Standpipe / FHC Basis: {r.Nfpa14CaseSummary}";
             }
 
             _lblHeadBreakdown.Text =
-                $"Head Breakdown: Residual {r.GoverningResidualPsi:0.0} psi + Static {r.StaticHeadPsi:0.0} psi ({r.HighestFloorHeightM:0.#}m) + Friction {r.FrictionLossPsi:0.0} psi ({r.PipeLengthM:0}m, v={r.VelocityMs:0.00} m/s) + {r.SafetyMarginPercent:0}% Safety = {r.TotalHeadPsi:0.0} psi ({r.TotalHeadBar:0.00} bar)";
+                $"Head: Residual {r.GoverningResidualPsi:0.0} psi + Static {r.StaticHeadPsi:0.0} psi ({r.HighestFloorHeightM:0.#}m) + Friction {r.FrictionLossPsi:0.0} psi (v={r.VelocityMs:0.00} m/s) + {r.SafetyMarginPercent:0}% = {r.TotalHeadPsi:0.0} psi ({r.TotalHeadBar:0.00} bar)";
 
             _lblMainPump.Text =
                 $"NFPA 20 Recommended Pump:  {r.Nfpa20RatedGpm} GPM  @  {r.RatedHeadBar:0.0} Bar ({r.RatedHeadPsi:0} psi)   [Calc: {r.TotalFlowGpm:0.0} GPM @ {r.TotalHeadBar:0.00} Bar]";
@@ -897,11 +1083,12 @@ namespace HvacDuctPlugin
             if (r.Warnings.Count > 0)
             {
                 _lblWarnings.Text = "Note / Warning: " + string.Join(" | ", r.Warnings);
+                _lblWarnings.Foreground = new SolidColorBrush(WpfColor.FromRgb(255, 175, 90));
                 _lblWarnings.Visibility = System.Windows.Visibility.Visible;
             }
             else
             {
-                _lblWarnings.Text = "Hydraulics OK — Velocity & Residual Pressures satisfy NFPA 13 / 14 / 20.";
+                _lblWarnings.Text = "Hydraulics OK — Flow, Velocity & Residual Pressures satisfy NFPA 13 / 14 / 20 / 24.";
                 _lblWarnings.Foreground = new SolidColorBrush(WpfColor.FromRgb(120, 235, 150));
                 _lblWarnings.Visibility = System.Windows.Visibility.Visible;
             }
@@ -922,15 +1109,11 @@ namespace HvacDuctPlugin
         }
     }
 
-    /// <summary>
-    /// أمر أوتوكاد المستقل لفتح حاسبة مضخة الحريق (FIRE_PUMP_CALC)
-    /// </summary>
     public class FirePumpCalculatorCommands
     {
         [CommandMethod("FIRE_PUMP_CALC")]
         public void OpenFirePumpCalculator()
         {
-
             if (!LicenseGuard.EnsureAuthorized()) return;
             Document doc = AcadApp.DocumentManager.MdiActiveDocument;
             Database db = doc.Database;
@@ -954,22 +1137,23 @@ namespace HvacDuctPlugin
             PipeCatalog.EnsurePipeLayersExist(db);
 
             double wCol1 = 3600.0;
-            double wCol2 = 4600.0;
+            double wCol2 = 5200.0;
             double totalW = wCol1 + wCol2;
             double titleH = 600.0;
             double rowH = 420.0;
 
             string modeLabel = r.Mode == FireSystemCalcMode.SprinklersOnly ? "Sprinklers Only (NFPA 13)"
                 : r.Mode == FireSystemCalcMode.FhcOnly ? "FHC / Standpipe Only (NFPA 14)"
-                : "Combined: Sprinklers + FHC (NFPA 13 & 14)";
+                : r.Mode == FireSystemCalcMode.HydrantOnly ? "External Fire Hydrants Only (NFPA 24)"
+                : "Combined: Sprinklers + FHC/Standpipe" + (r.IncludeHydrant ? " + Fire Hydrant" : "");
 
             var rows = new List<(string K, string V, short Color)>
             {
                 ("System Mode", modeLabel, 7),
                 ("Hazard Class", r.HazardClass, 7),
-                ("Spray Density / Area", $"{r.DensityGpmFt2:0.00} gpm/ft² ({r.DensityMmMin:0.0} mm/min) | {r.DesignAreaFt2:0} ft² ({r.DesignAreaM2:0} m²)", 7),
-                ("Sprinkler Demand", r.Mode == FireSystemCalcMode.FhcOnly ? "N/A" : $"{r.SprinklerFlowGpm:0.0} GPM ({r.OperatingSprinklers} heads, K={r.KFactor:0.0} @ {r.GoverningSpkHeadPsi:0.0} psi)", 7),
-                ("FHC / Standpipe Demand", r.Mode == FireSystemCalcMode.SprinklersOnly ? "N/A" : $"{r.FhcFlowGpm:0.0} GPM ({r.FhcCount} Nos @ {r.FhcResidualPsi:0} psi)", 7),
+                ("Sprinkler Demand (NFPA 13)", (r.Mode == FireSystemCalcMode.FhcOnly || r.Mode == FireSystemCalcMode.HydrantOnly) ? "N/A" : $"{r.SprinklerFlowGpm:0.0} GPM ({r.OperatingSprinklers} heads, K={r.KFactor:0.0} @ {r.GoverningSpkHeadPsi:0.0} psi)", 7),
+                ("Standpipe / FHC (NFPA 14)", (r.Mode == FireSystemCalcMode.SprinklersOnly || r.Mode == FireSystemCalcMode.HydrantOnly) ? "N/A" : r.Nfpa14CaseSummary, 7),
+                ("External Fire Hydrant", r.IncludeHydrant ? $"{r.HydrantCount} × {r.FlowPerHydrantGpm:0} GPM = {r.HydrantFlowGpm:0.0} GPM @ {r.HydrantResidualPsi:0} psi" : "N/A", 7),
                 ("Highest Fire Floor / Static", $"{r.HighestFloorHeightM:0.0} m  ->  Static Head = {r.StaticHeadPsi:0.0} psi ({r.StaticHeadPsi / 14.50377:0.00} bar)", 7),
                 ("Pipe Run & Friction Loss", $"{r.PipeLengthM:0}m (+{r.FittingsPercent:0}% fit.), C={r.CFactor:0} -> {r.FrictionLossPsi:0.0} psi (v={r.VelocityMs:0.00} m/s)", 7),
                 ("Calculated Duty Point", $"{r.TotalFlowGpm:0.0} GPM ({r.TotalFlowLpm:0} L/min) @ {r.TotalHeadPsi:0.0} psi ({r.TotalHeadBar:0.00} Bar)", 2),
@@ -983,34 +1167,27 @@ namespace HvacDuctPlugin
                 double x0 = topLeft.X;
                 double yCur = topLeft.Y;
 
-                // Title bar
                 AddBox(tr, space, x0, yCur - titleH, x0 + totalW, yCur, 18.0, 1);
-                AddText(tr, space, "FIRE PUMP SIZING & HYDRAULIC CALCULATION SHEET", new Point3d(x0 + totalW * 0.5, yCur - titleH * 0.5, 0), 190.0, AttachmentPoint.MiddleCenter, 2);
+                AddText(tr, space, "FIRE PUMP, NFPA 14 STANDPIPE & HYDRANT CALCULATION SHEET", new Point3d(x0 + totalW * 0.5, yCur - titleH * 0.5, 0), 175.0, AttachmentPoint.MiddleCenter, 2);
                 yCur -= titleH;
 
                 foreach (var row in rows)
                 {
                     double yBot = yCur - rowH;
                     double yMid = yCur - rowH * 0.5;
-
                     AddLine(tr, space, x0, yBot, x0 + totalW, yBot, 8);
                     AddLine(tr, space, x0 + wCol1, yCur, x0 + wCol1, yBot, 8);
-
-                    AddText(tr, space, row.K, new Point3d(x0 + 140.0, yMid, 0), 115.0, AttachmentPoint.MiddleLeft, 7);
-                    AddText(tr, space, row.V, new Point3d(x0 + wCol1 + 140.0, yMid, 0), 115.0, AttachmentPoint.MiddleLeft, row.Color);
-
+                    AddText(tr, space, row.K, new Point3d(x0 + 140.0, yMid, 0), 112.0, AttachmentPoint.MiddleLeft, 7);
+                    AddText(tr, space, row.V, new Point3d(x0 + wCol1 + 140.0, yMid, 0), 108.0, AttachmentPoint.MiddleLeft, row.Color);
                     yCur = yBot;
                 }
 
-                // Footer
                 double footerH = 340.0;
                 AddBox(tr, space, x0, yCur - footerH, x0 + totalW, yCur, 10.0, 8);
                 AddText(tr, space, "Prepared by eng.ahmed reda — Senior mechanical engineer | +966567161956", new Point3d(x0 + totalW * 0.5, yCur - footerH * 0.5, 0), 100.0, AttachmentPoint.MiddleCenter, 8);
                 yCur -= footerH;
 
-                // Outer thick border
                 AddBox(tr, space, x0, yCur, x0 + totalW, topLeft.Y, 20.0, 7);
-
                 tr.Commit();
             }
         }
@@ -1022,37 +1199,20 @@ namespace HvacDuctPlugin
             pl.AddVertexAt(1, new Point2d(x2, y1), 0, thick, thick);
             pl.AddVertexAt(2, new Point2d(x2, y2), 0, thick, thick);
             pl.AddVertexAt(3, new Point2d(x1, y2), 0, thick, thick);
-            pl.Closed = true;
-            pl.Layer = PipeCatalog.PipeTagLayer;
-            pl.ColorIndex = color;
-            space.AppendEntity(pl);
-            tr.AddNewlyCreatedDBObject(pl, true);
+            pl.Closed = true; pl.Layer = PipeCatalog.PipeTagLayer; pl.ColorIndex = color;
+            space.AppendEntity(pl); tr.AddNewlyCreatedDBObject(pl, true);
         }
 
         private static void AddLine(Transaction tr, BlockTableRecord space, double x1, double y1, double x2, double y2, short color)
         {
-            var l = new Line(new Point3d(x1, y1, 0), new Point3d(x2, y2, 0))
-            {
-                Layer = PipeCatalog.PipeTagLayer,
-                ColorIndex = color
-            };
-            space.AppendEntity(l);
-            tr.AddNewlyCreatedDBObject(l, true);
+            var l = new Line(new Point3d(x1, y1, 0), new Point3d(x2, y2, 0)) { Layer = PipeCatalog.PipeTagLayer, ColorIndex = color };
+            space.AppendEntity(l); tr.AddNewlyCreatedDBObject(l, true);
         }
 
         private static void AddText(Transaction tr, BlockTableRecord space, string text, Point3d loc, double height, AttachmentPoint attach, short color)
         {
-            var mt = new MText
-            {
-                Layer = PipeCatalog.PipeTagLayer,
-                Location = loc,
-                TextHeight = height,
-                Attachment = attach,
-                ColorIndex = color,
-                Contents = text
-            };
-            space.AppendEntity(mt);
-            tr.AddNewlyCreatedDBObject(mt, true);
+            var mt = new MText { Layer = PipeCatalog.PipeTagLayer, Location = loc, TextHeight = height, Attachment = attach, ColorIndex = color, Contents = text };
+            space.AppendEntity(mt); tr.AddNewlyCreatedDBObject(mt, true);
         }
     }
 }

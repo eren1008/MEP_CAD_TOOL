@@ -144,7 +144,7 @@ namespace HvacDuctPlugin
     }
 
     /// <summary>
-    /// قارئ المخطط المعماري الذكي (v11.0):
+    /// قارئ المخطط المعماري الذكي (v12.0):
     /// يستخرج الغرف والطرقة والسلالم والأبواب من الخطوط المفككة أو البلوكات ويلصق الحدود بدقة ملليمترية على الجدران الداخلية!
     /// </summary>
     public static class ArchPlanScanner
@@ -438,45 +438,89 @@ namespace HvacDuctPlugin
         {
             if (segs == null || segs.Count == 0) return 0.0;
 
-            // 1. تعلّم سماكات الجدران الفعلية في المخطط (100مم إلى 450مم مثل 150مم، 200مم، 250مم، 300مم)
-            var thickBuckets = new Dictionary<int, double>();
+            // 1. خوارزمية O(N) سريعة بتقسيم الزوايا + شبكة مكانية لتعلّم سماكات الجدران الفعلية (100..450مم) بسرعة فائقة!
+            const double SpatialStep = 800.0;
+            long GridKey(int angBin, int gx, int gy) => (((long)angBin & 0xFF) << 48) | (((long)(gx & 0xFFFFFF)) << 24) | ((uint)(gy & 0xFFFFFF));
+
+            var buckets = new Dictionary<long, List<int>>();
+            var segInfo = new (double Ux, double Uy, int AngBin)[segs.Count];
             int n = segs.Count;
-            if (n <= 4500)
+
+            for (int i = 0; i < n; i++)
             {
-                for (int i = 0; i < n; i++)
+                var s = segs[i];
+                if (s.Length < 280.0) continue;
+                double ux = (s.B.X - s.A.X) / s.Length;
+                double uy = (s.B.Y - s.A.Y) / s.Length;
+                if (uy < 0.0 || (Math.Abs(uy) < 1e-6 && ux < 0.0)) { ux = -ux; uy = -uy; }
+
+                double deg = Math.Atan2(uy, ux) * 180.0 / Math.PI;
+                if (deg < 0.0) deg += 180.0;
+                if (deg >= 180.0) deg -= 180.0;
+                int angBin = ((int)(deg / 2.5)) % 72;
+                segInfo[i] = (ux, uy, angBin);
+
+                int x1 = (int)Math.Floor(Math.Min(s.A.X, s.B.X) / SpatialStep);
+                int x2 = (int)Math.Floor(Math.Max(s.A.X, s.B.X) / SpatialStep);
+                int y1 = (int)Math.Floor(Math.Min(s.A.Y, s.B.Y) / SpatialStep);
+                int y2 = (int)Math.Floor(Math.Max(s.A.Y, s.B.Y) / SpatialStep);
+                if ((long)(x2 - x1 + 1) * (y2 - y1 + 1) > 120) continue;
+
+                for (int gx = x1; gx <= x2; gx++)
                 {
-                    var s1 = segs[i];
-                    if (s1.Length < 350.0) continue;
-                    double ux1 = (s1.B.X - s1.A.X) / s1.Length;
-                    double uy1 = (s1.B.Y - s1.A.Y) / s1.Length;
-
-                    for (int j = i + 1; j < n; j++)
+                    for (int gy = y1; gy <= y2; gy++)
                     {
+                        long k = GridKey(angBin, gx, gy);
+                        if (!buckets.TryGetValue(k, out var lst)) { lst = new List<int>(6); buckets[k] = lst; }
+                        lst.Add(i);
+                    }
+                }
+            }
+
+            var thickBuckets = new Dictionary<int, double>();
+            var parallelPairs = new List<(int I, int J, double Perp)>();
+            var visitedPairs = new HashSet<long>();
+
+            foreach (var cellList in buckets.Values)
+            {
+                int m = cellList.Count;
+                if (m < 2 || m > 60) continue;
+                for (int a = 0; a < m; a++)
+                {
+                    int i = cellList[a];
+                    var s1 = segs[i];
+                    var info1 = segInfo[i];
+                    for (int b = a + 1; b < m; b++)
+                    {
+                        int j = cellList[b];
+                        int lo = i < j ? i : j, hi = i < j ? j : i;
+                        if (!visitedPairs.Add(((long)lo << 32) | (uint)hi)) continue;
+
                         var s2 = segs[j];
-                        if (s2.Length < 350.0) continue;
-                        double ux2 = (s2.B.X - s2.A.X) / s2.Length;
-                        double uy2 = (s2.B.Y - s2.A.Y) / s2.Length;
+                        var info2 = segInfo[j];
+                        if (Math.Abs(info1.Ux * info2.Uy - info1.Uy * info2.Ux) > 0.028) continue;
 
-                        // متوازيان ضمن 1.5 درجة
-                        if (Math.Abs(ux1 * uy2 - uy1 * ux2) > 0.026) continue;
-
-                        double perp = Math.Abs((s2.A.X - s1.A.X) * (-uy1) + (s2.A.Y - s1.A.Y) * ux1);
+                        double perp = Math.Abs((s2.A.X - s1.A.X) * (-info1.Uy) + (s2.A.Y - s1.A.Y) * info1.Ux);
                         if (perp < 100.0 || perp > 450.0) continue;
 
-                        double t1 = (s2.A.X - s1.A.X) * ux1 + (s2.A.Y - s1.A.Y) * uy1;
-                        double t2 = (s2.B.X - s1.A.X) * ux1 + (s2.B.Y - s1.A.Y) * uy1;
-                        double overlap = Math.Min(s1.Length, Math.Max(t1, t2)) - Math.Max(0.0, Math.Min(t1, t2));
-                        if (overlap < 280.0) continue;
+                        double t1 = (s2.A.X - s1.A.X) * info1.Ux + (s2.A.Y - s1.A.Y) * info1.Uy;
+                        double t2 = (s2.B.X - s1.A.X) * info1.Ux + (s2.B.Y - s1.A.Y) * info1.Uy;
+                        double s1Max = (s1.B.X - s1.A.X) * info1.Ux + (s1.B.Y - s1.A.Y) * info1.Uy;
+                        double s1Min = Math.Min(0.0, s1Max);
+                        double s1Hi = Math.Max(0.0, s1Max);
+                        double overlap = Math.Min(s1Hi, Math.Max(t1, t2)) - Math.Max(s1Min, Math.Min(t1, t2));
+                        if (overlap < 240.0) continue;
 
-                        int bMm = (int)(Math.Round(perp / 10.0) * 10.0); // 150, 200, 250, 300mm
+                        int bMm = (int)(Math.Round(perp / 10.0) * 10.0);
                         double weight = overlap * ((s1.IsWallLayer || s2.IsWallLayer) ? 2.5 : 1.0);
                         thickBuckets[bMm] = thickBuckets.TryGetValue(bMm, out double curW) ? curW + weight : weight;
+                        parallelPairs.Add((i, j, perp));
                     }
                 }
             }
 
             var learnedThicks = thickBuckets
-                .Where(kv => kv.Value >= 900.0)
+                .Where(kv => kv.Value >= 800.0)
                 .OrderByDescending(kv => kv.Value)
                 .Take(4)
                 .Select(kv => (double)kv.Key)
@@ -488,44 +532,19 @@ namespace HvacDuctPlugin
                 res.LearnedWallThicknessesMm.AddRange(learnedThicks);
             }
 
-            // 2. ترقية جميع الخطوط الموازية بنفس السماكة المكتشفة (150/200/250مم) لتصبح جدراناً معتمدة (يشمل الجدران الخرسانية والبلوك)
-            if (learnedThicks.Count > 0 && n <= 4500)
+            // 2. ترقية فورية O(P) للخطوط الموازية المطابقة لسماكة الجدران المكتشفة لتصبح جدراناً معتمدة!
+            if (learnedThicks.Count > 0)
             {
-                for (int i = 0; i < n; i++)
+                foreach (var pair in parallelPairs)
                 {
-                    var s1 = segs[i];
-                    if (s1.Length < 300.0) continue;
-                    double ux1 = (s1.B.X - s1.A.X) / s1.Length;
-                    double uy1 = (s1.B.Y - s1.A.Y) / s1.Length;
-
-                    for (int j = i + 1; j < n; j++)
-                    {
-                        var s2 = segs[j];
-                        if (s2.Length < 300.0) continue;
-                        double ux2 = (s2.B.X - s2.A.X) / s2.Length;
-                        double uy2 = (s2.B.Y - s2.A.Y) / s2.Length;
-                        if (Math.Abs(ux1 * uy2 - uy1 * ux2) > 0.026) continue;
-
-                        double perp = Math.Abs((s2.A.X - s1.A.X) * (-uy1) + (s2.A.Y - s1.A.Y) * ux1);
-                        bool matchesLearned = learnedThicks.Any(lt => Math.Abs(perp - lt) <= 15.0);
-                        if (!matchesLearned) continue;
-
-                        double t1 = (s2.A.X - s1.A.X) * ux1 + (s2.A.Y - s1.A.Y) * uy1;
-                        double t2 = (s2.B.X - s1.A.X) * ux1 + (s2.B.Y - s1.A.Y) * uy1;
-                        double overlap = Math.Min(s1.Length, Math.Max(t1, t2)) - Math.Max(0.0, Math.Min(t1, t2));
-                        if (overlap >= 220.0)
-                        {
-                            s1.IsWallLayer = true;
-                            s2.IsWallLayer = true;
-                            segs[i] = s1;
-                            segs[j] = s2;
-                        }
-                    }
+                    if (!learnedThicks.Any(lt => Math.Abs(pair.Perp - lt) <= 15.0)) continue;
+                    var s1 = segs[pair.I]; s1.IsWallLayer = true; segs[pair.I] = s1;
+                    var s2 = segs[pair.J]; s2.IsWallLayer = true; segs[pair.J] = s2;
                 }
             }
 
             // 3. مسح جميع زوايا الجدران من 1° إلى 180° بدقة 0.25° (720 خانة)
-            const int BinCount180 = 720; // 0.25 deg per bin over [0°, 180°)
+            const int BinCount180 = 720;
             var bins180 = new double[BinCount180];
 
             foreach (var s in segs)
@@ -540,7 +559,6 @@ namespace HvacDuctPlugin
                 bins180[idx] += w;
             }
 
-            // استخراج كل عائلات الزوايا الموجودة في المخطط (من 1° إلى 180°)
             if (res != null)
             {
                 res.DetectedWallAnglesDeg.Clear();
@@ -557,13 +575,12 @@ namespace HvacDuctPlugin
 
                     double famDeg = (bIdx + 0.5) * 0.25;
                     res.DetectedWallAnglesDeg.Add(Math.Round(famDeg, 1));
-                    for (int off = -40; off <= 40; off++) // +-10 deg exclusion
+                    for (int off = -40; off <= 40; off++)
                         used[(bIdx + off + BinCount180) % BinCount180] = true;
                 }
             }
 
-            // تجميع الزوايا المتعامدة (modulo 90°) لتحديد زاوية الشبكة الرئيسية من 1° إلى 180°
-            const int BinCount90 = 360; // 0.25 deg per bin over [0°, 90°)
+            const int BinCount90 = 360;
             var bins90 = new double[BinCount90];
             for (int i = 0; i < BinCount180; i++)
                 bins90[i % BinCount90] += bins180[i];
@@ -1287,6 +1304,29 @@ namespace HvacDuctPlugin
                 }
             }
 
+            // دمج الأبواب المزدوجة (Double-Leaf Doors) التي تتشارك في نفس العتبة ونقطة الالتقاء لتصبح باباً واحداً واسعاً
+            for (int i = 0; i < doors.Count; i++)
+            {
+                for (int j = doors.Count - 1; j > i; j--)
+                {
+                    var d1 = doors[i];
+                    var d2 = doors[j];
+                    if (d1.StrikePoint.DistanceTo(d2.StrikePoint) <= 220.0 &&
+                        d1.Position.DistanceTo(d2.Position) <= Math.Max(d1.WidthMm, d2.WidthMm) * 1.35)
+                    {
+                        Point3d newMid = new Point3d(
+                            (d1.HingePoint.X + d2.HingePoint.X) * 0.5,
+                            (d1.HingePoint.Y + d2.HingePoint.Y) * 0.5, 0.0);
+                        d1.Position = newMid;
+                        d1.StrikePoint = d2.HingePoint;
+                        d1.WidthMm = d1.HingePoint.DistanceTo(d2.HingePoint);
+                        d1.BlockName = "DOUBLE_LEAF_DOOR";
+                        doorSeals.Add((new Point2d(d1.HingePoint.X, d1.HingePoint.Y), new Point2d(d2.HingePoint.X, d2.HingePoint.Y)));
+                        doors.RemoveAt(j);
+                    }
+                }
+            }
+
             return doorLeafIndices;
         }
 
@@ -1400,7 +1440,7 @@ namespace HvacDuctPlugin
             if (barrierSegs.Count < 4) return result;
 
             // =========================================================================
-            // المحرك الجذري الجديد (v11.0): استخراج الفراغات هندسياً بالمتجهات الصافية (Exact Vector Planar Faces)
+            // المحرك الجذري الجديد (v12.0): استخراج الفراغات هندسياً بالمتجهات الصافية (Exact Vector Planar Faces)
             // يعمل بدقة 0.000مم على أي زاوية من 1° إلى 180° وحتى في المباني متعددة الأجنحة المائلة بدون أي تدرّج أو قص!
             // =========================================================================
             var vectorSpaces = ExtractSpacesExactVectorPlanar(
@@ -2201,60 +2241,71 @@ namespace HvacDuctPlugin
         private static List<Seg2D> MergeCollinearWallSegments(List<Seg2D> segs)
         {
             var merged = new List<Seg2D>();
-            var used = new bool[segs.Count];
+            var angleGroups = new Dictionary<int, List<int>>();
 
             for (int i = 0; i < segs.Count; i++)
             {
-                if (used[i]) continue;
-                var baseSeg = segs[i];
-                if (baseSeg.Length < 80.0) { used[i] = true; continue; }
+                if (segs[i].Length < 80.0) continue;
+                double deg = Math.Atan2(segs[i].B.Y - segs[i].A.Y, segs[i].B.X - segs[i].A.X) * 180.0 / Math.PI;
+                while (deg < 0.0) deg += 180.0;
+                while (deg >= 180.0) deg -= 180.0;
+                int bin = ((int)(deg / 2.0)) % 90;
+                if (!angleGroups.TryGetValue(bin, out var lst)) { lst = new List<int>(); angleGroups[bin] = lst; }
+                lst.Add(i);
+            }
 
-                double ux = (baseSeg.B.X - baseSeg.A.X) / baseSeg.Length;
-                double uy = (baseSeg.B.Y - baseSeg.A.Y) / baseSeg.Length;
-                double minT = 0.0;
-                double maxT = baseSeg.Length;
-                bool isWall = baseSeg.IsWallLayer;
-                used[i] = true;
-
-                bool grew = true;
-                while (grew)
+            var used = new bool[segs.Count];
+            foreach (var group in angleGroups.Values)
+            {
+                foreach (int i in group)
                 {
-                    grew = false;
-                    for (int j = 0; j < segs.Count; j++)
+                    if (used[i]) continue;
+                    var baseSeg = segs[i];
+                    double ux = (baseSeg.B.X - baseSeg.A.X) / baseSeg.Length;
+                    double uy = (baseSeg.B.Y - baseSeg.A.Y) / baseSeg.Length;
+                    double minT = 0.0;
+                    double maxT = baseSeg.Length;
+                    bool isWall = baseSeg.IsWallLayer;
+                    used[i] = true;
+
+                    bool grew = true;
+                    while (grew)
                     {
-                        if (used[j]) continue;
-                        var cand = segs[j];
-                        if (cand.Length < 80.0) continue;
-                        double cux = (cand.B.X - cand.A.X) / cand.Length;
-                        double cuy = (cand.B.Y - cand.A.Y) / cand.Length;
-                        if (Math.Abs(ux * cuy - uy * cux) > 0.03) continue;
-
-                        double perp = Math.Abs((cand.A.X - baseSeg.A.X) * (-uy) + (cand.A.Y - baseSeg.A.Y) * ux);
-                        if (perp > 18.0) continue;
-
-                        double t1 = (cand.A.X - baseSeg.A.X) * ux + (cand.A.Y - baseSeg.A.Y) * uy;
-                        double t2 = (cand.B.X - baseSeg.A.X) * ux + (cand.B.Y - baseSeg.A.Y) * uy;
-                        double cMin = Math.Min(t1, t2);
-                        double cMax = Math.Max(t1, t2);
-
-                        // دمج القطع المتصلة أو المفصولة بفتحة باب/عمود حتى 1450مم
-                        if (cMin <= maxT + 1450.0 && cMax >= minT - 1450.0)
+                        grew = false;
+                        foreach (int j in group)
                         {
-                            if (cMin < minT) minT = cMin;
-                            if (cMax > maxT) maxT = cMax;
-                            if (cand.IsWallLayer) isWall = true;
-                            used[j] = true;
-                            grew = true;
+                            if (used[j]) continue;
+                            var cand = segs[j];
+                            double cux = (cand.B.X - cand.A.X) / cand.Length;
+                            double cuy = (cand.B.Y - cand.A.Y) / cand.Length;
+                            if (Math.Abs(ux * cuy - uy * cux) > 0.03) continue;
+
+                            double perp = Math.Abs((cand.A.X - baseSeg.A.X) * (-uy) + (cand.A.Y - baseSeg.A.Y) * ux);
+                            if (perp > 18.0) continue;
+
+                            double t1 = (cand.A.X - baseSeg.A.X) * ux + (cand.A.Y - baseSeg.A.Y) * uy;
+                            double t2 = (cand.B.X - baseSeg.A.X) * ux + (cand.B.Y - baseSeg.A.Y) * uy;
+                            double cMin = Math.Min(t1, t2);
+                            double cMax = Math.Max(t1, t2);
+
+                            if (cMin <= maxT + 1450.0 && cMax >= minT - 1450.0)
+                            {
+                                if (cMin < minT) minT = cMin;
+                                if (cMax > maxT) maxT = cMax;
+                                if (cand.IsWallLayer) isWall = true;
+                                used[j] = true;
+                                grew = true;
+                            }
                         }
                     }
-                }
 
-                Point2d pA = new Point2d(baseSeg.A.X + ux * minT, baseSeg.A.Y + uy * minT);
-                Point2d pB = new Point2d(baseSeg.A.X + ux * maxT, baseSeg.A.Y + uy * maxT);
-                merged.Add(new Seg2D
-                {
-                    A = pA, B = pB, Length = maxT - minT, IsWallLayer = isWall, Layer = baseSeg.Layer
-                });
+                    Point2d pA = new Point2d(baseSeg.A.X + ux * minT, baseSeg.A.Y + uy * minT);
+                    Point2d pB = new Point2d(baseSeg.A.X + ux * maxT, baseSeg.A.Y + uy * maxT);
+                    merged.Add(new Seg2D
+                    {
+                        A = pA, B = pB, Length = maxT - minT, IsWallLayer = isWall, Layer = baseSeg.Layer
+                    });
+                }
             }
 
             return merged;
@@ -3087,31 +3138,8 @@ namespace HvacDuctPlugin
                 CreateLayer(tr, lt, ScanColumnLayer, 8);        // رمادي: الأعمدة الإنشائية (ARCH-COLUMNS)
                 CreateLayer(tr, lt, ScanFloorLayer, 5);         // أزرق: الحدود الخارجية للدور (ARCH-FLOOR-OUTLINE)
                 CreateLayer(tr, lt, ScanTagLayer, 7);           // أبيض: التسميات والمساحات (ARCH-LABELS)
-                if (drawShaftsAndCols)
-                {
-                    foreach (var sh in scan.Shafts)
-                    {
-                        if (sh.Polygon == null || sh.Polygon.Count < 3) continue;
-                        var sPl = new DbPolyline(sh.Polygon.Count);
-                        for (int i = 0; i < sh.Polygon.Count; i++) sPl.AddVertexAt(i, sh.Polygon[i], 0.0, 18.0, 18.0);
-                        sPl.Closed = true; sPl.Layer = ScanShaftLayer; sPl.ColorIndex = 6;
-                        space.AppendEntity(sPl); tr.AddNewlyCreatedDBObject(sPl, true);
-                        createdIds.Add(sPl.ObjectId);
-                    }
-                    foreach (var col in scan.Columns)
-                    {
-                        if (col.Polygon == null || col.Polygon.Count < 3) continue;
-                        var cPl = new DbPolyline(col.Polygon.Count);
-                        for (int i = 0; i < col.Polygon.Count; i++) cPl.AddVertexAt(i, col.Polygon[i], 0.0, 14.0, 14.0);
-                        cPl.Closed = true; cPl.Layer = ScanColumnLayer; cPl.ColorIndex = 8;
-                        space.AppendEntity(cPl); tr.AddNewlyCreatedDBObject(cPl, true);
-                        createdIds.Add(cPl.ObjectId);
-                    }
-                }
-
                 tr.Commit();
             }
-            return createdIds;
         }
 
         private static void CreateLayer(Transaction tr, LayerTable lt, string name, short colorIdx)
@@ -3409,9 +3437,93 @@ namespace HvacDuctPlugin
                     {
                         Severity = "WARNING",
                         Code = "DOORLESS_ROOM",
-                        Message = $"فراغ بدون باب متصل: '{sp.CleanTitle}' ({sp.AreaM2:0.0} m²) — أضف دائرة باب على طبقة ARCH-SCAN-DOOR عند المدخل.",
+                        Message = $"فراغ بدون باب متصل: '{sp.CleanTitle}' ({sp.AreaM2:0.0} m²) — أضف دائرة باب على طبقة ARCH-DOORS.",
                         Location = sp.Centroid
                     });
+                }
+                if (sp.AreaM2 < 2.2)
+                {
+                    res.Issues.Add(new ArchScanIssue
+                    {
+                        Severity = "WARNING",
+                        Code = "NARROW_SPACE",
+                        Message = $"فراغ صغير جداً ({sp.AreaM2:0.1} m²): '{sp.CleanTitle}' — تأكد أنه ليس تجويف جداري أو عمود.",
+                        Location = sp.Centroid
+                    });
+                }
+            }
+
+            // فحص أبواب السلالم التي تفتح عكس اتجاه الهروب (SBC 201 Sec. 1010.1.2.1)
+            foreach (var d in res.Doors)
+            {
+                if (!d.SwingsWithEgressTravel)
+                {
+                    res.Issues.Add(new ArchScanIssue
+                    {
+                        Severity = "ERROR",
+                        Code = "WRONG_DOOR_SWING",
+                        Message = "خطأ سلامة: باب سلم الهروب يفتح عكس اتجاه الهروب نحو الممر (يجب أن يفتح لداخل السلم)!",
+                        Location = d.Position
+                    });
+                }
+            }
+
+            // فحص الفجوات المفتوحة بين الجدران (Unclosed Wall Gaps 35..340mm)
+            int gapLimit = 0;
+            if (res.WallSegments.Count >= 4 && res.WallSegments.Count <= 3500)
+            {
+                const double GCell = 600.0;
+                long GKey(int x, int y) => ((long)x << 32) | (uint)y;
+                var wGrid = new Dictionary<long, List<int>>();
+                for (int i = 0; i < res.WallSegments.Count; i++)
+                {
+                    var (a, b) = res.WallSegments[i];
+                    foreach (var p in new[] { a, b })
+                    {
+                        long k = GKey((int)Math.Floor(p.X / GCell), (int)Math.Floor(p.Y / GCell));
+                        if (!wGrid.TryGetValue(k, out var l)) { l = new List<int>(4); wGrid[k] = l; }
+                        l.Add(i);
+                    }
+                }
+
+                for (int i = 0; i < res.WallSegments.Count && gapLimit < 12; i++)
+                {
+                    var (a, b) = res.WallSegments[i];
+                    foreach (var ep in new[] { a, b })
+                    {
+                        if (res.Doors.Any(d => d.Position.DistanceTo(new Point3d(ep.X, ep.Y, 0)) <= 650.0))
+                            continue;
+                        int bx = (int)Math.Floor(ep.X / GCell), by = (int)Math.Floor(ep.Y / GCell);
+                        double minDist = double.MaxValue;
+                        for (int dx = -1; dx <= 1; dx++)
+                        {
+                            for (int dy = -1; dy <= 1; dy++)
+                            {
+                                if (!wGrid.TryGetValue(GKey(bx + dx, by + dy), out var cands)) continue;
+                                foreach (int j in cands)
+                                {
+                                    if (j == i) continue;
+                                    double d = DistancePointToSegment(ep, res.WallSegments[j].A, res.WallSegments[j].B);
+                                    if (d < minDist) minDist = d;
+                                }
+                            }
+                        }
+                        if (minDist >= 35.0 && minDist <= 340.0)
+                        {
+                            Point3d gPt = new Point3d(ep.X, ep.Y, 0.0);
+                            if (!res.Issues.Any(x => x.Code == "UNCLOSED_GAP" && x.Location.DistanceTo(gPt) < 500.0))
+                            {
+                                res.Issues.Add(new ArchScanIssue
+                                {
+                                    Severity = "WARNING",
+                                    Code = "UNCLOSED_GAP",
+                                    Message = $"فجوة جدار مفتوحة ({minDist:0} مم) — قد تمنع إغلاق الغرفة تلقائياً.",
+                                    Location = gPt
+                                });
+                                gapLimit++;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3585,20 +3697,52 @@ namespace HvacDuctPlugin
                     }
                 }
 
-                // رسم علامات تنبيه صفراء عند أي غرفة بدون باب لتسهيل المراجعة والتعديل
-                foreach (var iss in scan.Issues.Where(x => x.Code == "DOORLESS_ROOM"))
+                if (drawShaftsAndCols)
                 {
-                    var warnCir = new Circle(iss.Location + new Vector3d(0, -260.0, 0), Vector3d.ZAxis, 220.0)
+                    foreach (var sh in scan.Shafts)
                     {
-                        Layer = ScanTagLayer,
-                        ColorIndex = 2
-                    };
-                    space.AppendEntity(warnCir);
-                    tr.AddNewlyCreatedDBObject(warnCir, true);
+                        if (sh.Polygon == null || sh.Polygon.Count < 3) continue;
+                        var sPl = new DbPolyline(sh.Polygon.Count);
+                        for (int i = 0; i < sh.Polygon.Count; i++) sPl.AddVertexAt(i, sh.Polygon[i], 0.0, 18.0, 18.0);
+                        sPl.Closed = true; sPl.Layer = ScanShaftLayer; sPl.ColorIndex = 6;
+                        space.AppendEntity(sPl); tr.AddNewlyCreatedDBObject(sPl, true);
+                        createdIds.Add(sPl.ObjectId);
+                    }
+                    foreach (var col in scan.Columns)
+                    {
+                        if (col.Polygon == null || col.Polygon.Count < 3) continue;
+                        var cPl = new DbPolyline(col.Polygon.Count);
+                        for (int i = 0; i < col.Polygon.Count; i++) cPl.AddVertexAt(i, col.Polygon[i], 0.0, 14.0, 14.0);
+                        cPl.Closed = true; cPl.Layer = ScanColumnLayer; cPl.ColorIndex = 8;
+                        space.AppendEntity(cPl); tr.AddNewlyCreatedDBObject(cPl, true);
+                        createdIds.Add(cPl.ObjectId);
+                    }
+                }
+
+                // رسم علامات تنبيه واضحة لأي خطأ مكتشف (غرفة بدون باب / فجوة جدار مفتوحة / باب عكس اتجاه الهروب)
+                foreach (var iss in scan.Issues)
+                {
+                    if (iss.Code != "DOORLESS_ROOM" && iss.Code != "UNCLOSED_GAP" && iss.Code != "WRONG_DOOR_SWING")
+                        continue;
+                    short wCol = iss.Code == "WRONG_DOOR_SWING" ? (short)1 : (iss.Code == "UNCLOSED_GAP" ? (short)30 : (short)2);
+                    Point3d wPos = iss.Code == "DOORLESS_ROOM" ? iss.Location + new Vector3d(0, -260.0, 0) : iss.Location;
+                    var warnCir = new Circle(wPos, Vector3d.ZAxis, 210.0) { Layer = ScanTagLayer, ColorIndex = wCol };
+                    space.AppendEntity(warnCir); tr.AddNewlyCreatedDBObject(warnCir, true);
+                    if (iss.Code != "DOORLESS_ROOM")
+                    {
+                        var wTxt = new MText
+                        {
+                            Layer = ScanTagLayer, Location = wPos + new Vector3d(0, 230.0, 0),
+                            TextHeight = 72.0, Attachment = AttachmentPoint.BottomCenter, ColorIndex = wCol,
+                            Contents = iss.Code == "UNCLOSED_GAP" ? "GAP!" : "SWING ERROR!"
+                        };
+                        space.AppendEntity(wTxt); tr.AddNewlyCreatedDBObject(wTxt, true);
+                    }
                 }
 
                 tr.Commit();
             }
+            return createdIds;
         }
 
         private static Point3d FindNonOverlappingTagPoint(DetectedArchSpace sp, List<ArchTextRect> existingBoxes)
@@ -3645,7 +3789,7 @@ namespace HvacDuctPlugin
 
         public ArchPlanScanPreviewDialog(ArchPlanScanResult scan)
         {
-            Title = "Smart Arch Plan Scanner — Wall-Snapped Rooms, Corridors, Stairs & Doors (v11.0)";
+            Title = "Smart Arch Plan Scanner — Wall-Snapped Rooms, Corridors, Stairs & Doors (v12.0)";
             Width = 560;
             SizeToContent = SizeToContent.Height;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
@@ -4055,7 +4199,7 @@ namespace HvacDuctPlugin
 
                     // نسخ العناصر إلى داخل البلوك المعماري ARCH_MODEL وحذف النسخ المفككة
                     var idMap = new IdMapping();
-                    db.DeepCloneObjects(archEntityIds, btrId, idMap, isPrimary: false);
+                    db.DeepCloneObjects(archEntityIds, btrId, idMap, false);
 
                     foreach (ObjectId oldId in archEntityIds)
                     {

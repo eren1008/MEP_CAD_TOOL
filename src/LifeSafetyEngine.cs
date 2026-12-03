@@ -1463,7 +1463,10 @@ namespace HvacDuctPlugin
             List<Point2d> roomPoly, Point3d roomCenter, Point3d doorPt, double wallOffsetMm, out double legLengthM)
         {
             SprinklerPolygonCalculator.GetBounds(roomPoly, out double minX, out double minY, out double maxX, out double maxY);
-            double safeOff = Math.Max(150.0, Math.Min(wallOffsetMm, Math.Min(maxX - minX, maxY - minY) * 0.25));
+            double minDim = Math.Min(maxX - minX, maxY - minY);
+            // مسافة أمان واقعية 1.0 م (1000 مم) عن الجدران داخل الغرفة (أو 38% من عرض الغرفة إذا كانت ضيقة)
+            double targetClear = Math.Max(300.0, wallOffsetMm);
+            double safeOff = Math.Max(250.0, Math.Min(targetClear, minDim * 0.38));
 
             var candidates = new List<Point3d> { roomCenter };
             for (int i = 0; i < roomPoly.Count; i++)
@@ -1473,8 +1476,11 @@ namespace HvacDuctPlugin
                 {
                     double rad = deg * Math.PI / 180.0;
                     Point2d cand2 = new Point2d(v.X + Math.Cos(rad) * safeOff * 1.42, v.Y + Math.Sin(rad) * safeOff * 1.42);
-                    if (SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(cand2, roomPoly))
+                    if (SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(cand2, roomPoly) &&
+                        SprinklerPolygonCalculator.DistanceToEdgesMm(cand2, roomPoly) >= safeOff * 0.88)
+                    {
                         candidates.Add(new Point3d(cand2.X, cand2.Y, 0.0));
+                    }
                 }
             }
 
@@ -1490,16 +1496,29 @@ namespace HvacDuctPlugin
                 }
             }
 
-            Point3d elH = new Point3d(doorPt.X, bestCorner.Y, 0.0);
-            Point3d elV = new Point3d(bestCorner.X, doorPt.Y, 0.0);
-            bool okH = SegmentStaysInside(bestCorner, elH, roomPoly, null) && SegmentStaysInside(elH, doorPt, roomPoly, null);
-            Point3d elbow = okH ? elH : elV;
+            // نقطة خروج داخلية قبل الباب بمسافة أمان لتفادي التصاق مسار الغرفة بجدار الباب
+            Vector3d intoRoom = roomCenter - doorPt;
+            Point3d doorApproach = intoRoom.Length > 200.0
+                ? doorPt + intoRoom.GetNormal() * Math.Min(safeOff * 0.85, intoRoom.Length * 0.45)
+                : doorPt;
+            if (!SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(new Point2d(doorApproach.X, doorApproach.Y), roomPoly))
+                doorApproach = doorPt;
 
-            var pts = SimplifyOrthogonalPath(new List<Point3d> { bestCorner, elbow, doorPt });
-            // إذا كانت الغرفة مائلة (مثل 45°) ولم يبقَ أي كوع داخل الغرفة، نرسم خطاً مستقيماً داخل الغرفة نحو الباب
-            bool okDirect = SegmentStaysInside(bestCorner, doorPt, roomPoly, null);
-            bool okElb = SegmentStaysInside(bestCorner, elbow, roomPoly, null) && SegmentStaysInside(elbow, doorPt, roomPoly, null);
-            if (!okElb && okDirect)
+            Point3d elH = new Point3d(doorApproach.X, bestCorner.Y, 0.0);
+            Point3d elV = new Point3d(bestCorner.X, doorApproach.Y, 0.0);
+            bool okH = SegmentStaysInside(bestCorner, elH, roomPoly, null) && SegmentStaysInside(elH, doorApproach, roomPoly, null);
+            bool okV = SegmentStaysInside(bestCorner, elV, roomPoly, null) && SegmentStaysInside(elV, doorApproach, roomPoly, null);
+            double clearH = okH ? SprinklerPolygonCalculator.DistanceToEdgesMm(new Point2d(elH.X, elH.Y), roomPoly) : -1.0;
+            double clearV = okV ? SprinklerPolygonCalculator.DistanceToEdgesMm(new Point2d(elV.X, elV.Y), roomPoly) : -1.0;
+
+            List<Point3d> pts;
+            if (clearH >= clearV && clearH > safeOff * 0.45)
+                pts = SimplifyOrthogonalPath(new List<Point3d> { bestCorner, elH, doorApproach, doorPt });
+            else if (clearV > safeOff * 0.45)
+                pts = SimplifyOrthogonalPath(new List<Point3d> { bestCorner, elV, doorApproach, doorPt });
+            else if (SegmentStaysInside(bestCorner, doorApproach, roomPoly, null))
+                pts = new List<Point3d> { bestCorner, doorApproach, doorPt };
+            else
                 pts = new List<Point3d> { bestCorner, doorPt };
 
             double lenMm = 0.0;
@@ -1586,6 +1605,8 @@ namespace HvacDuctPlugin
             double stairCoreInset = Math.Max(140.0, Math.Max(dx, dy) * 0.36);
 
             var cellType = new byte[ny, nx]; // 0 = محظور (خارج/سلم), 1 = ممر/بوابة باب (أولوية قصوى), 2 = أرضية/غرفة (احتياطي لتجسير الفجوات)
+            var wallClearMm = new double[ny, nx]; // البُعد الفعلي لكل خلية عن أقرب جدار (لترك مسافة أمان 1.0م وعدم الالتصاق بالجدار!)
+            var nearDoorPortal = new bool[ny, nx];
             var centers = new Point3d[ny, nx];
             var corrPolys = activeCorridors.Where(c => c.Poly != null && c.Poly.Count >= 3).Select(c => c.Poly).ToList();
 
@@ -1627,11 +1648,24 @@ namespace HvacDuctPlugin
                         }
                     }
 
-                    bool inDoorPortal = !inCorridor && allDoorThresholds.Any(dp => centers[r, c].DistanceTo(dp) <= doorPortalRadius);
+                    bool isNearAnyDoor = allDoorThresholds.Any(dp => centers[r, c].DistanceTo(dp) <= Math.Max(doorPortalRadius, 750.0));
+                    nearDoorPortal[r, c] = isNearAnyDoor;
+                    bool inDoorPortal = !inCorridor && isNearAnyDoor;
 
                     if (inCorridor || inDoorPortal)
                     {
                         cellType[r, c] = 1;
+                        // حساب البعد الدقيق عن جدار الطرقة لإبعاد مسار الهروب 1.0م عن الجدران (أو منتصف الطرقة إذا عرضها < 2م)
+                        double bestClear = 0.0;
+                        foreach (var cp in corrPolys)
+                        {
+                            if (SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(p2, cp))
+                            {
+                                double dEdge = SprinklerPolygonCalculator.DistanceToEdgesMm(p2, cp);
+                                if (dEdge > bestClear) bestClear = dEdge;
+                            }
+                        }
+                        wallClearMm[r, c] = bestClear;
                     }
                     else if (floorPoly != null && floorPoly.Count >= 3 &&
                              SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(p2, floorPoly))
@@ -1703,8 +1737,18 @@ namespace HvacDuctPlugin
                         if (ct == 0) continue;
                         if (!allowFloorFallback && ct != 1) continue;
 
-                        // وزن 1.0 للممرات والأبواب، ووزن 3.8 لباقي الأرضية حتى يلتزم المسار بالممرات أينما وُجدت!
-                        double weight = (ct == 1) ? 1.0 : 3.8;
+                        // وزن 1.0 لوسط الممر (>= 1.0م عن الجدران)، ومعامل طرد قوي عند الاقتراب من الجدار أقل من 1.0م حتى لا يلتصق المسار بالجدار!
+                        double weight = (ct == 1) ? 1.0 : 4.2;
+                        if (ct == 1 && !nearDoorPortal[nr, nc])
+                        {
+                            double targetClearMm = Math.Max(600.0, wallOffsetMm);
+                            double clr = wallClearMm[nr, nc];
+                            if (clr < targetClearMm)
+                            {
+                                double ratio = (targetClearMm - clr) / targetClearMm;
+                                weight += 4.5 * ratio * ratio;
+                            }
+                        }
                         double nd = cur.Dist + step8[m] * weight;
                         if (nd < dist[nr, nc])
                         {
@@ -2392,7 +2436,7 @@ namespace HvacDuctPlugin
             double maxCp = ParseDbl(_txtMaxCommon.Text, 30.0);
             double maxDe = ParseDbl(_txtMaxDeadEnd.Text, 15.0);
 
-            PreviewSolution = WorstCaseTravelSolver.SolveCorridorAndRoomsNetwork(_floorPoly, _rooms, _corridors, _stairs, 300.0);
+            PreviewSolution = WorstCaseTravelSolver.SolveCorridorAndRoomsNetwork(_floorPoly, _rooms, _corridors, _stairs, 1000.0);
             var s = PreviewSolution;
 
             var sb = new StringBuilder();
@@ -2947,7 +2991,7 @@ namespace HvacDuctPlugin
 
                 if (dlg.ChosenAction == TravelDialogAction.ComputeAndDrawAll)
                 {
-                    var sol = dlg.PreviewSolution ?? WorstCaseTravelSolver.SolveCorridorAndRoomsNetwork(floorPoly, rooms, corridors, stairs, 300.0);
+                    var sol = dlg.PreviewSolution ?? WorstCaseTravelSolver.SolveCorridorAndRoomsNetwork(floorPoly, rooms, corridors, stairs, 1000.0);
                     DrawCompleteEgressSolution(db, floorPoly, stairs, sol, maxTravel, maxCommon, maxDeadEnd, isSprk, showAllStairs, drawCommonDe, insertSummary);
                     ed.WriteMessage(
                         $"\n[Life Safety Egress] Worst Travel ({sol.OriginRoomName}) = {sol.NearestExitM:0.00} m | " +

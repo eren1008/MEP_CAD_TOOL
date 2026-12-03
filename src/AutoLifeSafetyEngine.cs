@@ -337,7 +337,7 @@ namespace HvacDuctPlugin
 
                         var sol = WorstCaseTravelSolver.SolveCorridorAndRoomsNetwork(
                             scan.OuterFloor?.Polygon ?? scan.Corridors[0].Polygon,
-                            roomInfos, corrInfos, stairInfos, 300.0);
+                            roomInfos, corrInfos, stairInfos, 1000.0);
 
                         for (int ri = 0; ri < sol.Routes.Count; ri++)
                         {

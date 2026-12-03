@@ -189,10 +189,10 @@ namespace HvacDuctPlugin
             AddRow(grid, r++, "Occupancy Hazard Class (درجة الخطورة):", _cmbHazard);
 
             _txtMaxSx = MakeBox("3.40");
-            AddRow(grid, r++, "Max Sprinkler Spacing Sx (m):", _txtMaxSx);
+            AddRow(grid, r++, "Exact Sprinkler Spacing Sx (m) [حسب المستخدم]:", _txtMaxSx);
 
             _txtMaxSy = MakeBox("3.40");
-            AddRow(grid, r++, "Max Sprinkler Spacing Sy (m):", _txtMaxSy);
+            AddRow(grid, r++, "Exact Sprinkler Spacing Sy (m) [حسب المستخدم]:", _txtMaxSy);
 
             _txtFhcReachM = MakeBox("30.0");
             AddRow(grid, r++, "FHC (100 GPM) Max Hose Reach (m):", _txtFhcReachM);
@@ -988,10 +988,10 @@ namespace HvacDuctPlugin
                     {
                         string rmHazard = (rm.Kind == ArchSpaceKind.StorageRoom || rm.Kind == ArchSpaceKind.MechanicalRoom)
                             ? "Extra Hazard" : dlg.HazardName;
-                        double sx = rmHazard == "Extra Hazard" ? Math.Min(dlg.MaxSxM, 3.0) : dlg.MaxSxM;
-                        double sy = rmHazard == "Extra Hazard" ? Math.Min(dlg.MaxSyM, 3.0) : dlg.MaxSyM;
+                        double sx = dlg.MaxSxM;
+                        double sy = dlg.MaxSyM;
 
-                        var calc = SprinklerPolygonCalculator.ComputeGridAutoOffset(rm.Polygon, sx, sy);
+                        var calc = SprinklerPolygonCalculator.ComputeGridExactSpacing(rm.Polygon, sx, sy);
                         if (calc.Points.Count == 0) continue;
 
                         if ((calc.Cols > 1 && calc.ActualSxM < 1.80) || (calc.Rows > 1 && calc.ActualSyM < 1.80))
@@ -1213,7 +1213,7 @@ namespace HvacDuctPlugin
                 {
                     var rows = new List<(string K, string V, short Col)>
                     {
-                        ("Hazard & Pipe Schedule", $"{dlg.HazardName} (NFPA 13 Pipe Schedule | Max Sx={dlg.MaxSxM:0.0}m × Sy={dlg.MaxSyM:0.0}m)", 7),
+                        ("Hazard & Exact User Spacing", $"{dlg.HazardName} | User Exact Sx={dlg.MaxSxM:0.00}m × Sy={dlg.MaxSyM:0.00}m (Auto Wall Distance)", 7),
                         ("Hydraulic Sequence", "Riser -> Pre-ZCV DN65 FHC Header | Riser -> ZCV -> Monotonic Corridor Cross-Main w/ Trimmed 90° Tees", 4)
                     };
                     foreach (var zs in zoneStats)
@@ -2926,7 +2926,7 @@ namespace HvacDuctPlugin
             {
                 var floorPoly = scan.OuterFloor?.Polygon ?? scan.AllSpaces[0].Polygon;
                 // الالتزام بالممرات كجزء أساسي من شبكة الهروب بدون رسم أي Hatch فوقها!
-                sol = WorstCaseTravelSolver.SolveCorridorAndRoomsNetwork(floorPoly, rooms, corridors, activeExits, 300.0);
+                sol = WorstCaseTravelSolver.SolveCorridorAndRoomsNetwork(floorPoly, rooms, corridors, activeExits, 1000.0);
             }
 
             int totalPersons = 0;
