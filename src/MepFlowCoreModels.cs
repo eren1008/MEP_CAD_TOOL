@@ -620,7 +620,7 @@ namespace HvacDuctPlugin
             sp.Children.Add(cnv);
             sp.Children.Add(new TextBlock
             {
-                Text = caption, FontSize = 11, TextAlignment = TextAlignment.Center,
+                Text = caption, FontSize = 11, TextAlignment = System.Windows.TextAlignment.Center,
                 Foreground = WpfBrushes.White
             });
 
