@@ -111,13 +111,13 @@ namespace HvacDuctPlugin
     }
 
     /// <summary>
-    /// اللوحة الجانبية الثابتة (Dockable WPF UserControl) — 6 تبويبات عمودية مثل MEP FLOW:
-    /// [Duct] | [Pipe] | [Blocks] | [Takeoff] | [Hanger] | [3D Clash]
+    /// اللوحة الجانبية الثابتة (Dockable WPF UserControl) — 7 تبويبات عمودية:
+    /// [Duct] | [Pipe] | [Devices] | [Blocks] | [Takeoff] | [Hanger] | [3D Clash]
     /// </summary>
     public class MepFlowSidePanelControl : UserControl
     {
-        private readonly Button[] _navBtns = new Button[6];
-        private readonly UIElement[] _tabPages = new UIElement[6];
+        private readonly Button[] _navBtns = new Button[7];
+        private readonly UIElement[] _tabPages = new UIElement[7];
         private readonly ContentControl _pageHost;
 
         // Duct controls
@@ -145,50 +145,82 @@ namespace HvacDuctPlugin
 
         private static readonly (string Disc, string Code, string Name, double DefSize)[] BlockCatalog =
         {
+            // HVAC Outlets, Dampers & Units
             ("HVAC", "SCD", "Supply Ceiling Diffuser (4-Way)", 600),
             ("HVAC", "RCD", "Return Ceiling Diffuser", 600),
             ("HVAC", "ECD", "Exhaust Ceiling Diffuser", 600),
+            ("HVAC", "SAG", "Supply Sidewall Grille", 500),
+            ("HVAC", "RAG", "Return Sidewall Grille", 500),
+            ("HVAC", "EAG", "Exhaust Sidewall Grille", 500),
+            ("HVAC", "SMG", "Smoke Extract Grille", 600),
             ("HVAC", "VCD", "Volume Control Damper (VCD)", 400),
             ("HVAC", "FD", "Fire Damper (FD — 90 min)", 400),
             ("HVAC", "FSD", "Fire / Smoke Damper (FSD)", 400),
-            ("Plumbing", "GV", "Gate Valve (Isolation)", 50),
-            ("Plumbing", "BFV", "Butterfly Valve", 100),
-            ("Plumbing", "NRV", "Non-Return / Check Valve", 50),
-            ("Plumbing", "PRV", "Pressure Reducing Valve (PRV)", 50),
-            ("Plumbing", "STR", "Y-Strainer", 50),
-            ("Plumbing", "FD_TRAP", "Floor Drain w/ P-Trap", 100),
-            ("Plumbing", "CO", "Drainage Cleanout (CO)", 100),
-            ("Plumbing", "MH", "Inspection Chamber / Manhole", 600),
+            ("HVAC", "AHU", "Air Handling Unit (AHU)", 1400),
+            ("HVAC", "FCU", "Fan Coil Unit (FCU)", 700),
+            ("HVAC", "SEF", "Smoke Extract Fan (SEF)", 900),
+            ("HVAC", "JET", "Parking Jet Fan", 900),
+
+            // Valves & Cleanout (Moved from Ribbon to System Blocks!)
+            ("Valves & Cleanout", "GV", "Gate Valve (Isolation / OS&Y)", 50),
+            ("Valves & Cleanout", "BFV", "Butterfly Valve", 100),
+            ("Valves & Cleanout", "BV", "Ball Valve (PPR / Water)", 32),
+            ("Valves & Cleanout", "CV", "Check Valve / NRV", 50),
+            ("Valves & Cleanout", "PRV", "Pressure Reducing Valve (PRV)", 50),
+            ("Valves & Cleanout", "STR", "Y-Strainer", 50),
+            ("Valves & Cleanout", "CO_VALVE", "Pipe Inline Cleanout (CO)", 100),
+            ("Valves & Cleanout", "FLG", "Flange / Union Joint", 80),
+            ("Valves & Cleanout", "RISER_UP", "Pipe Riser UP", 80),
+            ("Valves & Cleanout", "RISER_DN", "Pipe Riser DOWN", 80),
+
+            // Water Supply Systems
+            ("Water Supply", "WM", "Water Meter (WM)", 50),
+            ("Water Supply", "WH", "Electric Water Heater (WH)", 500),
+            ("Water Supply", "BP", "Booster Pump Set (BP)", 800),
+            ("Water Supply", "WT", "Domestic Water Tank (WT)", 1200),
+            ("Water Supply", "FIX", "Plumbing Fixture Point (WC/Lav)", 300),
+
+            // Drainage Systems
+            ("Drainage", "FD_TRAP", "Floor Drain w/ P-Trap (FD)", 100),
+            ("Drainage", "FT", "Floor Trap / Gully Trap (FT)", 100),
+            ("Drainage", "CO", "Floor Cleanout (FCO)", 100),
+            ("Drainage", "MH", "Inspection Chamber / Manhole (MH)", 600),
+            ("Drainage", "GT", "Grease Trap (GT)", 600),
+            ("Drainage", "SUMP", "Drainage Sump Pit / Pump", 700),
+
+            // Fire Fighting Systems
             ("Fire", "SPK", "Pendent Sprinkler Head (K-5.6)", 180),
             ("Fire", "FHC", "Fire Hose Cabinet (100 GPM)", 750),
-            ("Fire", "ZCV", "Zone Control Valve Assembly", 100)
+            ("Fire", "ZCV", "Zone Control Valve Assembly", 100),
+            ("Fire", "LV", "Landing Valve (2.5\")", 65),
+            ("Fire", "FH", "Outdoor Fire Hydrant", 150)
         };
 
         public MepFlowSidePanelControl()
         {
-            MinWidth = 310;
+            MinWidth = 315;
             Background = new WpfSolidColorBrush(WpfColor.FromRgb(22, 26, 33));
             Foreground = WpfBrushes.White;
 
             var mainGrid = new Grid();
-            mainGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(64) });
+            mainGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(66) });
             mainGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-            // شريط التبويبات العمودي الأيسر (6 أقسام)
+            // شريط التبويبات العمودي الأيسر (7 أقسام)
             var navPanel = new StackPanel
             {
                 Background = new WpfSolidColorBrush(WpfColor.FromRgb(15, 18, 24))
             };
-            string[] navLabels = { "Duct", "Pipe", "Blocks", "Takeoff", "Hanger", "3D\nClash" };
-            for (int i = 0; i < 6; i++)
+            string[] navLabels = { "Duct", "Pipe", "Devices", "Blocks", "Takeoff", "Hanger", "3D\nClash" };
+            for (int i = 0; i < 7; i++)
             {
                 int idx = i;
                 var b = new Button
                 {
                     Content = navLabels[i],
-                    Height = 52,
-                    Margin = new Thickness(3, 4, 3, 2),
-                    FontSize = 11.2,
+                    Height = 48,
+                    Margin = new Thickness(3, 3, 3, 2),
+                    FontSize = 11.0,
                     FontWeight = FontWeights.Bold,
                     Foreground = WpfBrushes.White,
                     BorderThickness = new Thickness(0),
@@ -221,10 +253,11 @@ namespace HvacDuctPlugin
             _loading = true;
             _tabPages[0] = BuildDuctPage();
             _tabPages[1] = BuildPipePage();
-            _tabPages[2] = BuildBlocksPage();
-            _tabPages[3] = BuildTakeoffPage();
-            _tabPages[4] = BuildHangerPage();
-            _tabPages[5] = Build3DClashPage();
+            _tabPages[2] = BuildDevicesPage();
+            _tabPages[3] = BuildBlocksPage();
+            _tabPages[4] = BuildTakeoffPage();
+            _tabPages[5] = BuildHangerPage();
+            _tabPages[6] = Build3DClashPage();
             _loading = false;
 
             Content = mainGrid;
@@ -240,7 +273,7 @@ namespace HvacDuctPlugin
         private void SwitchTab(int idx)
         {
             _pageHost.Content = _tabPages[idx];
-            for (int i = 0; i < 6; i++)
+            for (int i = 0; i < 7; i++)
             {
                 _navBtns[i].Background = new WpfSolidColorBrush(i == idx
                     ? WpfColor.FromRgb(35, 132, 198)
@@ -249,7 +282,7 @@ namespace HvacDuctPlugin
         }
 
         // =====================================================================
-        // TAB 1: DUCT PAGE (SMACNA Live + Systems + BOD/COD/TOD + Insulation + Flex + Network)
+        // TAB 1: DUCT PAGE
         // =====================================================================
         private UIElement BuildDuctPage()
         {
@@ -257,7 +290,6 @@ namespace HvacDuctPlugin
             var root = new StackPanel { Margin = new Thickness(10) };
             root.Children.Add(SectionHeader("HVAC DUCTWORK (SMACNA BIM)"));
 
-            // Units
             var uGrid = Make2Col();
             _cmbArchUnit = MakeCombo(new[] { "mm (Millimeters)", "cm (Centimeters)", "m (Meters)" }, (int)cfg.ArchUnit, SyncDuctSettings);
             _cmbSizeUnit = MakeCombo(new[] { "mm", "inch" }, (int)cfg.SizeUnit, SyncDuctSettings);
@@ -265,7 +297,6 @@ namespace HvacDuctPlugin
             AddPair(uGrid, 1, "Size Unit:", _cmbSizeUnit);
             root.Children.Add(WrapCard("Drawing & Size Units", uGrid));
 
-            // Duct geometry & SMACNA
             var dGrid = Make2Col();
             int r = 0;
             _cmbDuctShape = MakeCombo(new[] { "Rectangular", "Round", "Oval" }, (int)cfg.DuctShape, SyncDuctSettings);
@@ -286,7 +317,6 @@ namespace HvacDuctPlugin
             _cmbDuctJoint = MakeCombo(new[] { "S & Drive", "TDF Flange", "Angle Flange", "Slip & Drive" }, 0, SyncDuctSettings);
             AddPair(dGrid, r++, "Joint:", _cmbDuctJoint);
 
-            // System + '+' button
             var sysDock = new DockPanel();
             var btnAddSys = new Button
             {
@@ -322,7 +352,6 @@ namespace HvacDuctPlugin
             ductStack.Children.Add(_lblSmacnaLive);
             root.Children.Add(WrapCard("Duct Specs & Live SMACNA", ductStack));
 
-            // Elevation & Tags
             var eGrid = Make2Col();
             _txtDuctElev = MakeText(cfg.DuctElevationMm.ToString("0", CultureInfo.InvariantCulture), SyncDuctSettings);
             _cmbDuctElevRef = MakeCombo(new[] { "BOD", "COD", "TOD" }, (int)cfg.DuctElevRef, SyncDuctSettings);
@@ -337,7 +366,6 @@ namespace HvacDuctPlugin
             elevStack.Children.Add(_chkDuctElevTag);
             root.Children.Add(WrapCard("Elevation & Auto Tag", elevStack));
 
-            // Insulation
             var iGrid = Make2Col();
             _txtInsulThick = MakeText(cfg.DuctInsulThickMm.ToString("0", CultureInfo.InvariantCulture), SyncDuctSettings);
             _cmbInsulMat = MakeCombo(new[] { "Polyethylene Foam", "Fiberglass", "Elastomeric" }, 0, SyncDuctSettings);
@@ -353,12 +381,11 @@ namespace HvacDuctPlugin
             insStack.Children.Add(ActionBtn("Add Insulation to Selected Ducts", WpfColor.FromRgb(185, 115, 35), "MEPFLOW_ADD_DUCT_INSUL"));
             root.Children.Add(WrapCard("Duct Insulation", insStack));
 
-            // Flex & Action buttons
             var flexRow = Make2Col();
             _txtFlexDia = MakeText(cfg.FlexDiaMm.ToString("0", CultureInfo.InvariantCulture), SyncDuctSettings);
             AddPair(flexRow, 0, "Flex Ø (mm):", _txtFlexDia);
             var actStack = new StackPanel();
-            actStack.Children.Add(ActionBtn("▶  Draw Duct (Right-Click Menu)", WpfColor.FromRgb(32, 138, 205), "MEPFLOW_DRAW_DUCT"));
+            actStack.Children.Add(ActionBtn("▶  Draw Duct (Curved Elbows & Menu)", WpfColor.FromRgb(32, 138, 205), "MEPFLOW_DRAW_DUCT"));
             actStack.Children.Add(flexRow);
             actStack.Children.Add(ActionBtn("Draw Flexible Connection", WpfColor.FromRgb(42, 145, 155), "MEPFLOW_DRAW_FLEX"));
             actStack.Children.Add(ActionBtn("Select Network (تحديد الشبكة كاملة)", WpfColor.FromRgb(45, 135, 90), "MEPFLOW_SELECT_NETWORK"));
@@ -369,13 +396,13 @@ namespace HvacDuctPlugin
         }
 
         // =====================================================================
-        // TAB 2: PIPE & PLUMBING PAGE (Systems + Drainage Slope Engine + Sprinkler Armover)
+        // TAB 2: PIPE & PLUMBING PAGE (Water & Drainage Valves/Cleanout/Accessories Included!)
         // =====================================================================
         private UIElement BuildPipePage()
         {
             var cfg = MepFlowSettings.Current;
             var root = new StackPanel { Margin = new Thickness(10) };
-            root.Children.Add(SectionHeader("PLUMBING, DRAINAGE & PIPING"));
+            root.Children.Add(SectionHeader("PLUMBING, WATER & DRAINAGE"));
 
             var pGrid = Make2Col();
             int r = 0;
@@ -431,7 +458,6 @@ namespace HvacDuctPlugin
             pipeStack.Children.Add(_chkPipeDouble);
             root.Children.Add(WrapCard("Pipe Classification & Specs", pipeStack));
 
-            // Elevation
             var eGrid = Make2Col();
             _txtPipeElev = MakeText(cfg.PipeElevationMm.ToString("0", CultureInfo.InvariantCulture), SyncPipeSettings);
             _cmbPipeElevRef = MakeCombo(new[] { "COP", "BOP", "IL", "TOP" }, (int)cfg.PipeElevRef, SyncPipeSettings);
@@ -445,7 +471,6 @@ namespace HvacDuctPlugin
             eStack.Children.Add(_chkPipeElevTag);
             root.Children.Add(WrapCard("Pipe Elevation & Tag", eStack));
 
-            // Drainage Slope Engine
             var sGrid = Make2Col();
             _txtSlopePct = MakeText(cfg.DrainageSlopePct.ToString("0.##", CultureInfo.InvariantCulture), SyncPipeSettings);
             _txtStartIl = MakeText(cfg.StartInvertLevelMm.ToString("0", CultureInfo.InvariantCulture), SyncPipeSettings);
@@ -464,19 +489,63 @@ namespace HvacDuctPlugin
             slopeStack.Children.Add(ActionBtn("Remove Invert Levels (IL)", WpfColor.FromRgb(95, 72, 95), "MEPFLOW_REMOVE_IL"));
             root.Children.Add(WrapCard("Drainage Slope Engine (الميول)", slopeStack));
 
-            // Actions
             var actStack = new StackPanel();
-            actStack.Children.Add(ActionBtn("▶  Draw Pipe (Live Slope & 3D)", WpfColor.FromRgb(205, 52, 52), "MEPFLOW_DRAW_PIPE"));
+            actStack.Children.Add(ActionBtn("▶  Draw Pipe (Curved Elbows & Reducers)", WpfColor.FromRgb(205, 52, 52), "MEPFLOW_DRAW_PIPE"));
+            actStack.Children.Add(ActionBtn("Pipe Branch (Tee / Wye 45°)", WpfColor.FromRgb(42, 128, 195), "DRAW_PIPE_BRANCH"));
+            actStack.Children.Add(ActionBtn("Valves & Cleanout (GV/BFV/CV/PRV/CO)", WpfColor.FromRgb(175, 72, 48), "INSERT_PIPE_VALVE"));
+            actStack.Children.Add(ActionBtn("Drainage Acc. (FD / FT / CO / MH / GT)", WpfColor.FromRgb(135, 68, 165), "INSERT_DRAIN_ACC"));
+            actStack.Children.Add(ActionBtn("Water Acc. (Meter / Heater / Pump / Tank)", WpfColor.FromRgb(32, 132, 178), "INSERT_WATER_ACC"));
+            actStack.Children.Add(ActionBtn("Pipe Riser (Up / Down)", WpfColor.FromRgb(58, 118, 148), "INSERT_PIPE_RISER"));
             actStack.Children.Add(ActionBtn("Place Sprinkler on Pipe (Armover/Drop)", WpfColor.FromRgb(195, 85, 35), "MEPFLOW_PLACE_SPK_ARMOVER"));
             actStack.Children.Add(ActionBtn("Select Pipe Network (تحديد الشبكة)", WpfColor.FromRgb(45, 135, 90), "MEPFLOW_SELECT_NETWORK"));
-            root.Children.Add(WrapCard("Pipe & Sprinkler Actions", actStack));
+            root.Children.Add(WrapCard("Water, Drainage & Valve Tools", actStack));
 
             RefreshPipeSystemDropdown();
             return root;
         }
 
         // =====================================================================
-        // TAB 3: BLOCKS LIBRARY (HVAC / Plumbing / Fire + Search + Place on Duct/Pipe)
+        // TAB 3: DEVICES PAGE (HVAC Equipment, Air Terminals, Dampers, Plumbing & Fire Devices!)
+        // =====================================================================
+        private UIElement BuildDevicesPage()
+        {
+            var root = new StackPanel { Margin = new Thickness(10) };
+            root.Children.Add(SectionHeader("MEP DEVICES & EQUIPMENT"));
+
+            // 1. HVAC Equipment & Air Terminals
+            var hvacStack = new StackPanel();
+            hvacStack.Children.Add(ActionBtn("AHU / FAHU / FCU (وحدات التكييف)", WpfColor.FromRgb(34, 132, 196), "INSERT_AHU"));
+            hvacStack.Children.Add(ActionBtn("Smoke / Axial / Jet Fan (مراوح الدخان)", WpfColor.FromRgb(185, 65, 55), "INSERT_SEF"));
+            hvacStack.Children.Add(ActionBtn("Ceiling Diffuser (SCD / RCD / ECD)", WpfColor.FromRgb(42, 145, 168), "INSERT_CEILING_DIFF"));
+            hvacStack.Children.Add(ActionBtn("Sidewall Grille (SAG / RAG / EAG / SMG)", WpfColor.FromRgb(48, 128, 165), "INSERT_SIDE_GRILLE"));
+            hvacStack.Children.Add(ActionBtn("Volume Control Damper (VCD)", WpfColor.FromRgb(45, 142, 95), "INSERT_VCD"));
+            hvacStack.Children.Add(ActionBtn("Fire Damper (FD) — 90 min", WpfColor.FromRgb(195, 58, 48), "INSERT_FD"));
+            hvacStack.Children.Add(ActionBtn("Fire / Smoke Damper (FSD)", WpfColor.FromRgb(175, 48, 72), "INSERT_FSD"));
+            root.Children.Add(WrapCard("HVAC Equipment, Terminals & Dampers", hvacStack));
+
+            // 2. Plumbing, Water Supply & Drainage Devices
+            var plumbStack = new StackPanel();
+            plumbStack.Children.Add(ActionBtn("Valves & Cleanout (GV / BFV / BV / CV / CO)", WpfColor.FromRgb(175, 78, 45), "INSERT_PIPE_VALVE"));
+            plumbStack.Children.Add(ActionBtn("Water Devices (Booster Pump / Heater / Tank / WM)", WpfColor.FromRgb(32, 132, 185), "INSERT_WATER_ACC"));
+            plumbStack.Children.Add(ActionBtn("Drainage Devices (FD / FT / CO / MH / GT / Sump)", WpfColor.FromRgb(138, 68, 165), "INSERT_DRAIN_ACC"));
+            plumbStack.Children.Add(ActionBtn("Pipe Riser Symbol (Up / Down)", WpfColor.FromRgb(55, 118, 148), "INSERT_PIPE_RISER"));
+            plumbStack.Children.Add(ActionBtn("Pipe Branch Fitting (Tee / Wye)", WpfColor.FromRgb(65, 102, 145), "DRAW_PIPE_BRANCH"));
+            root.Children.Add(WrapCard("Plumbing, Water & Drainage Devices", plumbStack));
+
+            // 3. Fire Protection Devices
+            var fireStack = new StackPanel();
+            fireStack.Children.Add(ActionBtn("Connected Sprinkler (Armover / Drop Tee)", WpfColor.FromRgb(205, 52, 52), "MEPFLOW_PLACE_SPK_ARMOVER"));
+            fireStack.Children.Add(ActionBtn("Fire Valves (OS&Y / Check / Alarm / PRV)", WpfColor.FromRgb(175, 45, 45), "INSERT_FIRE_VALVE"));
+            fireStack.Children.Add(ActionBtn("ZCV Assembly (Zone Control Valve)", WpfColor.FromRgb(165, 55, 45), "INSERT_ZCV"));
+            fireStack.Children.Add(ActionBtn("FHC / Landing Valve / Hydrant", WpfColor.FromRgb(185, 65, 45), "INSERT_FIRE_EQ"));
+            fireStack.Children.Add(ActionBtn("Fire Pump Set (Electric + Diesel + Jockey)", WpfColor.FromRgb(150, 42, 42), "INSERT_FIRE_PUMP"));
+            root.Children.Add(WrapCard("Fire Protection Devices", fireStack));
+
+            return root;
+        }
+
+        // =====================================================================
+        // TAB 4: BLOCKS LIBRARY (HVAC / Valves & Cleanout / Water Supply / Drainage / Fire)
         // =====================================================================
         private UIElement BuildBlocksPage()
         {
@@ -485,15 +554,15 @@ namespace HvacDuctPlugin
             root.Children.Add(SectionHeader("SMART MEP BLOCKS LIBRARY"));
 
             var fGrid = Make2Col();
-            _cmbBlkDisc = MakeCombo(new[] { "All", "HVAC", "Plumbing", "Fire" }, 0, FilterBlockList);
+            _cmbBlkDisc = MakeCombo(new[] { "All", "HVAC", "Valves & Cleanout", "Water Supply", "Drainage", "Fire" }, 0, FilterBlockList);
             _txtBlkSearch = MakeText("", FilterBlockList);
-            AddPair(fGrid, 0, "Discipline:", _cmbBlkDisc);
+            AddPair(fGrid, 0, "System:", _cmbBlkDisc);
             AddPair(fGrid, 1, "Search:", _txtBlkSearch);
             root.Children.Add(fGrid);
 
             _lstBlocks = new ListBox
             {
-                Height = 205, Margin = new Thickness(0, 6, 0, 8),
+                Height = 225, Margin = new Thickness(0, 6, 0, 8),
                 Background = new WpfSolidColorBrush(WpfColor.FromRgb(30, 35, 44)),
                 Foreground = WpfBrushes.White,
                 BorderBrush = new WpfSolidColorBrush(WpfColor.FromRgb(65, 75, 92))
@@ -532,7 +601,7 @@ namespace HvacDuctPlugin
         }
 
         // =====================================================================
-        // TAB 4: TAKEOFF PAGE (SMACNA kg + m2 + Pipe m + CSV Excel Export)
+        // TAB 5: TAKEOFF PAGE
         // =====================================================================
         private UIElement BuildTakeoffPage()
         {
@@ -553,7 +622,7 @@ namespace HvacDuctPlugin
         }
 
         // =====================================================================
-        // TAB 5: HANGER PAGE
+        // TAB 6: HANGER PAGE
         // =====================================================================
         private UIElement BuildHangerPage()
         {
@@ -575,7 +644,7 @@ namespace HvacDuctPlugin
         }
 
         // =====================================================================
-        // TAB 6: 3D VIEW & CLASH DETECTION PAGE
+        // TAB 7: 3D VIEW & CLASH DETECTION PAGE
         // =====================================================================
         private UIElement Build3DClashPage()
         {
@@ -707,7 +776,7 @@ namespace HvacDuctPlugin
             {
                 if (disc != "All" && b.Disc != disc) continue;
                 if (!string.IsNullOrEmpty(q) && !b.Code.ToUpperInvariant().Contains(q) && !b.Name.ToUpperInvariant().Contains(q)) continue;
-                _lstBlocks.Items.Add($"{b.Code,-8} | {b.Name} [{b.Disc}]");
+                _lstBlocks.Items.Add($"{b.Code,-9} | {b.Name} [{b.Disc}]");
             }
             if (_lstBlocks.Items.Count > 0) _lstBlocks.SelectedIndex = 0;
         }
@@ -763,7 +832,6 @@ namespace HvacDuctPlugin
                 doc.SendStringToExecute("\x03\x03" + cmd + " ", true, false, true);
         }
 
-        // UI Builders
         private static TextBlock SectionHeader(string t) => new TextBlock
         {
             Text = t, FontSize = 13, FontWeight = FontWeights.Bold,
@@ -858,9 +926,9 @@ namespace HvacDuctPlugin
         {
             var b = new Button
             {
-                Content = label, Height = 32, Margin = new Thickness(0, 3, 0, 3),
+                Content = label, Height = 31, Margin = new Thickness(0, 3, 0, 3),
                 Background = new WpfSolidColorBrush(col), Foreground = WpfBrushes.White,
-                FontSize = 11.5, FontWeight = FontWeights.Bold, BorderThickness = new Thickness(0),
+                FontSize = 11.3, FontWeight = FontWeights.Bold, BorderThickness = new Thickness(0),
                 Cursor = System.Windows.Input.Cursors.Hand
             };
             b.Click += (s, e) => RunCadCmd(cadCmd);

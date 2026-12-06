@@ -16,8 +16,35 @@ namespace HvacDuctPlugin
 {
     public class MepFlowDuctPipeCommands
     {
+        private class PrevDuctSegRef
+        {
+            public Point3d StartPt;
+            public Point3d EndPt;
+            public Vector3d Dir;
+            public double WidthDrw;
+            public ObjectId LeftLineId;
+            public ObjectId RightLineId;
+            public ObjectId CenterLineId;
+            public ObjectId EndJointId;
+            public ObjectId InsulLeftId;
+            public ObjectId InsulRightId;
+            public double InsulOffsetDrw;
+        }
+
+        private class PrevPipeSegRef
+        {
+            public Point3d StartPt;
+            public Point3d EndPt;
+            public Vector3d Dir;
+            public double OdDrw;
+            public ObjectId CenterLineId;
+            public ObjectId LeftLineId;
+            public ObjectId RightLineId;
+            public bool IsDoubleLine;
+        }
+
         // =====================================================================
-        // 1. رسم الصاج التفاعلي (MEPFLOW_DRAW_DUCT) بكافة خيارات الكليك يمين
+        // 1. رسم الصاج التفاعلي (MEPFLOW_DRAW_DUCT) بكيعان مقوسة حقيقية وقص دقيق للقطعة السابقة
         //    [Size (Visual Reducer) / Takeoff / GoUp / GoDown / EndCap / Insulation / Undo]
         // =====================================================================
         [CommandMethod("MEPFLOW_DRAW_DUCT")]
@@ -70,7 +97,8 @@ namespace HvacDuctPlugin
             Point3d curPt = startPt;
             Vector3d prevDir = Vector3d.XAxis;
             bool hasPrev = false;
-            var undoStack = new Stack<(List<ObjectId> Ids, Point3d PrevPt, double PrevW, double PrevH, double PrevZ, Vector3d PrevDir, bool HadPrev)>();
+            PrevDuctSegRef prevRef = null;
+            var undoStack = new Stack<(List<ObjectId> Ids, Point3d PrevPt, double PrevW, double PrevH, double PrevZ, Vector3d PrevDir, bool HadPrev, PrevDuctSegRef PrevRef, Point3d? RestoredEndPt)>();
 
             while (true)
             {
@@ -103,20 +131,19 @@ namespace HvacDuctPlugin
                             curW = rdlg.NewWidthMm;
                             curH = rdlg.NewHeightMm;
 
-                            // ضبط المنسوب وفق اختيار القطاع الرأسي (Section Alignment)
                             if (rdlg.SectionAlign == ReducerSectionAlign.StraightTop)
                                 curBottomZ = oldZ + (oldH - curH);
                             else if (rdlg.SectionAlign == ReducerSectionAlign.Concentric)
                                 curBottomZ = oldZ + (oldH - curH) * 0.5;
-                            // StraightBottom يحافظ على BOD ثابتاً
 
                             if (hasPrev)
                             {
                                 var redIds = DrawVisualReducerFitting(
                                     db, curPt, prevDir, oldW, oldH, curW, curH, oldZ, curBottomZ,
                                     rdlg.PlanAlign, sys, sc, out Point3d newEndPt);
-                                undoStack.Push((redIds, curPt, oldW, oldH, oldZ, prevDir, true));
+                                undoStack.Push((redIds, curPt, oldW, oldH, oldZ, prevDir, true, prevRef, null));
                                 curPt = newEndPt;
+                                prevRef = null; // لا نقص جسم المسلوب عند الكوع التالي
                             }
 
                             cfg.DuctWidthMm = curW;
@@ -133,7 +160,8 @@ namespace HvacDuctPlugin
                         double oldZ = curBottomZ;
                         curBottomZ = up ? (curBottomZ + deltaMm) : (curBottomZ - deltaMm);
                         var riseIds = DrawDuctRiserSymbol(db, curPt, hasPrev ? prevDir : Vector3d.XAxis, curW, curH, oldZ, curBottomZ, up, sys, sc);
-                        undoStack.Push((riseIds, curPt, curW, curH, oldZ, prevDir, hasPrev));
+                        undoStack.Push((riseIds, curPt, curW, curH, oldZ, prevDir, hasPrev, prevRef, null));
+                        prevRef = null;
                         ed.WriteMessage($"\n  -> Duct {(up ? "Rose UP" : "Dropped DOWN")} to BOD {(curBottomZ >= 0 ? "+" : "")}{curBottomZ:0} mm.");
                         continue;
                     }
@@ -156,12 +184,15 @@ namespace HvacDuctPlugin
                         {
                             var last = undoStack.Pop();
                             EraseIds(db, last.Ids);
+                            if (last.RestoredEndPt.HasValue && last.PrevRef != null)
+                                RestoreTrimmedDuctSegment(db, last.PrevRef, last.RestoredEndPt.Value);
                             curPt = last.PrevPt;
                             curW = last.PrevW;
                             curH = last.PrevH;
                             curBottomZ = last.PrevZ;
                             prevDir = last.PrevDir;
                             hasPrev = last.HadPrev;
+                            prevRef = last.PrevRef;
                         }
                         continue;
                     }
@@ -174,6 +205,8 @@ namespace HvacDuctPlugin
 
                 Vector3d dir = (nextPt - curPt).GetNormal();
                 var created = new List<ObjectId>();
+                Point3d? restoredEndForUndo = null;
+                PrevDuctSegRef nextPrevRef = null;
 
                 using (Transaction tr = db.TransactionManager.StartTransaction())
                 {
@@ -182,43 +215,69 @@ namespace HvacDuctPlugin
                     double halfW = wDrw * 0.5;
                     Vector3d perp = DuctGeometryBuilder.Perp2D(dir);
 
-                    // رسم كوع 90° نظيف إذا تغير الاتجاه عن القطعة السابقة
+                    // 1. رسم كوع دائري حقيقي (True Curved Radius Elbow) + قص دقيق للقطعة السابقة عند نقطة التماس t1
                     Point3d segStart = curPt;
-                    if (hasPrev)
+                    bool builtElbow = false;
+
+                    if (hasPrev && prevRef != null && Math.Abs(prevRef.WidthDrw - wDrw) < 2.0 * sc)
                     {
                         double dot = Math.Max(-1.0, Math.Min(1.0, prevDir.DotProduct(dir)));
-                        double ang = Math.Acos(dot);
-                        if (ang > 0.08 && ang < 2.9)
+                        double turnAngle = Math.Acos(dot);
+                        if (turnAngle > (2.0 * Math.PI / 180.0) && turnAngle < (165.0 * Math.PI / 180.0))
                         {
-                            double rCenter = Math.Max(wDrw * 0.85, 120.0 * sc);
-                            double tanDist = Math.Min(rCenter * Math.Tan(ang * 0.5), segLenDrw * 0.42);
-                            if (tanDist > 15.0 * sc)
+                            double halfTan = Math.Tan(turnAngle * 0.5);
+                            double prevAvail = prevRef.StartPt.DistanceTo(curPt);
+                            double maxTan = Math.Min(prevAvail, segLenDrw) - (10.0 * sc);
+
+                            double rc = Math.Max(wDrw * 1.0, 120.0 * sc);
+                            if (halfTan > 1e-5 && rc * halfTan > maxTan)
+                                rc = maxTan / halfTan;
+
+                            double minRc = wDrw * 0.60;
+                            if (rc >= minRc && maxTan > 10.0 * sc)
                             {
+                                double tanDist = rc * halfTan;
                                 Point3d t1 = curPt - prevDir * tanDist;
                                 Point3d t2 = curPt + dir * tanDist;
+
+                                // قص القطعة السابقة بدقة عند t1 وحذف خط الفلانشة القديم عند الزاوية
+                                restoredEndForUndo = prevRef.EndPt;
+                                TrimPreviousDuctSegment(tr, prevRef, t1);
+
+                                // بناء أقواس الكوع الحقيقية (الداخلي + الخارجي + المحور + فلانشتا t1 و t2 + أقواس العزل)
                                 var elbEnts = new List<Entity>();
-                                BuildSimpleDuctElbow(elbEnts, prevDir, dir, curPt, t1, t2, wDrw, sys.LayerName, sys.ColorIndex);
+                                BuildCurvedDuctElbow(
+                                    elbEnts, prevDir, dir, t1, t2, wDrw, rc, sys.LayerName, sys.ColorIndex,
+                                    insulOn ? cfg.DuctInsulThickMm * sc : 0.0, cfg.DuctInsulPosition);
+
                                 foreach (var e in elbEnts)
                                 {
                                     space.AppendEntity(e);
                                     tr.AddNewlyCreatedDBObject(e, true);
                                     created.Add(e.ObjectId);
                                 }
+
                                 segStart = t2;
+                                builtElbow = true;
                             }
                         }
                     }
 
-                    // رسم خطي جدار الصاج + خط المنتصف
+                    // 2. رسم القطعة المستقيمة الجديدة من segStart (بعد الكوع t2) إلى nextPt بدون أي تداخل
                     var lLine = new AcadLine(segStart + perp * halfW, nextPt + perp * halfW) { Layer = sys.LayerName, ColorIndex = sys.ColorIndex };
                     var rLine = new AcadLine(segStart - perp * halfW, nextPt - perp * halfW) { Layer = sys.LayerName, ColorIndex = sys.ColorIndex };
                     var cLine = new AcadLine(segStart, nextPt) { Layer = DuctGeometryBuilder.CenterLayer, ColorIndex = 8 };
 
-                    // فلانشات البداية والنهاية (Joints)
-                    var j1 = new AcadLine(segStart + perp * halfW, segStart - perp * halfW) { Layer = sys.LayerName, ColorIndex = sys.ColorIndex };
                     var j2 = new AcadLine(nextPt + perp * halfW, nextPt - perp * halfW) { Layer = sys.LayerName, ColorIndex = sys.ColorIndex };
 
-                    foreach (Entity e in new Entity[] { lLine, rLine, cLine, j1, j2 })
+                    var segEnts = new List<Entity> { lLine, rLine, cLine, j2 };
+                    if (!builtElbow)
+                    {
+                        var j1 = new AcadLine(segStart + perp * halfW, segStart - perp * halfW) { Layer = sys.LayerName, ColorIndex = sys.ColorIndex };
+                        segEnts.Add(j1);
+                    }
+
+                    foreach (Entity e in segEnts)
                     {
                         space.AppendEntity(e);
                         tr.AddNewlyCreatedDBObject(e, true);
@@ -236,14 +295,16 @@ namespace HvacDuctPlugin
                         curW, curH, curBottomZ, curBottomZ,
                         insulOn ? cfg.DuctInsulThickMm : 0.0, insPosCode, 0.0, sys.ColorIndex);
 
-                    // رسم العزل الخارجي أو الصوتي الداخلي تلقائياً أثناء الرسم
+                    ObjectId insLId = ObjectId.Null, insRId = ObjectId.Null;
+                    double insOffDrw = 0.0;
                     if (insulOn && cfg.DuctInsulThickMm > 1.0)
                     {
-                        var insIds = DrawDuctInsulationOverlay(tr, space, segStart, nextPt, dir, wDrw, cfg.DuctInsulThickMm * sc, cfg.DuctInsulPosition);
+                        var insIds = DrawDuctInsulationOverlay(
+                            tr, space, segStart, nextPt, dir, wDrw, cfg.DuctInsulThickMm * sc, cfg.DuctInsulPosition,
+                            out insLId, out insRId, out insOffDrw);
                         created.AddRange(insIds);
                     }
 
-                    // كتابة التاج الأوتوماتيكي (مثال: SA 800×300 · BOD +3200)
                     if (cfg.ShowDuctTag && segStart.DistanceTo(nextPt) >= 400.0 * sc)
                     {
                         cfg.DuctElevationMm = curBottomZ + (cfg.DuctElevRef == DuctElevRef.COD ? curH * 0.5 : (cfg.DuctElevRef == DuctElevRef.TOD ? curH : 0.0));
@@ -254,13 +315,29 @@ namespace HvacDuctPlugin
                         created.Add(mt.ObjectId);
                     }
 
+                    nextPrevRef = new PrevDuctSegRef
+                    {
+                        StartPt = segStart,
+                        EndPt = nextPt,
+                        Dir = dir,
+                        WidthDrw = wDrw,
+                        LeftLineId = lLine.ObjectId,
+                        RightLineId = rLine.ObjectId,
+                        CenterLineId = cLine.ObjectId,
+                        EndJointId = j2.ObjectId,
+                        InsulLeftId = insLId,
+                        InsulRightId = insRId,
+                        InsulOffsetDrw = insOffDrw
+                    };
+
                     tr.Commit();
                 }
 
-                undoStack.Push((created, curPt, curW, curH, curBottomZ, prevDir, hasPrev));
+                undoStack.Push((created, curPt, curW, curH, curBottomZ, prevDir, hasPrev, prevRef, restoredEndForUndo));
                 curPt = nextPt;
                 prevDir = dir;
                 hasPrev = true;
+                prevRef = nextPrevRef;
             }
         }
 
@@ -372,7 +449,7 @@ namespace HvacDuctPlugin
                     if (d.LengthMm < 20.0 * sc) continue;
 
                     Vector3d dir = (d.EndPt - d.StartPt).GetNormal();
-                    DrawDuctInsulationOverlay(tr, space, d.StartPt, d.EndPt, dir, d.WidthMm * sc, cfg.DuctInsulThickMm * sc, cfg.DuctInsulPosition);
+                    DrawDuctInsulationOverlay(tr, space, d.StartPt, d.EndPt, dir, d.WidthMm * sc, cfg.DuctInsulThickMm * sc, cfg.DuctInsulPosition, out _, out _, out _);
 
                     Entity ent = tr.GetObject(d.EntityId, OpenMode.ForWrite) as Entity;
                     if (ent != null)
@@ -391,7 +468,7 @@ namespace HvacDuctPlugin
         }
 
         // =====================================================================
-        // 4. رسم المواسير والسباكة + محرك الميول الحي (MEPFLOW_DRAW_PIPE)
+        // 4. رسم المواسير والسباكة بكيعان مقوسة حقيقية ومسالبي أقطار ومحرك الميول الحي (MEPFLOW_DRAW_PIPE)
         // =====================================================================
         [CommandMethod("MEPFLOW_DRAW_PIPE")]
         public void DrawMepFlowPipe()
@@ -420,11 +497,30 @@ namespace HvacDuctPlugin
             }
 
             string slopeInfo = isSloped ? $"SLOPE {cfg.DrainageSlopePct:0.##}% | Start IL={curElevMm / 1000.0:0.00}m" : $"{activeRef} {(curElevMm >= 0 ? "+" : "")}{curElevMm:0}";
-            PromptPointResult p0 = ed.GetPoint($"\n[MEP FLOW Pipe: {sys.Name} Ø{curDn:0} | {slopeInfo}] Pick start point: ");
-            if (p0.Status != PromptStatus.OK) return;
+            var p0Opts = new PromptPointOptions($"\n[MEP FLOW Pipe: {sys.Name} Ø{curDn:0} | {slopeInfo}] Pick start point or [Takeoff]: ");
+            p0Opts.Keywords.Add("Takeoff");
+            PromptPointResult p0 = ed.GetPoint(p0Opts);
 
-            Point3d curPt = new Point3d(p0.Value.X, p0.Value.Y, 0.0);
-            var undoStack = new Stack<(List<ObjectId> Ids, Point3d PrevPt, double PrevDn, double PrevElev)>();
+            Point3d curPt;
+            if (p0.Status == PromptStatus.Keyword && p0.StringResult == "Takeoff")
+            {
+                if (!TryPickMainPipeTakeoffPoint(db, ed, out curPt, out double mainElevMm))
+                    return;
+                if (!isSloped) curElevMm = mainElevMm;
+            }
+            else if (p0.Status == PromptStatus.OK)
+            {
+                curPt = new Point3d(p0.Value.X, p0.Value.Y, 0.0);
+            }
+            else
+            {
+                return;
+            }
+
+            Vector3d prevDir = Vector3d.XAxis;
+            bool hasPrev = false;
+            PrevPipeSegRef prevPipe = null;
+            var undoStack = new Stack<(List<ObjectId> Ids, Point3d PrevPt, double PrevDn, double PrevElev, Vector3d PrevDir, bool HadPrev, PrevPipeSegRef PrevPipe, Point3d? RestoredEndPt)>();
 
             while (true)
             {
@@ -447,9 +543,21 @@ namespace HvacDuctPlugin
                     string kw = ppr.StringResult;
                     if (kw == "Size")
                     {
+                        double oldDn = curDn;
+                        double oldOd = curOd;
                         curDn = DuctRoutingCommand.PromptDoubleValue(ed, "\nEnter new pipe nominal diameter DN (mm)", curDn, true);
                         cfg.PipeNominalMm = curDn;
                         curOd = cfg.GetActivePipeOuterDiaMm();
+
+                        if (hasPrev && Math.Abs(oldOd - curOd) > 1.0)
+                        {
+                            var redIds = DrawScaledPipeReducer(
+                                db, curPt, prevDir, oldOd, curOd, ToPipeBottomZ(curElevMm, activeRef, curOd),
+                                sys, cfg.PipeDoubleLine, sc, out Point3d redEndPt);
+                            undoStack.Push((redIds, curPt, oldDn, curElevMm, prevDir, true, prevPipe, null));
+                            curPt = redEndPt;
+                            prevPipe = null;
+                        }
                         continue;
                     }
                     if (kw == "GoUp" || kw == "GoDown")
@@ -459,20 +567,31 @@ namespace HvacDuctPlugin
                         double oldEl = curElevMm;
                         curElevMm = up ? (curElevMm + dz) : (curElevMm - dz);
                         var rIds = DrawPipeRiserNode(db, curPt, curOd, oldEl, curElevMm, up, sys, sc);
-                        undoStack.Push((rIds, curPt, curDn, oldEl));
+                        undoStack.Push((rIds, curPt, curDn, oldEl, prevDir, hasPrev, prevPipe, null));
+                        prevPipe = null;
                         continue;
                     }
-                    if (kw == "EndCap") break;
+                    if (kw == "EndCap")
+                    {
+                        if (hasPrev)
+                            DrawPipeEndCap(db, curPt, prevDir, curOd * sc, sys, cfg.PipeDoubleLine, sc);
+                        break;
+                    }
                     if (kw == "Undo")
                     {
                         if (undoStack.Count > 0)
                         {
                             var last = undoStack.Pop();
                             EraseIds(db, last.Ids);
+                            if (last.RestoredEndPt.HasValue && last.PrevPipe != null)
+                                RestoreTrimmedPipeSegment(db, last.PrevPipe, last.RestoredEndPt.Value);
                             curPt = last.PrevPt;
                             curDn = last.PrevDn;
                             curOd = PipeCatalog.GetOuterDiameter(cfg.ResolvePipeMaterialEnum(), curDn);
                             curElevMm = last.PrevElev;
+                            prevDir = last.PrevDir;
+                            hasPrev = last.HadPrev;
+                            prevPipe = last.PrevPipe;
                         }
                         continue;
                     }
@@ -483,6 +602,7 @@ namespace HvacDuctPlugin
                 double lenDrw = curPt.DistanceTo(nextPt);
                 if (lenDrw < 20.0 * sc) continue;
 
+                Vector3d dir = (nextPt - curPt).GetNormal();
                 double lenM = (lenDrw * cfg.DrawingToMm) / 1000.0;
                 double deltaZMm = isSloped ? (lenM * cfg.DrainageSlopePct * 10.0) * (cfg.StartAtHighEnd ? -1.0 : 1.0) : 0.0;
                 double endElevMm = curElevMm + deltaZMm;
@@ -490,13 +610,18 @@ namespace HvacDuctPlugin
                 double startBottomZ = ToPipeBottomZ(curElevMm, activeRef, curOd);
                 double endBottomZ = ToPipeBottomZ(endElevMm, activeRef, curOd);
 
-                var segIds = DrawSingleMepFlowPipeSegment(
-                    db, curPt, nextPt, curDn, curOd, startBottomZ, endBottomZ,
-                    curElevMm, endElevMm, activeRef, isSloped, sys, cfg, sc);
+                var segIds = DrawMepFlowPipeStepWithElbow(
+                    db, curPt, nextPt, prevDir, hasPrev, prevPipe,
+                    curDn, curOd, startBottomZ, endBottomZ,
+                    curElevMm, endElevMm, activeRef, isSloped, sys, cfg, sc,
+                    out PrevPipeSegRef newPrevPipe, out Point3d? restoredPipeEnd);
 
-                undoStack.Push((segIds, curPt, curDn, curElevMm));
+                undoStack.Push((segIds, curPt, curDn, curElevMm, prevDir, hasPrev, prevPipe, restoredPipeEnd));
                 curPt = nextPt;
                 curElevMm = endElevMm;
+                prevDir = dir;
+                hasPrev = true;
+                prevPipe = newPrevPipe;
             }
         }
 
@@ -534,7 +659,6 @@ namespace HvacDuctPlugin
                         pipes.Add(pd);
                 }
 
-                // ترتيب المواسير تدريجياً من نقطة البداية المختارة
                 pipes = pipes.OrderBy(p => Math.Min(p.StartPt.DistanceTo(refPt), p.EndPt.DistanceTo(refPt))).ToList();
                 double curIlMm = cfg.StartInvertLevelMm;
                 double dirSign = cfg.StartAtHighEnd ? -1.0 : 1.0;
@@ -670,7 +794,6 @@ namespace HvacDuctPlugin
                         tr, db, armLn, "PIPE", "Fire Fighting (Armover)", "PIPE", "Black Steel", $"DN{dlg.DropDnMm:0}",
                         dropOd, dropOd, armZ - dropOd * 0.5, armZ - dropOd * 0.5, 0.0, "NONE", 0.0, 1);
 
-                    // تخزين بيانات النزول العمودي للرشاش (Drop to Ceiling) في الـ Block لتظهر بوضوح في الـ 3D View!
                     MepFlowXDataHelper.AttachBimData(
                         tr, db, spRef, "ARMOVER", "Fire Fighting (Drop)", "PIPE", "Black Steel", $"DN{dlg.DropDnMm:0}",
                         dropOd, Math.Max(100.0, armZ - dlg.CeilingElevMm), dlg.CeilingElevMm, armZ, 0.0, "NONE", 0.0, 1);
@@ -689,7 +812,7 @@ namespace HvacDuctPlugin
         }
 
         // =====================================================================
-        // 8. التحديد الذكي: Select Similar & Select Network (تحديد الشبكة بالكامل!)
+        // 8. التحديد الذكي: Select Similar & Select Network
         // =====================================================================
         [CommandMethod("MEPFLOW_SELECT_SIMILAR")]
         public void SelectSimilarMepEntities()
@@ -775,7 +898,6 @@ namespace HvacDuctPlugin
 
             if (!seedOk) return;
 
-            // بحث بالعرض (BFS) لتجميع كل العناصر الملامسة والمتصلة بالشبكة (صاج + كيعان + مساليب + ديفيوزرات + نصوص)
             var visited = new HashSet<ObjectId> { per.ObjectId };
             var queue = new Queue<Extents3d>();
             queue.Enqueue(seedBox);
@@ -873,7 +995,7 @@ namespace HvacDuctPlugin
         }
 
         // =====================================================================
-        // 10. وضع البلوكات الذكي من مكتبة اللوحة (Free أو Place on Duct/Pipe)
+        // 10. وضع البلوكات الذكي من مكتبة اللوحة (يشمل كافة Valves, Cleanout, Drain Acc., Water Acc., HVAC, Fire)
         // =====================================================================
         [CommandMethod("MEPFLOW_PLACE_BLOCK_FREE")]
         public void PlacePaletteBlockFree() => ExecutePaletteBlockPlacement(snapToHost: false);
@@ -945,6 +1067,13 @@ namespace HvacDuctPlugin
                     layer = TerminalsAndEquipBuilder.GrilleLayer;
                     col = code == "RCD" ? (short)3 : (code == "ECD" ? (short)2 : (short)5);
                 }
+                else if (code == "SAG" || code == "RAG" || code == "EAG" || code == "SMG")
+                {
+                    SideGrilleType gt = code == "RAG" ? SideGrilleType.RAG : (code == "EAG" ? SideGrilleType.EAG : (code == "SMG" ? SideGrilleType.SMG : SideGrilleType.SAG));
+                    builder = () => TerminalsAndEquipBuilder.BuildSideGrilleLocal(gt, cfg.SelectedBlockSizeMm, false);
+                    layer = TerminalsAndEquipBuilder.GrilleLayer;
+                    col = 5;
+                }
                 else if (code == "VCD" || code == "FD" || code == "FSD")
                 {
                     DamperType dmp = code == "FD" ? DamperType.FD : (code == "FSD" ? DamperType.FSD : DamperType.VCD);
@@ -953,27 +1082,75 @@ namespace HvacDuctPlugin
                     col = code == "VCD" ? (short)3 : (short)1;
                     boxW = cfg.DuctWidthMm;
                 }
-                else if (code == "GV" || code == "BFV" || code == "NRV" || code == "PRV" || code == "STR")
+                else if (code == "AHU" || code == "FCU" || code == "FAHU")
                 {
-                    PipeValveType vt = code == "BFV" ? PipeValveType.BFV : (code == "NRV" ? PipeValveType.CV : (code == "PRV" ? PipeValveType.PRV : (code == "STR" ? PipeValveType.STR : PipeValveType.GV)));
+                    AirUnitType ut = code == "FCU" ? AirUnitType.FCU : (code == "FAHU" ? AirUnitType.FAHU : AirUnitType.AHU);
+                    double len = code == "FCU" ? 1100.0 : 2200.0;
+                    double wid = code == "FCU" ? 700.0 : 1400.0;
+                    builder = () => TerminalsAndEquipBuilder.BuildAirUnitLocal(ut, len, wid, false);
+                    layer = TerminalsAndEquipBuilder.HvacEquipLayer;
+                    col = 5;
+                    boxW = wid;
+                }
+                else if (code == "SEF" || code == "JET")
+                {
+                    SmokeFanType ft = code == "JET" ? SmokeFanType.JET : SmokeFanType.SEF;
+                    builder = () => TerminalsAndEquipBuilder.BuildSmokeFanLocal(ft, 1200.0, 900.0, false);
+                    layer = TerminalsAndEquipBuilder.SmokeEquipLayer;
+                    col = 1;
+                    boxW = 900.0;
+                }
+                else if (code == "GV" || code == "BFV" || code == "BV" || code == "CV" || code == "NRV" || code == "PRV" || code == "STR" || code == "CO_VALVE" || code == "FLG")
+                {
+                    PipeValveType vt = code == "BFV" ? PipeValveType.BFV
+                        : (code == "BV" ? PipeValveType.BV
+                        : ((code == "CV" || code == "NRV") ? PipeValveType.CV
+                        : (code == "PRV" ? PipeValveType.PRV
+                        : (code == "STR" ? PipeValveType.STR
+                        : (code == "CO_VALVE" ? PipeValveType.CO
+                        : (code == "FLG" ? PipeValveType.FLG : PipeValveType.GV))))));
                     double od = cfg.GetActivePipeOuterDiaMm();
                     builder = () => PipeAccessoriesBuilder.BuildValveLocal(vt, od, false);
                     layer = PipeAccessoriesBuilder.ValveLayer;
-                    col = 1;
+                    col = code == "CO_VALVE" ? (short)6 : (short)1;
                     boxW = od * 2.5;
                     boxH = od * 2.0;
                 }
-                else if (code == "FD_TRAP" || code == "CO" || code == "MH")
+                else if (code == "RISER_UP" || code == "RISER_DN")
                 {
-                    DrainAccType da = code == "CO" ? DrainAccType.CO : (code == "MH" ? DrainAccType.MH : DrainAccType.FD);
+                    PipeRiserType rt = code == "RISER_DN" ? PipeRiserType.DN : PipeRiserType.UP;
+                    double od = cfg.GetActivePipeOuterDiaMm();
+                    builder = () => PipeAccessoriesBuilder.BuildRiserLocal(rt, od, false);
+                    layer = PipeAccessoriesBuilder.ValveLayer;
+                    col = 4;
+                    boxW = od * 2.0;
+                }
+                else if (code == "FD_TRAP" || code == "FT" || code == "CO" || code == "MH" || code == "GT" || code == "SUMP")
+                {
+                    DrainAccType da = code == "FT" ? DrainAccType.FT
+                        : (code == "CO" ? DrainAccType.CO
+                        : (code == "MH" ? DrainAccType.MH
+                        : (code == "GT" ? DrainAccType.GT
+                        : (code == "SUMP" ? DrainAccType.SUMP : DrainAccType.FD))));
                     builder = () => PipeAccessoriesBuilder.BuildDrainAccLocal(da, false);
                     layer = PipeAccessoriesBuilder.DrainAccLayer;
                     col = 6;
-                    boxW = 300.0;
+                    boxW = code == "MH" || code == "SUMP" ? 600.0 : 300.0;
                 }
-                else if (code == "FHC" || code == "ZCV")
+                else if (code == "WM" || code == "WH" || code == "BP" || code == "WT" || code == "FIX")
                 {
-                    FireEquipType fe = code == "ZCV" ? FireEquipType.ZCV : FireEquipType.FHC;
+                    WaterAccType wa = code == "WH" ? WaterAccType.WH
+                        : (code == "BP" ? WaterAccType.BP
+                        : (code == "WT" ? WaterAccType.WT
+                        : (code == "FIX" ? WaterAccType.FIX : WaterAccType.WM)));
+                    builder = () => PipeAccessoriesBuilder.BuildWaterAccLocal(wa, false);
+                    layer = PipeAccessoriesBuilder.WaterAccLayer;
+                    col = 5;
+                    boxW = code == "WT" || code == "BP" ? 800.0 : 350.0;
+                }
+                else if (code == "FHC" || code == "ZCV" || code == "LV" || code == "FH")
+                {
+                    FireEquipType fe = code == "ZCV" ? FireEquipType.ZCV : (code == "LV" ? FireEquipType.LV : (code == "FH" ? FireEquipType.FH : FireEquipType.FHC));
                     builder = () => PipeAccessoriesBuilder.BuildFireEquipLocal(fe, false);
                     layer = PipeAccessoriesBuilder.FireEqLayer;
                     col = 1;
@@ -1022,8 +1199,367 @@ namespace HvacDuctPlugin
         }
 
         // =====================================================================
-        // دوال الرسم الهندسية المساعدة (Reducer / Elbow / Riser / Insulation / Pipe / IL)
+        // دوال قص القطع السابقة وبناء الكيعان المقوسة الحقيقية (Duct & Pipe True Curved Elbows)
         // =====================================================================
+        private static double NormalizeAngle(double angle)
+        {
+            double twoPi = Math.PI * 2.0;
+            double r = angle % twoPi;
+            return r < 0.0 ? r + twoPi : r;
+        }
+
+        private static void TrimPreviousDuctSegment(Transaction tr, PrevDuctSegRef prev, Point3d t1)
+        {
+            Vector3d prevPerp = DuctGeometryBuilder.Perp2D(prev.Dir);
+            double halfW = prev.WidthDrw * 0.5;
+
+            if (!prev.LeftLineId.IsNull && !prev.LeftLineId.IsErased && tr.GetObject(prev.LeftLineId, OpenMode.ForWrite) is AcadLine l)
+                l.EndPoint = t1 + prevPerp * halfW;
+            if (!prev.RightLineId.IsNull && !prev.RightLineId.IsErased && tr.GetObject(prev.RightLineId, OpenMode.ForWrite) is AcadLine r)
+                r.EndPoint = t1 - prevPerp * halfW;
+            if (!prev.CenterLineId.IsNull && !prev.CenterLineId.IsErased && tr.GetObject(prev.CenterLineId, OpenMode.ForWrite) is AcadLine c)
+                c.EndPoint = t1;
+            if (!prev.EndJointId.IsNull && !prev.EndJointId.IsErased && tr.GetObject(prev.EndJointId, OpenMode.ForWrite) is Entity j)
+                j.Erase();
+
+            if (!prev.InsulLeftId.IsNull && !prev.InsulLeftId.IsErased && tr.GetObject(prev.InsulLeftId, OpenMode.ForWrite) is AcadLine il)
+                il.EndPoint = t1 + prevPerp * prev.InsulOffsetDrw;
+            if (!prev.InsulRightId.IsNull && !prev.InsulRightId.IsErased && tr.GetObject(prev.InsulRightId, OpenMode.ForWrite) is AcadLine ir)
+                ir.EndPoint = t1 - prevPerp * prev.InsulOffsetDrw;
+
+            prev.EndPt = t1;
+        }
+
+        private static void RestoreTrimmedDuctSegment(Database db, PrevDuctSegRef prev, Point3d origEndPt)
+        {
+            using (Transaction tr = db.TransactionManager.StartTransaction())
+            {
+                Vector3d prevPerp = DuctGeometryBuilder.Perp2D(prev.Dir);
+                double halfW = prev.WidthDrw * 0.5;
+                if (!prev.LeftLineId.IsNull && !prev.LeftLineId.IsErased && tr.GetObject(prev.LeftLineId, OpenMode.ForWrite) is AcadLine l)
+                    l.EndPoint = origEndPt + prevPerp * halfW;
+                if (!prev.RightLineId.IsNull && !prev.RightLineId.IsErased && tr.GetObject(prev.RightLineId, OpenMode.ForWrite) is AcadLine r)
+                    r.EndPoint = origEndPt - prevPerp * halfW;
+                if (!prev.CenterLineId.IsNull && !prev.CenterLineId.IsErased && tr.GetObject(prev.CenterLineId, OpenMode.ForWrite) is AcadLine c)
+                    c.EndPoint = origEndPt;
+                if (!prev.InsulLeftId.IsNull && !prev.InsulLeftId.IsErased && tr.GetObject(prev.InsulLeftId, OpenMode.ForWrite) is AcadLine il)
+                    il.EndPoint = origEndPt + prevPerp * prev.InsulOffsetDrw;
+                if (!prev.InsulRightId.IsNull && !prev.InsulRightId.IsErased && tr.GetObject(prev.InsulRightId, OpenMode.ForWrite) is AcadLine ir)
+                    ir.EndPoint = origEndPt - prevPerp * prev.InsulOffsetDrw;
+                prev.EndPt = origEndPt;
+                tr.Commit();
+            }
+        }
+
+        private static void BuildCurvedDuctElbow(
+            List<Entity> ents, Vector3d dir1, Vector3d dir2, Point3d t1, Point3d t2,
+            double wDrw, double rc, string layer, short color,
+            double insulThickDrw, DuctInsulPos insulPos)
+        {
+            double cross = (dir1.X * dir2.Y) - (dir1.Y * dir2.X);
+            Vector3d inward = cross > 0.0
+                ? new Vector3d(-dir1.Y, dir1.X, 0.0).GetNormal()
+                : new Vector3d(dir1.Y, -dir1.X, 0.0).GetNormal();
+
+            Point3d center = t1 + inward * rc;
+            double halfW = wDrw * 0.5;
+            double rIn = Math.Max(2.0, rc - halfW);
+            double rOut = rc + halfW;
+
+            Vector3d v1 = t1 - center;
+            Vector3d v2 = t2 - center;
+            double phi1 = NormalizeAngle(Math.Atan2(v1.Y, v1.X));
+            double phi2 = NormalizeAngle(Math.Atan2(v2.Y, v2.X));
+            double startAng = cross > 0.0 ? phi1 : phi2;
+            double endAng = cross > 0.0 ? phi2 : phi1;
+
+            // أقواس الكوع المقوسة الحقيقية (الداخلي والخارجي وخط المنتصف)
+            ents.Add(new Arc(center, Vector3d.ZAxis, rIn, startAng, endAng) { Layer = layer, ColorIndex = color });
+            ents.Add(new Arc(center, Vector3d.ZAxis, rOut, startAng, endAng) { Layer = layer, ColorIndex = color });
+            ents.Add(new Arc(center, Vector3d.ZAxis, rc, startAng, endAng) { Layer = DuctGeometryBuilder.CenterLayer, ColorIndex = 8 });
+
+            // فلانشتا بداية ونهاية الكوع عند t1 و t2 بدقة تامة
+            Vector3d u1 = v1.GetNormal();
+            Vector3d u2 = v2.GetNormal();
+            ents.Add(new AcadLine(center + u1 * rIn, center + u1 * rOut) { Layer = layer, ColorIndex = color });
+            ents.Add(new AcadLine(center + u2 * rIn, center + u2 * rOut) { Layer = layer, ColorIndex = color });
+
+            // أقواس العزل حول الكوع عند تفعيل العزل
+            if (insulThickDrw > 0.5)
+            {
+                short insCol = insulPos == DuctInsulPos.Outside ? (short)30 : (short)6;
+                double rInsIn = insulPos == DuctInsulPos.Outside ? Math.Max(1.0, rIn - insulThickDrw) : rIn + insulThickDrw;
+                double rInsOut = insulPos == DuctInsulPos.Outside ? (rOut + insulThickDrw) : Math.Max(rInsIn + 1.0, rOut - insulThickDrw);
+                ents.Add(new Arc(center, Vector3d.ZAxis, rInsIn, startAng, endAng) { Layer = DuctExtraXDataHelper.InsulationLayer, ColorIndex = insCol });
+                ents.Add(new Arc(center, Vector3d.ZAxis, rInsOut, startAng, endAng) { Layer = DuctExtraXDataHelper.InsulationLayer, ColorIndex = insCol });
+            }
+        }
+
+        private static List<ObjectId> DrawMepFlowPipeStepWithElbow(
+            Database db, Point3d cornerPt, Point3d nextPt, Vector3d prevDir, bool hasPrev, PrevPipeSegRef prevPipe,
+            double dnMm, double odMm, double startBotZ, double endBotZ,
+            double startDispElev, double endDispElev, PipeElevRef eRef, bool isSloped,
+            MepSystemDef sys, MepFlowSettings cfg, double sc,
+            out PrevPipeSegRef newPrevPipe, out Point3d? restoredPipeEnd)
+        {
+            var ids = new List<ObjectId>();
+            restoredPipeEnd = null;
+            newPrevPipe = null;
+
+            Vector3d dir = (nextPt - cornerPt).GetNormal();
+            Vector3d perp = DuctGeometryBuilder.Perp2D(dir);
+            double odDrw = odMm * sc;
+            double halfOd = odDrw * 0.5;
+            double segLenDrw = cornerPt.DistanceTo(nextPt);
+
+            using (Transaction tr = db.TransactionManager.StartTransaction())
+            {
+                BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
+
+                // 1. كوع مواسير دائري حقيقي (Curved Pipe Elbow + Coupling Hubs) + قص دقيق للماسورة السابقة عند t1
+                Point3d segStart = cornerPt;
+                if (hasPrev && prevPipe != null && Math.Abs(prevPipe.OdDrw - odDrw) < 2.0 * sc)
+                {
+                    double dot = Math.Max(-1.0, Math.Min(1.0, prevDir.DotProduct(dir)));
+                    double turnAngle = Math.Acos(dot);
+                    if (turnAngle > (2.0 * Math.PI / 180.0) && turnAngle < (165.0 * Math.PI / 180.0))
+                    {
+                        double halfTan = Math.Tan(turnAngle * 0.5);
+                        double prevAvail = prevPipe.StartPt.DistanceTo(cornerPt);
+                        double maxTan = Math.Min(prevAvail, segLenDrw) - (5.0 * sc);
+
+                        double factor = cfg.PipeCategory == "Drainage" ? 2.0 : 1.5;
+                        double rc = Math.Max(odDrw * factor, 40.0 * sc);
+                        if (halfTan > 1e-5 && rc * halfTan > maxTan)
+                            rc = maxTan / halfTan;
+
+                        double minRc = Math.Max(odDrw * 0.72, 18.0 * sc);
+                        if (rc >= minRc && maxTan > 5.0 * sc)
+                        {
+                            double tanDist = rc * halfTan;
+                            Point3d t1 = cornerPt - prevDir * tanDist;
+                            Point3d t2 = cornerPt + dir * tanDist;
+
+                            restoredPipeEnd = prevPipe.EndPt;
+                            TrimPreviousPipeSegment(tr, prevPipe, t1);
+
+                            var elbEnts = new List<Entity>();
+                            BuildCurvedPipeElbow(elbEnts, prevDir, dir, t1, t2, odDrw, rc, sys.LayerName, sys.ColorIndex, cfg.PipeDoubleLine, sc);
+                            foreach (var e in elbEnts)
+                            {
+                                space.AppendEntity(e);
+                                tr.AddNewlyCreatedDBObject(e, true);
+                                ids.Add(e.ObjectId);
+                            }
+
+                            segStart = t2;
+                        }
+                    }
+                }
+
+                // 2. رسم الماسورة المستقيمة من segStart (بعد الكوع t2) إلى nextPt بدون أي تداخل عند الكوع
+                var cLine = new AcadLine(segStart, nextPt)
+                {
+                    Layer = cfg.PipeDoubleLine ? PipeCatalog.PipeCenterLayer : sys.LayerName,
+                    ColorIndex = cfg.PipeDoubleLine ? (short)8 : sys.ColorIndex
+                };
+                space.AppendEntity(cLine); tr.AddNewlyCreatedDBObject(cLine, true);
+                ids.Add(cLine.ObjectId);
+
+                AcadLine lLine = null, rLine = null;
+                if (cfg.PipeDoubleLine)
+                {
+                    lLine = new AcadLine(segStart + perp * halfOd, nextPt + perp * halfOd) { Layer = sys.LayerName, ColorIndex = sys.ColorIndex };
+                    rLine = new AcadLine(segStart - perp * halfOd, nextPt - perp * halfOd) { Layer = sys.LayerName, ColorIndex = sys.ColorIndex };
+                    space.AppendEntity(lLine); tr.AddNewlyCreatedDBObject(lLine, true); ids.Add(lLine.ObjectId);
+                    space.AppendEntity(rLine); tr.AddNewlyCreatedDBObject(rLine, true); ids.Add(rLine.ObjectId);
+                }
+
+                PipeXDataHelper.AttachPipeData(
+                    tr, db, cLine, lLine, rLine, cfg.ResolvePipeMaterialEnum(), sys.Prefix,
+                    dnMm, odMm, startBotZ + odMm * 0.5, isSloped ? cfg.DrainageSlopePct : 0.0, cfg.PipeDoubleLine, dir);
+
+                MepFlowXDataHelper.AttachBimData(
+                    tr, db, cLine, "PIPE", sys.Name, "PIPE", cfg.PipeMaterialName, $"DN{dnMm:0} {cfg.PipeSchedule}",
+                    odMm, odMm, startBotZ, endBotZ, 0.0, "NONE", isSloped ? cfg.DrainageSlopePct : 0.0, sys.ColorIndex);
+
+                if (cfg.ShowPipeTag && segStart.DistanceTo(nextPt) >= 350.0 * sc)
+                {
+                    string txt = cfg.FormatPipeTag(dnMm, startDispElev, eRef);
+                    var mt = CreateAlignedTag(segStart, nextPt, halfOd + 110.0 * sc, 85.0 * sc, txt, PipeCatalog.PipeTagLayer, sys.ColorIndex);
+                    space.AppendEntity(mt); tr.AddNewlyCreatedDBObject(mt, true);
+                    ids.Add(mt.ObjectId);
+                }
+
+                if (isSloped)
+                {
+                    var ilIds = StampInvertLevelLabels(tr, space, segStart, nextPt, startDispElev, endDispElev, cfg.DrainageSlopePct, cfg.InvertLabelStepM, odDrw, sc, sys.ColorIndex);
+                    ids.AddRange(ilIds);
+                }
+
+                newPrevPipe = new PrevPipeSegRef
+                {
+                    StartPt = segStart,
+                    EndPt = nextPt,
+                    Dir = dir,
+                    OdDrw = odDrw,
+                    CenterLineId = cLine.ObjectId,
+                    LeftLineId = lLine != null ? lLine.ObjectId : ObjectId.Null,
+                    RightLineId = rLine != null ? rLine.ObjectId : ObjectId.Null,
+                    IsDoubleLine = cfg.PipeDoubleLine
+                };
+
+                tr.Commit();
+            }
+
+            return ids;
+        }
+
+        private static void TrimPreviousPipeSegment(Transaction tr, PrevPipeSegRef prev, Point3d t1)
+        {
+            Vector3d prevPerp = DuctGeometryBuilder.Perp2D(prev.Dir);
+            double halfOd = prev.OdDrw * 0.5;
+            if (!prev.CenterLineId.IsNull && !prev.CenterLineId.IsErased && tr.GetObject(prev.CenterLineId, OpenMode.ForWrite) is AcadLine c)
+                c.EndPoint = t1;
+            if (prev.IsDoubleLine)
+            {
+                if (!prev.LeftLineId.IsNull && !prev.LeftLineId.IsErased && tr.GetObject(prev.LeftLineId, OpenMode.ForWrite) is AcadLine l)
+                    l.EndPoint = t1 + prevPerp * halfOd;
+                if (!prev.RightLineId.IsNull && !prev.RightLineId.IsErased && tr.GetObject(prev.RightLineId, OpenMode.ForWrite) is AcadLine r)
+                    r.EndPoint = t1 - prevPerp * halfOd;
+            }
+            prev.EndPt = t1;
+        }
+
+        private static void RestoreTrimmedPipeSegment(Database db, PrevPipeSegRef prev, Point3d origEndPt)
+        {
+            using (Transaction tr = db.TransactionManager.StartTransaction())
+            {
+                Vector3d prevPerp = DuctGeometryBuilder.Perp2D(prev.Dir);
+                double halfOd = prev.OdDrw * 0.5;
+                if (!prev.CenterLineId.IsNull && !prev.CenterLineId.IsErased && tr.GetObject(prev.CenterLineId, OpenMode.ForWrite) is AcadLine c)
+                    c.EndPoint = origEndPt;
+                if (prev.IsDoubleLine)
+                {
+                    if (!prev.LeftLineId.IsNull && !prev.LeftLineId.IsErased && tr.GetObject(prev.LeftLineId, OpenMode.ForWrite) is AcadLine l)
+                        l.EndPoint = origEndPt + prevPerp * halfOd;
+                    if (!prev.RightLineId.IsNull && !prev.RightLineId.IsErased && tr.GetObject(prev.RightLineId, OpenMode.ForWrite) is AcadLine r)
+                        r.EndPoint = origEndPt - prevPerp * halfOd;
+                }
+                prev.EndPt = origEndPt;
+                tr.Commit();
+            }
+        }
+
+        private static void BuildCurvedPipeElbow(
+            List<Entity> ents, Vector3d dir1, Vector3d dir2, Point3d t1, Point3d t2,
+            double odDrw, double rc, string layer, short color, bool isDoubleLine, double sc)
+        {
+            double cross = (dir1.X * dir2.Y) - (dir1.Y * dir2.X);
+            Vector3d inward = cross > 0.0
+                ? new Vector3d(-dir1.Y, dir1.X, 0.0).GetNormal()
+                : new Vector3d(dir1.Y, -dir1.X, 0.0).GetNormal();
+
+            Point3d center = t1 + inward * rc;
+            Vector3d v1 = t1 - center;
+            Vector3d v2 = t2 - center;
+            double phi1 = NormalizeAngle(Math.Atan2(v1.Y, v1.X));
+            double phi2 = NormalizeAngle(Math.Atan2(v2.Y, v2.X));
+            double startAng = cross > 0.0 ? phi1 : phi2;
+            double endAng = cross > 0.0 ? phi2 : phi1;
+
+            if (isDoubleLine)
+            {
+                double rIn = Math.Max(2.0 * sc, rc - odDrw * 0.5);
+                double rOut = rc + odDrw * 0.5;
+                ents.Add(new Arc(center, Vector3d.ZAxis, rIn, startAng, endAng) { Layer = layer, ColorIndex = color });
+                ents.Add(new Arc(center, Vector3d.ZAxis, rOut, startAng, endAng) { Layer = layer, ColorIndex = color });
+                ents.Add(new Arc(center, Vector3d.ZAxis, rc, startAng, endAng) { Layer = PipeCatalog.PipeCenterLayer, ColorIndex = 8 });
+            }
+            else
+            {
+                ents.Add(new Arc(center, Vector3d.ZAxis, rc, startAng, endAng) { Layer = layer, ColorIndex = color });
+            }
+
+            // وصلتا الكوبلنج / الكوع النظيفتان عند t1 و t2
+            AddScaledPipeHub(ents, t1, dir1, odDrw, layer, color, isDoubleLine, sc);
+            AddScaledPipeHub(ents, t2, dir2, odDrw, layer, color, isDoubleLine, sc);
+        }
+
+        private static void AddScaledPipeHub(
+            List<Entity> ents, Point3d pt, Vector3d dir, double odDrw, string layer, short color, bool isDoubleLine, double sc)
+        {
+            Vector3d perp = DuctGeometryBuilder.Perp2D(dir);
+            double halfSpan = isDoubleLine ? (odDrw * 0.58) : Math.Max(odDrw * 0.42, 18.0 * sc);
+            ents.Add(new AcadLine(pt + perp * halfSpan, pt - perp * halfSpan) { Layer = layer, ColorIndex = color });
+        }
+
+        private static List<ObjectId> DrawScaledPipeReducer(
+            Database db, Point3d startPt, Vector3d dir, double oldOdMm, double newOdMm, double botZMm,
+            MepSystemDef sys, bool isDoubleLine, double sc, out Point3d endPt)
+        {
+            var ids = new List<ObjectId>();
+            double od1 = oldOdMm * sc;
+            double od2 = newOdMm * sc;
+            double redLen = Math.Max(Math.Max(od1, od2) * 1.6, 120.0 * sc);
+            endPt = startPt + dir * redLen;
+            Vector3d perp = DuctGeometryBuilder.Perp2D(dir);
+
+            using (Transaction tr = db.TransactionManager.StartTransaction())
+            {
+                BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
+                var ents = new List<Entity>();
+                var cLine = new AcadLine(startPt, endPt)
+                {
+                    Layer = isDoubleLine ? PipeCatalog.PipeCenterLayer : sys.LayerName,
+                    ColorIndex = isDoubleLine ? (short)8 : sys.ColorIndex
+                };
+                ents.Add(cLine);
+
+                if (isDoubleLine)
+                {
+                    ents.Add(new AcadLine(startPt + perp * (od1 * 0.5), endPt + perp * (od2 * 0.5)) { Layer = sys.LayerName, ColorIndex = sys.ColorIndex });
+                    ents.Add(new AcadLine(startPt - perp * (od1 * 0.5), endPt - perp * (od2 * 0.5)) { Layer = sys.LayerName, ColorIndex = sys.ColorIndex });
+                }
+                else
+                {
+                    double hh = Math.Max(Math.Max(od1, od2) * 0.45, 22.0 * sc);
+                    ents.Add(new AcadLine(startPt + perp * hh, endPt) { Layer = sys.LayerName, ColorIndex = sys.ColorIndex });
+                    ents.Add(new AcadLine(startPt - perp * hh, endPt) { Layer = sys.LayerName, ColorIndex = sys.ColorIndex });
+                }
+
+                AddScaledPipeHub(ents, startPt, dir, od1, sys.LayerName, sys.ColorIndex, isDoubleLine, sc);
+                AddScaledPipeHub(ents, endPt, dir, od2, sys.LayerName, sys.ColorIndex, isDoubleLine, sc);
+
+                foreach (var e in ents)
+                {
+                    space.AppendEntity(e);
+                    tr.AddNewlyCreatedDBObject(e, true);
+                    ids.Add(e.ObjectId);
+                }
+
+                double avgOd = (oldOdMm + newOdMm) * 0.5;
+                MepFlowXDataHelper.AttachBimData(
+                    tr, db, cLine, "PIPE", sys.Name, "PIPE", MepFlowSettings.Current.PipeMaterialName, "REDUCER",
+                    avgOd, avgOd, botZMm, botZMm, 0.0, "NONE", 0.0, sys.ColorIndex);
+                tr.Commit();
+            }
+            return ids;
+        }
+
+        private static void DrawPipeEndCap(Database db, Point3d pt, Vector3d dir, double odDrw, MepSystemDef sys, bool isDoubleLine, double sc)
+        {
+            using (Transaction tr = db.TransactionManager.StartTransaction())
+            {
+                BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
+                var ents = new List<Entity>();
+                AddScaledPipeHub(ents, pt, dir, odDrw, sys.LayerName, sys.ColorIndex, isDoubleLine, sc);
+                AddScaledPipeHub(ents, pt + dir * (18.0 * sc), dir, odDrw * 0.85, sys.LayerName, sys.ColorIndex, isDoubleLine, sc);
+                foreach (var e in ents) { space.AppendEntity(e); tr.AddNewlyCreatedDBObject(e, true); }
+                tr.Commit();
+            }
+        }
+
         private static bool TryPickMainDuctTakeoffPoint(Database db, Editor ed, out Point3d takeoffPt, out double mainBopMm)
         {
             takeoffPt = Point3d.Origin;
@@ -1049,6 +1585,32 @@ namespace HvacDuctPlugin
             return true;
         }
 
+        private static bool TryPickMainPipeTakeoffPoint(Database db, Editor ed, out Point3d takeoffPt, out double mainElevMm)
+        {
+            takeoffPt = Point3d.Origin;
+            mainElevMm = MepFlowSettings.Current.PipeElevationMm;
+            var peo = new PromptEntityOptions("\nPick main pipe to branch / take off from: ");
+            peo.AddAllowedClass(typeof(AcadLine), true);
+            peo.AddAllowedClass(typeof(DbPolyline), true);
+            PromptEntityResult per = ed.GetEntity(peo);
+            if (per.Status != PromptStatus.OK) return false;
+
+            using (Transaction tr = db.TransactionManager.StartTransaction())
+            {
+                if (MepFlowXDataHelper.TryReadBimData(tr, db, per.ObjectId, out MepBimElementData pm))
+                {
+                    takeoffPt = ProjectPointOnSeg(per.PickedPoint, pm.StartPt, pm.EndPt);
+                    mainElevMm = pm.StartZBottomMm + pm.HeightMm * 0.5;
+                }
+                else
+                {
+                    takeoffPt = new Point3d(per.PickedPoint.X, per.PickedPoint.Y, 0.0);
+                }
+                tr.Commit();
+            }
+            return true;
+        }
+
         private static List<ObjectId> DrawVisualReducerFitting(
             Database db, Point3d startPt, Vector3d dir,
             double oldW, double oldH, double newW, double newH, double oldZ, double newZ,
@@ -1062,7 +1624,6 @@ namespace HvacDuctPlugin
             double oldHalf = (oldW * 0.5) * sc;
             double newHalf = (newW * 0.5) * sc;
 
-            // إزاحة المحور الجديد في المسقط الأفقي وفق اختيار Straight Left / Right / Concentric
             double centerShift = 0.0;
             if (align == ReducerPlanAlign.StraightLeft) centerShift = oldHalf - newHalf;
             else if (align == ReducerPlanAlign.StraightRight) centerShift = -(oldHalf - newHalf);
@@ -1141,7 +1702,6 @@ namespace HvacDuctPlugin
                     ids.Add(e.ObjectId);
                 }
 
-                // تخزين عمود الصاعد الرأسي في XData ليظهر في الـ 3D View بدقة!
                 MepFlowXDataHelper.AttachBimData(
                     tr, db, box, "RISER", sys.Name, "RECT", MepFlowSettings.Current.DuctMaterial, up ? "UP" : "DN",
                     wMm, Math.Max(100.0, Math.Abs(zTo - zFrom) + hMm),
@@ -1172,107 +1732,33 @@ namespace HvacDuctPlugin
             }
         }
 
-        private static void BuildSimpleDuctElbow(
-            List<Entity> ents, Vector3d dir1, Vector3d dir2, Point3d corner, Point3d t1, Point3d t2,
-            double wDrw, string layer, short color)
-        {
-            double hw = wDrw * 0.5;
-            Vector3d p1 = DuctGeometryBuilder.Perp2D(dir1);
-            Vector3d p2 = DuctGeometryBuilder.Perp2D(dir2);
-
-            Point3d l1 = t1 + p1 * hw, r1 = t1 - p1 * hw;
-            Point3d l2 = t2 + p2 * hw, r2 = t2 - p2 * hw;
-
-            ents.Add(new AcadLine(l1, l2) { Layer = layer, ColorIndex = color });
-            ents.Add(new AcadLine(r1, r2) { Layer = layer, ColorIndex = color });
-            ents.Add(new AcadLine(l1, r1) { Layer = layer, ColorIndex = color });
-            ents.Add(new AcadLine(l2, r2) { Layer = layer, ColorIndex = color });
-            ents.Add(new AcadLine(t1, corner) { Layer = DuctGeometryBuilder.CenterLayer, ColorIndex = 8 });
-            ents.Add(new AcadLine(corner, t2) { Layer = DuctGeometryBuilder.CenterLayer, ColorIndex = 8 });
-        }
-
         private static List<ObjectId> DrawDuctInsulationOverlay(
             Transaction tr, BlockTableRecord space, Point3d a, Point3d b, Vector3d dir,
-            double wDrw, double thDrw, DuctInsulPos pos)
+            double wDrw, double thDrw, DuctInsulPos pos,
+            out ObjectId leftId, out ObjectId rightId, out double offDrw)
         {
             var ids = new List<ObjectId>();
             Vector3d perp = DuctGeometryBuilder.Perp2D(dir);
             double halfW = wDrw * 0.5;
-            double off = pos == DuctInsulPos.Outside ? (halfW + thDrw) : Math.Max(halfW * 0.35, halfW - thDrw);
-            short col = pos == DuctInsulPos.Outside ? (short)30 : (short)6; // برتقالي للخارجي، ماجنتا للصوتي الداخلي
+            offDrw = pos == DuctInsulPos.Outside ? (halfW + thDrw) : Math.Max(halfW * 0.35, halfW - thDrw);
+            short col = pos == DuctInsulPos.Outside ? (short)30 : (short)6;
 
-            var l1 = new AcadLine(a + perp * off, b + perp * off) { Layer = DuctExtraXDataHelper.InsulationLayer, ColorIndex = col };
-            var l2 = new AcadLine(a - perp * off, b - perp * off) { Layer = DuctExtraXDataHelper.InsulationLayer, ColorIndex = col };
+            var l1 = new AcadLine(a + perp * offDrw, b + perp * offDrw) { Layer = DuctExtraXDataHelper.InsulationLayer, ColorIndex = col };
+            var l2 = new AcadLine(a - perp * offDrw, b - perp * offDrw) { Layer = DuctExtraXDataHelper.InsulationLayer, ColorIndex = col };
             space.AppendEntity(l1); tr.AddNewlyCreatedDBObject(l1, true); ids.Add(l1.ObjectId);
             space.AppendEntity(l2); tr.AddNewlyCreatedDBObject(l2, true); ids.Add(l2.ObjectId);
+            leftId = l1.ObjectId;
+            rightId = l2.ObjectId;
 
-            // خطوط مائلة خفيفة لتوضيح سمك العزل
             double len = a.DistanceTo(b);
             double step = Math.Max(thDrw * 3.5, 180.0 * MepFlowSettings.Current.MmToDrawing);
             for (double d = step * 0.5; d < len - step * 0.3; d += step)
             {
                 Point3d p = a + dir * d;
-                var tk1 = new AcadLine(p + perp * halfW, p + perp * off + dir * (thDrw * 0.7)) { Layer = DuctExtraXDataHelper.InsulationLayer, ColorIndex = col };
-                var tk2 = new AcadLine(p - perp * halfW, p - perp * off + dir * (thDrw * 0.7)) { Layer = DuctExtraXDataHelper.InsulationLayer, ColorIndex = col };
+                var tk1 = new AcadLine(p + perp * halfW, p + perp * offDrw + dir * (thDrw * 0.7)) { Layer = DuctExtraXDataHelper.InsulationLayer, ColorIndex = col };
+                var tk2 = new AcadLine(p - perp * halfW, p - perp * offDrw + dir * (thDrw * 0.7)) { Layer = DuctExtraXDataHelper.InsulationLayer, ColorIndex = col };
                 space.AppendEntity(tk1); tr.AddNewlyCreatedDBObject(tk1, true); ids.Add(tk1.ObjectId);
                 space.AppendEntity(tk2); tr.AddNewlyCreatedDBObject(tk2, true); ids.Add(tk2.ObjectId);
-            }
-            return ids;
-        }
-
-        private static List<ObjectId> DrawSingleMepFlowPipeSegment(
-            Database db, Point3d a, Point3d b, double dnMm, double odMm,
-            double startBotZ, double endBotZ, double startDispElev, double endDispElev,
-            PipeElevRef eRef, bool isSloped, MepSystemDef sys, MepFlowSettings cfg, double sc)
-        {
-            var ids = new List<ObjectId>();
-            Vector3d dir = (b - a).GetNormal();
-            Vector3d perp = DuctGeometryBuilder.Perp2D(dir);
-            double halfOd = (odMm * 0.5) * sc;
-
-            using (Transaction tr = db.TransactionManager.StartTransaction())
-            {
-                BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
-                var cLine = new AcadLine(a, b)
-                {
-                    Layer = cfg.PipeDoubleLine ? PipeCatalog.PipeCenterLayer : sys.LayerName,
-                    ColorIndex = cfg.PipeDoubleLine ? (short)8 : sys.ColorIndex
-                };
-                space.AppendEntity(cLine); tr.AddNewlyCreatedDBObject(cLine, true);
-                ids.Add(cLine.ObjectId);
-
-                AcadLine lLine = null, rLine = null;
-                if (cfg.PipeDoubleLine)
-                {
-                    lLine = new AcadLine(a + perp * halfOd, b + perp * halfOd) { Layer = sys.LayerName, ColorIndex = sys.ColorIndex };
-                    rLine = new AcadLine(a - perp * halfOd, b - perp * halfOd) { Layer = sys.LayerName, ColorIndex = sys.ColorIndex };
-                    space.AppendEntity(lLine); tr.AddNewlyCreatedDBObject(lLine, true); ids.Add(lLine.ObjectId);
-                    space.AppendEntity(rLine); tr.AddNewlyCreatedDBObject(rLine, true); ids.Add(rLine.ObjectId);
-                }
-
-                PipeXDataHelper.AttachPipeData(
-                    tr, db, cLine, lLine, rLine, cfg.ResolvePipeMaterialEnum(), sys.Prefix,
-                    dnMm, odMm, startBotZ + odMm * 0.5, isSloped ? cfg.DrainageSlopePct : 0.0, cfg.PipeDoubleLine, dir);
-
-                MepFlowXDataHelper.AttachBimData(
-                    tr, db, cLine, "PIPE", sys.Name, "PIPE", cfg.PipeMaterialName, $"DN{dnMm:0} {cfg.PipeSchedule}",
-                    odMm, odMm, startBotZ, endBotZ, 0.0, "NONE", isSloped ? cfg.DrainageSlopePct : 0.0, sys.ColorIndex);
-
-                if (cfg.ShowPipeTag && a.DistanceTo(b) >= 350.0 * sc)
-                {
-                    string txt = cfg.FormatPipeTag(dnMm, startDispElev, eRef);
-                    var mt = CreateAlignedTag(a, b, halfOd + 110.0 * sc, 85.0 * sc, txt, PipeCatalog.PipeTagLayer, sys.ColorIndex);
-                    space.AppendEntity(mt); tr.AddNewlyCreatedDBObject(mt, true);
-                    ids.Add(mt.ObjectId);
-                }
-
-                if (isSloped)
-                {
-                    var ilIds = StampInvertLevelLabels(tr, space, a, b, startDispElev, endDispElev, cfg.DrainageSlopePct, cfg.InvertLabelStepM, odMm * sc, sc, sys.ColorIndex);
-                    ids.AddRange(ilIds);
-                }
-
-                tr.Commit();
             }
             return ids;
         }

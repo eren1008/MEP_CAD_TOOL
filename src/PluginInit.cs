@@ -179,37 +179,6 @@ namespace HvacDuctPlugin
             ductPanel.Items.Add(CreateRibbonButton("Duct\nInsulation", "ADD_DUCT_INSULATION "));
             ductPanel.Items.Add(CreateRibbonButton("Branch\n(Shoe/Tap)", "DRAW_DUCT_BRANCH "));
 
-            var ductAccPanel = new RibbonPanelSource { Title = "Duct Acc." };
-            tab.Panels.Add(new RibbonPanel { Source = ductAccPanel });
-            ductAccPanel.Items.Add(CreateRibbonButton("Volume\nDamper", "INSERT_VCD "));
-            ductAccPanel.Items.Add(CreateRibbonButton("Fire\nDamper", "INSERT_FD "));
-            ductAccPanel.Items.Add(CreateRibbonButton("Fire/Smoke\nDamper", "INSERT_FSD "));
-
-            var termPanel = new RibbonPanelSource { Title = "Air Terminals" };
-            tab.Panels.Add(new RibbonPanel { Source = termPanel });
-            termPanel.Items.Add(CreateRibbonButton("Side\nGrille", "INSERT_SIDE_GRILLE "));
-            termPanel.Items.Add(CreateRibbonButton("Ceiling\nDiffuser", "INSERT_CEILING_DIFF "));
-
-            var hvacEqPanel = new RibbonPanelSource { Title = "HVAC Equip." };
-            tab.Panels.Add(new RibbonPanel { Source = hvacEqPanel });
-            hvacEqPanel.Items.Add(CreateRibbonButton("Smoke Fan\n(SEF/Jet)", "INSERT_SEF "));
-            hvacEqPanel.Items.Add(CreateRibbonButton("AHU /\nFCU", "INSERT_AHU "));
-
-            var pipePanel = new RibbonPanelSource { Title = "MEP Piping" };
-            tab.Panels.Add(new RibbonPanel { Source = pipePanel });
-            pipePanel.Items.Add(CreateRibbonButton("Steel /\nCHW Pipe", "DRAW_PIPE_STEEL "));
-            pipePanel.Items.Add(CreateRibbonButton("PVC\nDrainage", "DRAW_PIPE_PVC "));
-            pipePanel.Items.Add(CreateRibbonButton("PPR\nWater", "DRAW_PIPE_PPR "));
-            pipePanel.Items.Add(CreateRibbonButton("HDPE\nPipe", "DRAW_PIPE_HDPE "));
-            pipePanel.Items.Add(CreateRibbonButton("Pipe Branch\n(Tee/Wye)", "DRAW_PIPE_BRANCH "));
-
-            var valvePanel = new RibbonPanelSource { Title = "Valves & Drain" };
-            tab.Panels.Add(new RibbonPanel { Source = valvePanel });
-            valvePanel.Items.Add(CreateRibbonButton("Valves &\nCleanout", "INSERT_PIPE_VALVE "));
-            valvePanel.Items.Add(CreateRibbonButton("Pipe Riser\n(Up/Down)", "INSERT_PIPE_RISER "));
-            valvePanel.Items.Add(CreateRibbonButton("Drain Acc.\n(FD/MH/CO)", "INSERT_DRAIN_ACC "));
-            valvePanel.Items.Add(CreateRibbonButton("Water Acc.\n(Pump/WM)", "INSERT_WATER_ACC "));
-
             var aboutPanel = new RibbonPanelSource { Title = "About & License" };
             tab.Panels.Add(new RibbonPanel { Source = aboutPanel });
             aboutPanel.Items.Add(CreateRibbonButton("Account\n& License", "MEP_LICENSE_LOGIN "));
