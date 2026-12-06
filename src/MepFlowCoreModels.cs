@@ -291,9 +291,20 @@ namespace HvacDuctPlugin
         public double SlopePct { get; set; }
         public Point3d StartPt { get; set; }
         public Point3d EndPt { get; set; }
+        public bool IsArc { get; set; }
+        public Point3d ArcCenter { get; set; }
+        public double ArcRadius { get; set; }
+        public double ArcStartAngle { get; set; }
+        public double ArcEndAngle { get; set; }
         public short ColorIndex { get; set; }
         public string LayerName { get; set; }
-        public double LengthMm => StartPt.DistanceTo(EndPt);
+        public double LengthMm => IsArc ? ComputeArcLen() : StartPt.DistanceTo(EndPt);
+        private double ComputeArcLen()
+        {
+            double sw = ArcEndAngle - ArcStartAngle;
+            while (sw <= 0.0) sw += Math.PI * 2.0;
+            return ArcRadius * sw;
+        }
         public double MinZMm => Math.Min(StartZBottomMm, EndZBottomMm);
         public double MaxZMm => Math.Max(StartZBottomMm, EndZBottomMm) + HeightMm;
     }
@@ -380,7 +391,22 @@ namespace HvacDuctPlugin
                     if (v.Length >= 14)
                     {
                         Point3d p1 = Point3d.Origin, p2 = Point3d.Origin;
+                        bool isArc = false;
+                        Point3d arcCenter = Point3d.Origin;
+                        double arcRad = 0.0, arcSa = 0.0, arcEa = 0.0;
+
                         if (ent is AcadLine ln) { p1 = ln.StartPoint; p2 = ln.EndPoint; }
+                        else if (ent is Arc arc)
+                        {
+                            isArc = true;
+                            p1 = arc.StartPoint;
+                            p2 = arc.EndPoint;
+                            arcCenter = arc.Center;
+                            arcRad = arc.Radius;
+                            arcSa = arc.StartAngle;
+                            arcEa = arc.EndAngle;
+                        }
+                        else if (ent is Circle cir) { p1 = cir.Center; p2 = cir.Center; }
                         else if (ent is DbPolyline pl && pl.NumberOfVertices >= 2) { p1 = pl.StartPoint; p2 = pl.EndPoint; }
                         else if (ent is BlockReference br) { p1 = br.Position; p2 = br.Position; }
                         else return false;
@@ -403,6 +429,11 @@ namespace HvacDuctPlugin
                             ColorIndex = Convert.ToInt16(v[13].Value),
                             StartPt = p1,
                             EndPt = p2,
+                            IsArc = isArc,
+                            ArcCenter = arcCenter,
+                            ArcRadius = arcRad,
+                            ArcStartAngle = arcSa,
+                            ArcEndAngle = arcEa,
                             LayerName = ent.Layer ?? "0"
                         };
                         return true;

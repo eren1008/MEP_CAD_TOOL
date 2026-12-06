@@ -244,17 +244,27 @@ namespace HvacDuctPlugin
                                 restoredEndForUndo = prevRef.EndPt;
                                 TrimPreviousDuctSegment(tr, prevRef, t1);
 
-                                // بناء أقواس الكوع الحقيقية (الداخلي + الخارجي + المحور + فلانشتا t1 و t2 + أقواس العزل)
+                                // بناء أقواس الكوع الحقيقية + إرفاق بيانات الـ BIM على قوس المحور ليظهر الكوع في 3D View
                                 var elbEnts = new List<Entity>();
                                 BuildCurvedDuctElbow(
                                     elbEnts, prevDir, dir, t1, t2, wDrw, rc, sys.LayerName, sys.ColorIndex,
-                                    insulOn ? cfg.DuctInsulThickMm * sc : 0.0, cfg.DuctInsulPosition);
+                                    insulOn ? cfg.DuctInsulThickMm * sc : 0.0, cfg.DuctInsulPosition, out Arc elbowCenterArc);
 
                                 foreach (var e in elbEnts)
                                 {
                                     space.AppendEntity(e);
                                     tr.AddNewlyCreatedDBObject(e, true);
                                     created.Add(e.ObjectId);
+                                }
+                                if (elbowCenterArc != null)
+                                {
+                                    var smE = SmacnaGaugeCalculator.Calculate(curW, curH, cfg.DuctShape, cfg.DuctPressureClass, cfg.DuctMaterial);
+                                    string scode = cfg.DuctShape == MepDuctShape.Round ? "ROUND" : (cfg.DuctShape == MepDuctShape.Oval ? "OVAL" : "RECT");
+                                    MepFlowXDataHelper.AttachBimData(
+                                        tr, db, elbowCenterArc, "DUCT_ELBOW", sys.Name, scode, cfg.DuctMaterial, $"GA{smE.GaugeNumber}",
+                                        curW, curH, curBottomZ, curBottomZ,
+                                        insulOn ? cfg.DuctInsulThickMm : 0.0, insulOn ? (cfg.DuctInsulPosition == DuctInsulPos.Outside ? "OUTSIDE" : "INSIDE") : "NONE",
+                                        0.0, sys.ColorIndex);
                                 }
 
                                 segStart = t2;
@@ -1254,7 +1264,7 @@ namespace HvacDuctPlugin
         private static void BuildCurvedDuctElbow(
             List<Entity> ents, Vector3d dir1, Vector3d dir2, Point3d t1, Point3d t2,
             double wDrw, double rc, string layer, short color,
-            double insulThickDrw, DuctInsulPos insulPos)
+            double insulThickDrw, DuctInsulPos insulPos, out Arc centerArc)
         {
             double cross = (dir1.X * dir2.Y) - (dir1.Y * dir2.X);
             Vector3d inward = cross > 0.0
@@ -1276,7 +1286,8 @@ namespace HvacDuctPlugin
             // أقواس الكوع المقوسة الحقيقية (الداخلي والخارجي وخط المنتصف)
             ents.Add(new Arc(center, Vector3d.ZAxis, rIn, startAng, endAng) { Layer = layer, ColorIndex = color });
             ents.Add(new Arc(center, Vector3d.ZAxis, rOut, startAng, endAng) { Layer = layer, ColorIndex = color });
-            ents.Add(new Arc(center, Vector3d.ZAxis, rc, startAng, endAng) { Layer = DuctGeometryBuilder.CenterLayer, ColorIndex = 8 });
+            centerArc = new Arc(center, Vector3d.ZAxis, rc, startAng, endAng) { Layer = DuctGeometryBuilder.CenterLayer, ColorIndex = 8 };
+            ents.Add(centerArc);
 
             // فلانشتا بداية ونهاية الكوع عند t1 و t2 بدقة تامة
             Vector3d u1 = v1.GetNormal();
@@ -1344,12 +1355,18 @@ namespace HvacDuctPlugin
                             TrimPreviousPipeSegment(tr, prevPipe, t1);
 
                             var elbEnts = new List<Entity>();
-                            BuildCurvedPipeElbow(elbEnts, prevDir, dir, t1, t2, odDrw, rc, sys.LayerName, sys.ColorIndex, cfg.PipeDoubleLine, sc);
+                            BuildCurvedPipeElbow(elbEnts, prevDir, dir, t1, t2, odDrw, rc, sys.LayerName, sys.ColorIndex, cfg.PipeDoubleLine, sc, out Arc pipeElbArc);
                             foreach (var e in elbEnts)
                             {
                                 space.AppendEntity(e);
                                 tr.AddNewlyCreatedDBObject(e, true);
                                 ids.Add(e.ObjectId);
+                            }
+                            if (pipeElbArc != null)
+                            {
+                                MepFlowXDataHelper.AttachBimData(
+                                    tr, db, pipeElbArc, "PIPE_ELBOW", sys.Name, "PIPE", cfg.PipeMaterialName, $"DN{dnMm:0} {cfg.PipeSchedule}",
+                                    odMm, odMm, startBotZ, startBotZ, 0.0, "NONE", isSloped ? cfg.DrainageSlopePct : 0.0, sys.ColorIndex);
                             }
 
                             segStart = t2;
@@ -1453,7 +1470,7 @@ namespace HvacDuctPlugin
 
         private static void BuildCurvedPipeElbow(
             List<Entity> ents, Vector3d dir1, Vector3d dir2, Point3d t1, Point3d t2,
-            double odDrw, double rc, string layer, short color, bool isDoubleLine, double sc)
+            double odDrw, double rc, string layer, short color, bool isDoubleLine, double sc, out Arc centerArc)
         {
             double cross = (dir1.X * dir2.Y) - (dir1.Y * dir2.X);
             Vector3d inward = cross > 0.0
@@ -1474,11 +1491,13 @@ namespace HvacDuctPlugin
                 double rOut = rc + odDrw * 0.5;
                 ents.Add(new Arc(center, Vector3d.ZAxis, rIn, startAng, endAng) { Layer = layer, ColorIndex = color });
                 ents.Add(new Arc(center, Vector3d.ZAxis, rOut, startAng, endAng) { Layer = layer, ColorIndex = color });
-                ents.Add(new Arc(center, Vector3d.ZAxis, rc, startAng, endAng) { Layer = PipeCatalog.PipeCenterLayer, ColorIndex = 8 });
+                centerArc = new Arc(center, Vector3d.ZAxis, rc, startAng, endAng) { Layer = PipeCatalog.PipeCenterLayer, ColorIndex = 8 };
+                ents.Add(centerArc);
             }
             else
             {
-                ents.Add(new Arc(center, Vector3d.ZAxis, rc, startAng, endAng) { Layer = layer, ColorIndex = color });
+                centerArc = new Arc(center, Vector3d.ZAxis, rc, startAng, endAng) { Layer = layer, ColorIndex = color };
+                ents.Add(centerArc);
             }
 
             // وصلتا الكوبلنج / الكوع النظيفتان عند t1 و t2
@@ -1538,10 +1557,11 @@ namespace HvacDuctPlugin
                     ids.Add(e.ObjectId);
                 }
 
-                double avgOd = (oldOdMm + newOdMm) * 0.5;
+                double maxOd = Math.Max(oldOdMm, newOdMm);
+                string rSpec = string.Format(CultureInfo.InvariantCulture, "REDUCER:{0:0.##}:{1:0.##}", oldOdMm, newOdMm);
                 MepFlowXDataHelper.AttachBimData(
-                    tr, db, cLine, "PIPE", sys.Name, "PIPE", MepFlowSettings.Current.PipeMaterialName, "REDUCER",
-                    avgOd, avgOd, botZMm, botZMm, 0.0, "NONE", 0.0, sys.ColorIndex);
+                    tr, db, cLine, "PIPE_REDUCER", sys.Name, "PIPE", MepFlowSettings.Current.PipeMaterialName, rSpec,
+                    maxOd, maxOd, botZMm, botZMm, 0.0, "NONE", 0.0, sys.ColorIndex);
                 tr.Commit();
             }
             return ids;
@@ -1652,9 +1672,11 @@ namespace HvacDuctPlugin
                     ids.Add(e.ObjectId);
                 }
 
+                string dShape = MepFlowSettings.Current.DuctShape == MepDuctShape.Round ? "ROUND" : "RECT";
+                string dSpec = string.Format(CultureInfo.InvariantCulture, "REDUCER:{0:0.##}:{1:0.##}:{2:0.##}:{3:0.##}:{4}", oldW, oldH, newW, newH, (int)align);
                 MepFlowXDataHelper.AttachBimData(
-                    tr, db, ents[4], "DUCT", sys.Name, "RECT", MepFlowSettings.Current.DuctMaterial, "REDUCER",
-                    (oldW + newW) * 0.5, (oldH + newH) * 0.5, oldZ, newZ, 0.0, "NONE", 0.0, sys.ColorIndex);
+                    tr, db, ents[4], "DUCT_REDUCER", sys.Name, dShape, MepFlowSettings.Current.DuctMaterial, dSpec,
+                    Math.Max(oldW, newW), Math.Max(oldH, newH), oldZ, newZ, 0.0, "NONE", 0.0, sys.ColorIndex);
                 tr.Commit();
             }
             return ids;

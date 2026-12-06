@@ -48,11 +48,7 @@ namespace HvacDuctPlugin
     {
         private static readonly HashSet<string> ProtectedTabIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            "HVAC_MEP_COMBINED_TAB",
-            "FIRE_FIGHTING_TAB",
-            "FIRE_ALARM_CO_TAB",
-            "LIFE_SAFETY_TAB",
-            "MEP_LEGENDS_TAB"
+            "HVAC_MEP_COMBINED_TAB"
         };
 
         private DispatcherTimer _tabWatcher;
@@ -87,10 +83,6 @@ namespace HvacDuctPlugin
         {
             if (ComponentManager.Ribbon == null) return;
             CreateHvacAndMepTab();
-            CreateFireFightingTab();
-            CreateFireAlarmAndCoTab();
-            CreateLifeSafetyTab();
-            CreateLegendsTab();
         }
 
         /// <summary>
@@ -185,169 +177,6 @@ namespace HvacDuctPlugin
             aboutPanel.Items.Add(CreateRibbonButton("تحديث\nUpdate", "MEP_CHECK_UPDATE "));
 
             aboutPanel.Items.Add(CreateRibbonButton("Show\nCard", "ABOUT_MEP_DEV "));
-        }
-
-        // =====================================================================
-        // التابة الثانية: Fire Fighting
-        // =====================================================================
-        private void CreateFireFightingTab()
-        {
-            RibbonControl ribbon = ComponentManager.Ribbon;
-            const string tabId = "FIRE_FIGHTING_TAB";
-            if (ribbon.FindTab(tabId) != null) return;
-
-            var tab = new RibbonTab
-            {
-                Title = "Fire Fighting",
-                Id = tabId
-            };
-            ribbon.Tabs.Add(tab);
-
-            var spkPanel = new RibbonPanelSource { Title = "Sprinkler Network" };
-            tab.Panels.Add(new RibbonPanel { Source = spkPanel });
-            spkPanel.Items.Add(CreateRibbonButton("Auto Fire\nFrom Arch DXF", "AUTO_FIRE_FROM_ARCH "));
-
-            spkPanel.Items.Add(CreateRibbonButton("Auto Fire\nPlan", "AUTO_FIRE_PLAN "));
-            spkPanel.Items.Add(CreateRibbonButton("Auto Sprinkler\nLayout", "AUTO_SPRINKLER_LAYOUT "));
-            spkPanel.Items.Add(CreateRibbonButton("Manual\nSprinkler", "INSERT_SPRINKLER "));
-            spkPanel.Items.Add(CreateRibbonButton("Fire Steel\nPipe", "DRAW_PIPE_FIRE "));
-            spkPanel.Items.Add(CreateRibbonButton("Pipe Branch\n(Tee/Wye)", "DRAW_PIPE_BRANCH "));
-
-            var ffEqPanel = new RibbonPanelSource { Title = "Fire Valves & Equipment" };
-            tab.Panels.Add(new RibbonPanel { Source = ffEqPanel });
-            ffEqPanel.Items.Add(CreateRibbonButton("Fire\nValves", "INSERT_FIRE_VALVE "));
-            ffEqPanel.Items.Add(CreateRibbonButton("ZCV\nAssembly", "INSERT_ZCV "));
-            ffEqPanel.Items.Add(CreateRibbonButton("Fire\nPump Set", "INSERT_FIRE_PUMP "));
-            ffEqPanel.Items.Add(CreateRibbonButton("FHC / LV\nHydrant", "INSERT_FIRE_EQ "));
-
-            var gasPanel = new RibbonPanelSource { Title = "CO2 & Gas Systems" };
-            tab.Panels.Add(new RibbonPanel { Source = gasPanel });
-            gasPanel.Items.Add(CreateRibbonButton("Gas Pipe\n(CO2/FM200)", "DRAW_PIPE_GAS "));
-            gasPanel.Items.Add(CreateRibbonButton("Gas\nCylinders", "INSERT_GAS_CYL "));
-            gasPanel.Items.Add(CreateRibbonButton("Gas\nNozzle", "INSERT_GAS_NOZZLE "));
-            gasPanel.Items.Add(CreateRibbonButton("Gas Panel\n& Alarm", "INSERT_GAS_PANEL "));
-
-            var calcPanel = new RibbonPanelSource { Title = "Pump Calculator" };
-            tab.Panels.Add(new RibbonPanel { Source = calcPanel });
-            calcPanel.Items.Add(CreateRibbonButton("Fire Pump\nCalculator", "FIRE_PUMP_CALC "));
-        }
-
-        // =====================================================================
-        // التابة الثالثة: Fire Alarm System
-        // =====================================================================
-        private void CreateFireAlarmAndCoTab()
-        {
-            RibbonControl ribbon = ComponentManager.Ribbon;
-            const string tabId = "FIRE_ALARM_CO_TAB";
-            if (ribbon.FindTab(tabId) != null) return;
-
-            var tab = new RibbonTab
-            {
-                Title = "Fire Alarm System",
-                Id = tabId
-            };
-            ribbon.Tabs.Add(tab);
-
-            var faAutoPanel = new RibbonPanelSource { Title = "Fire Alarm Addressable" };
-            tab.Panels.Add(new RibbonPanel { Source = faAutoPanel });
-            faAutoPanel.Items.Add(CreateRibbonButton("Auto FA\nFrom Arch DXF", "AUTO_FA_FROM_ARCH "));
-
-            faAutoPanel.Items.Add(CreateRibbonButton("Auto Fire Alarm\nAddressable", "AUTO_FIRE_ALARM "));
-            faAutoPanel.Items.Add(CreateRibbonButton("Manual\nDetector", "INSERT_FA_DETECTOR "));
-            faAutoPanel.Items.Add(CreateRibbonButton("FA Loop\nCable", "DRAW_FA_CABLE "));
-
-            var faDevPanel = new RibbonPanelSource { Title = "FA Panel & Devices" };
-            tab.Panels.Add(new RibbonPanel { Source = faDevPanel });
-            faDevPanel.Items.Add(CreateRibbonButton("FACP /\nRepeater", "INSERT_FACP "));
-            faDevPanel.Items.Add(CreateRibbonButton("Modules\n(CM/MM/ISO)", "INSERT_FA_MODULE "));
-            faDevPanel.Items.Add(CreateRibbonButton("Siren &\nCall Point", "INSERT_FA_NOTIF "));
-
-            var coPanel = new RibbonPanelSource { Title = "CO Gas System" };
-            tab.Panels.Add(new RibbonPanel { Source = coPanel });
-            coPanel.Items.Add(CreateRibbonButton("Auto CO\nSystem", "AUTO_CO_LAYOUT "));
-            coPanel.Items.Add(CreateRibbonButton("CO Panel\n(COCP)", "INSERT_CO_PANEL "));
-            coPanel.Items.Add(CreateRibbonButton("CO Devices\n(Sens/Sign)", "INSERT_CO_DEVICE "));
-            coPanel.Items.Add(CreateRibbonButton("CO Loop\nCable", "DRAW_CO_CABLE "));
-
-            var elvPanel = new RibbonPanelSource { Title = "Power, LTG & ELV" };
-            tab.Panels.Add(new RibbonPanel { Source = elvPanel });
-            elvPanel.Items.Add(CreateRibbonButton("Auto Power\n& ELV Plan", "AUTO_ELV_POWER_FROM_ARCH "));
-            elvPanel.Items.Add(CreateRibbonButton("Power\nSockets", "INSERT_POWER_SOCKET "));
-            elvPanel.Items.Add(CreateRibbonButton("Lighting\nFixtures", "INSERT_LIGHTING "));
-            elvPanel.Items.Add(CreateRibbonButton("CCTV\nCameras", "INSERT_CCTV "));
-            elvPanel.Items.Add(CreateRibbonButton("Data &\nTelephone", "INSERT_DATA_TEL "));
-        }
-
-        // =====================================================================
-        // التابة الرابعة: Life Safety
-        // =====================================================================
-        private void CreateLifeSafetyTab()
-        {
-            RibbonControl ribbon = ComponentManager.Ribbon;
-            const string tabId = "LIFE_SAFETY_TAB";
-            if (ribbon.FindTab(tabId) != null) return;
-
-            var tab = new RibbonTab
-            {
-                Title = "Life Safety",
-                Id = tabId
-            };
-            ribbon.Tabs.Add(tab);
-
-            var wallPanel = new RibbonPanelSource { Title = "Fire Rating & Walls" };
-            tab.Panels.Add(new RibbonPanel { Source = wallPanel });
-            wallPanel.Items.Add(CreateRibbonButton("Auto LS\nFrom Arch DXF", "AUTO_LS_FROM_ARCH "));
-
-            wallPanel.Items.Add(CreateRibbonButton("Scan Arch\nPlan", "SCAN_ARCH_PLAN "));
-            wallPanel.Items.Add(CreateRibbonButton("Edit Arch\nScan", "EDIT_ARCH_SCAN "));
-            wallPanel.Items.Add(CreateRibbonButton("Build Arch\nModel", "BUILD_ARCH_MODEL "));
-
-            wallPanel.Items.Add(CreateRibbonButton("Auto Life\nSafety Plan", "AUTO_LIFE_SAFETY_PLAN "));
-            wallPanel.Items.Add(CreateRibbonButton("Fire Barrier\nWalls", "LS_FIRE_WALL "));
-            wallPanel.Items.Add(CreateRibbonButton("Protection\nAdvisor", "LS_PROTECTION_CHECK "));
-
-            var occPanel = new RibbonPanelSource { Title = "Occupant Load" };
-            tab.Panels.Add(new RibbonPanel { Source = occPanel });
-            occPanel.Items.Add(CreateRibbonButton("Occupant\nLoad Tag", "LS_OCCUPANT_LOAD "));
-
-            var egressPanel = new RibbonPanelSource { Title = "Egress & Travel Distance" };
-            tab.Panels.Add(new RibbonPanel { Source = egressPanel });
-            egressPanel.Items.Add(CreateRibbonButton("Travel Distance\n(X-Y Stairs)", "LS_TRAVEL_DISTANCE "));
-            egressPanel.Items.Add(CreateRibbonButton("Common Path\n& Dead-End", "LS_COMMON_PATH "));
-
-            var symPanel = new RibbonPanelSource { Title = "Egress Symbols" };
-            tab.Panels.Add(new RibbonPanel { Source = symPanel });
-            symPanel.Items.Add(CreateRibbonButton("Exit Sign &\nSymbols", "LS_EGRESS_SYMBOL "));
-        }
-
-        // =====================================================================
-        // التابة الخامسة: MEP Legends
-        // =====================================================================
-        private void CreateLegendsTab()
-        {
-            RibbonControl ribbon = ComponentManager.Ribbon;
-            const string tabId = "MEP_LEGENDS_TAB";
-            if (ribbon.FindTab(tabId) != null) return;
-
-            var tab = new RibbonTab
-            {
-                Title = "MEP Legends",
-                Id = tabId
-            };
-            ribbon.Tabs.Add(tab);
-
-            var secPanel = new RibbonPanelSource { Title = "Discipline Legends" };
-            tab.Panels.Add(new RibbonPanel { Source = secPanel });
-            secPanel.Items.Add(CreateRibbonButton("HVAC\nLegend", "INSERT_LEGEND_HVAC "));
-            secPanel.Items.Add(CreateRibbonButton("MEP Piping\nLegend", "INSERT_LEGEND_PIPING "));
-            secPanel.Items.Add(CreateRibbonButton("Fire Fighting\nLegend", "INSERT_LEGEND_FIRE "));
-            secPanel.Items.Add(CreateRibbonButton("Fire Alarm\nLegend", "INSERT_LEGEND_FA "));
-            secPanel.Items.Add(CreateRibbonButton("CO System\nLegend", "INSERT_LEGEND_CO "));
-            secPanel.Items.Add(CreateRibbonButton("Life Safety\nLegend", "INSERT_LEGEND_LS "));
-
-            var masterPanel = new RibbonPanelSource { Title = "Master Legend" };
-            tab.Panels.Add(new RibbonPanel { Source = masterPanel });
-            masterPanel.Items.Add(CreateRibbonButton("Full Project\nLegend", "INSERT_LEGEND_ALL "));
         }
 
         private RibbonButton CreateRibbonButton(string text, string command)
