@@ -7,8 +7,10 @@ using System.Windows.Controls;
 using System.Windows.Media;
 using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.Runtime;
-using Autodesk.AutoCAD.Windows;
 using AcadApp = Autodesk.AutoCAD.ApplicationServices.Application;
+using AcadPaletteSet = Autodesk.AutoCAD.Windows.PaletteSet;
+using AcadPaletteSetStyles = Autodesk.AutoCAD.Windows.PaletteSetStyles;
+using AcadDockSides = Autodesk.AutoCAD.Windows.DockSides;
 using WpfBrushes = System.Windows.Media.Brushes;
 using WpfColor = System.Windows.Media.Color;
 using WpfSolidColorBrush = System.Windows.Media.SolidColorBrush;
@@ -875,7 +877,7 @@ namespace HvacDuctPlugin
 
     public class MepFlowPaletteCommands
     {
-        private static PaletteSet _paletteSet;
+        private static AcadPaletteSet _paletteSet;
         private static MepFlowSidePanelControl _panelCtrl;
 
         [CommandMethod("MEP_FLOW_PANEL")]
@@ -885,14 +887,14 @@ namespace HvacDuctPlugin
 
             if (_paletteSet == null)
             {
-                _paletteSet = new PaletteSet("MEP FLOW — HVAC & Plumbing BIM", new Guid("7F3A1D4B-9C2E-4A8F-B1E6-8824D0C5A910"))
+                _paletteSet = new AcadPaletteSet("MEP FLOW — HVAC & Plumbing BIM", new Guid("7F3A1D4B-9C2E-4A8F-B1E6-8824D0C5A910"))
                 {
-                    Style = PaletteSetStyles.ShowAutoHideButton | PaletteSetStyles.ShowCloseButton | PaletteSetStyles.Snappable,
-                    DockEnabled = DockSides.Left | DockSides.Right
+                    Style = AcadPaletteSetStyles.ShowAutoHideButton | AcadPaletteSetStyles.ShowCloseButton | AcadPaletteSetStyles.Snappable,
+                    DockEnabled = AcadDockSides.Left | AcadDockSides.Right
                 };
                 _panelCtrl = new MepFlowSidePanelControl();
                 _paletteSet.AddVisual("MEP FLOW", _panelCtrl);
-                _paletteSet.Dock = DockSides.Left;
+                _paletteSet.Dock = AcadDockSides.Left;
             }
 
             _paletteSet.Visible = true;

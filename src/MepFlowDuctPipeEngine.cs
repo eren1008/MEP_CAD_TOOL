@@ -926,10 +926,11 @@ namespace HvacDuctPlugin
 
             TerminalsAndEquipBuilder.EnsureLayersExist(db);
             PipeAccessoriesBuilder.EnsureLayersExist(db);
-            DamperGeometryBuilder.EnsureLayersExist(db);
 
             using (Transaction tr = db.TransactionManager.StartTransaction())
             {
+                MepFlowXDataHelper.EnsureLayer(tr, db, DamperGeometryBuilder.VcdLayer, 3);
+                MepFlowXDataHelper.EnsureLayer(tr, db, DamperGeometryBuilder.FireDamperLayer, 1);
                 BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
                 string layer = TerminalsAndEquipBuilder.GrilleLayer;
                 short col = 5;
@@ -954,7 +955,7 @@ namespace HvacDuctPlugin
                 }
                 else if (code == "GV" || code == "BFV" || code == "NRV" || code == "PRV" || code == "STR")
                 {
-                    PipeValveType vt = code == "BFV" ? PipeValveType.BFV : (code == "NRV" ? PipeValveType.NRV : (code == "PRV" ? PipeValveType.PRV : (code == "STR" ? PipeValveType.STR : PipeValveType.GV)));
+                    PipeValveType vt = code == "BFV" ? PipeValveType.BFV : (code == "NRV" ? PipeValveType.CV : (code == "PRV" ? PipeValveType.PRV : (code == "STR" ? PipeValveType.STR : PipeValveType.GV)));
                     double od = cfg.GetActivePipeOuterDiaMm();
                     builder = () => PipeAccessoriesBuilder.BuildValveLocal(vt, od, false);
                     layer = PipeAccessoriesBuilder.ValveLayer;

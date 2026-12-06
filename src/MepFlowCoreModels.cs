@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using Autodesk.AutoCAD.Colors;
@@ -11,6 +12,7 @@ using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.Geometry;
 using AcadColor = Autodesk.AutoCAD.Colors.Color;
 using AcadLine = Autodesk.AutoCAD.DatabaseServices.Line;
+using DbPolyline = Autodesk.AutoCAD.DatabaseServices.Polyline;
 using WpfBrushes = System.Windows.Media.Brushes;
 using WpfColor = System.Windows.Media.Color;
 using WpfLine = System.Windows.Shapes.Line;
@@ -222,7 +224,7 @@ namespace HvacDuctPlugin
             if (m.Contains("PVC")) return PipeMaterial.PvcDrain;
             if (m.Contains("PPR")) return PipeMaterial.PprWater;
             if (m.Contains("HDPE")) return PipeMaterial.Hdpe;
-            return PipeMaterial.SteelChw;
+            return PipeMaterial.SteelFire;
         }
 
         public double GetActivePipeOuterDiaMm()
@@ -379,7 +381,7 @@ namespace HvacDuctPlugin
                     {
                         Point3d p1 = Point3d.Origin, p2 = Point3d.Origin;
                         if (ent is AcadLine ln) { p1 = ln.StartPoint; p2 = ln.EndPoint; }
-                        else if (ent is Polyline pl && pl.NumberOfVertices >= 2) { p1 = pl.StartPoint; p2 = pl.EndPoint; }
+                        else if (ent is DbPolyline pl && pl.NumberOfVertices >= 2) { p1 = pl.StartPoint; p2 = pl.EndPoint; }
                         else if (ent is BlockReference br) { p1 = br.Position; p2 = br.Position; }
                         else return false;
 
@@ -436,7 +438,7 @@ namespace HvacDuctPlugin
             }
 
             // 3. قراءة المواسير القديمة (HVAC_PIPE_APP) على خط المنتصف فقط
-            if ((ent is AcadLine || ent is Polyline) && PipeXDataHelper.TryReadPipeData(tr, db, oid, out MainPipeMetadata pm) && pm.CenterLineId == oid)
+            if ((ent is AcadLine || ent is DbPolyline) && PipeXDataHelper.TryReadPipeData(tr, db, oid, out MainPipeMetadata pm) && pm.CenterLineId == oid)
             {
                 double od = pm.OuterDiameter > 5.0 ? pm.OuterDiameter : PipeCatalog.GetOuterDiameter(pm.Material, pm.NominalSize);
                 double lenM = pm.AxisStart.DistanceTo(pm.AxisEnd) / 1000.0;
@@ -527,7 +529,7 @@ namespace HvacDuctPlugin
             Grid.SetColumn(spW, 0);
             dimGrid.Children.Add(spW);
 
-            var spH = new StackPanel { Visibility = shape == MepDuctShape.Round ? Visibility.Collapsed : Visibility.Visible };
+            var spH = new StackPanel { Visibility = shape == MepDuctShape.Round ? System.Windows.Visibility.Collapsed : System.Windows.Visibility.Visible };
             spH.Children.Add(new TextBlock { Text = "New Height H (mm):", FontSize = 11.5, Foreground = WpfBrushes.LightGray });
             spH.Children.Add(_txtNewH);
             Grid.SetColumn(spH, 2);
