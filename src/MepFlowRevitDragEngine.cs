@@ -337,7 +337,7 @@ namespace HvacDuctPlugin
             Point3d newEnd = oldEnd;
             double newWidthMm = op.OriginalWidthMm;
             double newHeightMm = op.OriginalHeightMm;
-            Vector3d bodyMoveVec = Vector3d.Origin;
+            Vector3d bodyMoveVec = new Vector3d(0.0, 0.0, 0.0);
 
             if (op.Kind == MepGripKind.StartStretch)
             {
@@ -751,7 +751,7 @@ namespace HvacDuctPlugin
         public Point3d CurrentStart { get; private set; }
         public Point3d CurrentEnd { get; private set; }
         public double CurrentWidthMm { get; private set; }
-        public Vector3d CurrentMoveVec { get; private set; } = Vector3d.Origin;
+        public Vector3d CurrentMoveVec { get; private set; } = new Vector3d(0.0, 0.0, 0.0);
         public string RequestedKeyword { get; private set; }
 
         public RevitDuctDragJig(
@@ -813,7 +813,7 @@ namespace HvacDuctPlugin
             Point3d nextS = _origStart;
             Point3d nextE = _origEnd;
             double nextW = _origW;
-            Vector3d nextMove = Vector3d.Origin;
+            Vector3d nextMove = new Vector3d(0.0, 0.0, 0.0);
 
             if (ActiveMode == MepGripKind.CenterMove)
             {
@@ -1121,7 +1121,7 @@ namespace HvacDuctPlugin
                         {
                             activeH = DuctRoutingCommand.PromptDoubleValue(ed, "\nEnter new Duct Height H (mm)", activeH, true);
                             MepRevitEditKernel.ApplyGeometryToDatabase(
-                                db, centerId, isPipe, pStart, pEnd, wMm, pStart, pEnd, wMm, activeH, Vector3d.Origin, MepGripKind.ResizeLeftWall);
+                                db, centerId, isPipe, pStart, pEnd, wMm, pStart, pEnd, wMm, activeH, new Vector3d(0.0, 0.0, 0.0), MepGripKind.ResizeLeftWall);
                             ed.WriteMessage($"\n  -> Updated Duct Height to {wMm:0}×{activeH:0} mm.");
                             break;
                         }
