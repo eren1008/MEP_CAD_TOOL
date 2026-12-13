@@ -552,24 +552,51 @@ namespace HvacDuctPlugin
             double curElevMm = isSloped ? cfg.StartInvertLevelMm : cfg.PipeElevationMm;
             PipeElevRef activeRef = isSloped ? PipeElevRef.IL : cfg.PipeElevRef;
 
-            string slopeInfo = isSloped ? $"SLOPE {cfg.DrainageSlopePct:0.##}% | Start IL={curElevMm / 1000.0:0.00}m" : $"{activeRef} {(curElevMm >= 0 ? "+" : "")}{curElevMm:0}";
-            var p0Opts = new PromptPointOptions($"\n[MEP FLOW Smart Pipe: {sys.Name} Ø{curDn:0} | {slopeInfo}] Pick start point or [Takeoff]: ");
-            p0Opts.Keywords.Add("Takeoff");
-            PromptPointResult p0 = ed.GetPoint(p0Opts);
+            double curSlopePct = isSloped ? cfg.DrainageSlopePct : 0.0;
+            MepTopDuctBarManager.BeginPipeDrawingMode(sys.Prefix, cfg.PipeMaterialName, curDn, curOd, curElevMm, activeRef, curSlopePct);
 
-            Point3d curPt;
-            if (p0.Status == PromptStatus.Keyword && p0.StringResult == "Takeoff")
+            try
             {
-                if (!TryPickMainPipeTakeoffPoint(db, ed, out curPt, out double mainElevMm))
-                    return;
-                if (!isSloped) curElevMm = mainElevMm;
-            }
-            else if (p0.Status == PromptStatus.OK)
+            Point3d curPt = Point3d.Origin;
+            while (true)
             {
-                curPt = new Point3d(p0.Value.X, p0.Value.Y, 0.0);
-            }
-            else
-            {
+                string slopeInfo = isSloped ? $"SLOPE {curSlopePct:0.##}% | Start IL={curElevMm / 1000.0:0.00}m" : $"{activeRef} {(curElevMm >= 0 ? "+" : "")}{curElevMm:0}";
+                var p0Opts = new PromptPointOptions($"\n[MEP FLOW Smart Pipe: {sys.Name} Ø{curDn:0} | {slopeInfo}] Pick start point or [Takeoff]: ");
+                p0Opts.Keywords.Add("Takeoff");
+                p0Opts.Keywords.Add("TopPipeSize");
+                PromptPointResult p0 = ed.GetPoint(p0Opts);
+
+                if (p0.Status == PromptStatus.Keyword && p0.StringResult == "TopPipeSize")
+                {
+                    if (MepTopDuctBarManager.TryConsumePendingPipeDrawChange(out PendingPipeDrawUpdate pu))
+                    {
+                        curDn = pu.NewDnMm;
+                        cfg.PipeNominalMm = curDn;
+                        curOd = cfg.GetActivePipeOuterDiaMm();
+                        if (pu.ElevChanged) curElevMm = pu.NewElevMm;
+                        if (pu.SlopeChanged)
+                        {
+                            curSlopePct = pu.NewSlopePct;
+                            isSloped = curSlopePct > 0.01;
+                            if (isSloped) { cfg.DrainageSlopePct = curSlopePct; activeRef = PipeElevRef.IL; }
+                        }
+                        MepTopDuctBarManager.UpdatePipeDrawingBarValues(sys.Prefix, cfg.PipeMaterialName, curDn, curOd, curElevMm, activeRef, curSlopePct);
+                    }
+                    continue;
+                }
+                if (p0.Status == PromptStatus.Keyword && p0.StringResult == "Takeoff")
+                {
+                    if (!TryPickMainPipeTakeoffPoint(db, ed, out curPt, out double mainElevMm))
+                        return;
+                    if (!isSloped) curElevMm = mainElevMm;
+                    MepTopDuctBarManager.UpdatePipeDrawingBarValues(sys.Prefix, cfg.PipeMaterialName, curDn, curOd, curElevMm, activeRef, curSlopePct);
+                    break;
+                }
+                if (p0.Status == PromptStatus.OK)
+                {
+                    curPt = new Point3d(p0.Value.X, p0.Value.Y, 0.0);
+                    break;
+                }
                 return;
             }
 
@@ -580,7 +607,7 @@ namespace HvacDuctPlugin
 
             while (true)
             {
-                string elTxt = isSloped ? $"IL {curElevMm / 1000.0:0.00}m ({cfg.DrainageSlopePct:0.##}%)" : $"{activeRef} {(curElevMm >= 0 ? "+" : "")}{curElevMm:0}";
+                string elTxt = isSloped ? $"IL {curElevMm / 1000.0:0.00}m ({curSlopePct:0.##}%)" : $"{activeRef} {(curElevMm >= 0 ? "+" : "")}{curElevMm:0}";
                 var ppo = new PromptPointOptions($"\nNext pipe point [{sys.Prefix} Ø{curDn:0} | {elTxt}] or ")
                 {
                     BasePoint = curPt,
@@ -592,11 +619,44 @@ namespace HvacDuctPlugin
                 ppo.Keywords.Add("GoDown");
                 ppo.Keywords.Add("EndCap");
                 ppo.Keywords.Add("Undo");
+                ppo.Keywords.Add("TopPipeSize");
 
                 PromptPointResult ppr = ed.GetPoint(ppo);
                 if (ppr.Status == PromptStatus.Keyword)
                 {
                     string kw = ppr.StringResult;
+                    if (kw == "TopPipeSize")
+                    {
+                        if (MepTopDuctBarManager.TryConsumePendingPipeDrawChange(out PendingPipeDrawUpdate pu))
+                        {
+                            double oldDn = curDn, oldOd = curOd;
+                            double targetDn = pu.NewDnMm;
+                            cfg.PipeNominalMm = targetDn;
+                            double targetOd = cfg.GetActivePipeOuterDiaMm();
+
+                            if (pu.ElevChanged) curElevMm = pu.NewElevMm;
+                            if (pu.SlopeChanged)
+                            {
+                                curSlopePct = pu.NewSlopePct;
+                                isSloped = curSlopePct > 0.01;
+                                if (isSloped) { cfg.DrainageSlopePct = curSlopePct; activeRef = PipeElevRef.IL; }
+                            }
+
+                            if (hasPrev && Math.Abs(oldOd - targetOd) > 1.0)
+                            {
+                                var redIds = DrawSmartPipeReducer(db, curPt, prevDir, oldOd, targetOd, ToPipeBottomZ(curElevMm, activeRef, targetOd), sys, cfg.PipeDoubleLine, sc, out Point3d redEndPt);
+                                undoStack.Push((redIds, curPt, oldDn, curElevMm, prevDir, true, prevPipe, null));
+                                curPt = redEndPt;
+                                prevPipe = null;
+                                ed.WriteMessage($"\n  -> Auto Pipe Reducer applied: DN{oldDn:0} -> DN{targetDn:0} (OD {targetOd:0}mm).");
+                            }
+
+                            curDn = targetDn;
+                            curOd = targetOd;
+                            MepTopDuctBarManager.UpdatePipeDrawingBarValues(sys.Prefix, cfg.PipeMaterialName, curDn, curOd, curElevMm, activeRef, curSlopePct);
+                        }
+                        continue;
+                    }
                     if (kw == "Size")
                     {
                         double oldDn = curDn, oldOd = curOd;
@@ -611,6 +671,7 @@ namespace HvacDuctPlugin
                             curPt = redEndPt;
                             prevPipe = null;
                         }
+                        MepTopDuctBarManager.UpdatePipeDrawingBarValues(sys.Prefix, cfg.PipeMaterialName, curDn, curOd, curElevMm, activeRef, curSlopePct);
                         continue;
                     }
                     if (kw == "GoUp" || kw == "GoDown")
@@ -622,6 +683,7 @@ namespace HvacDuctPlugin
                         var rIds = DrawSmartRiser(db, curPt, hasPrev ? prevDir : Vector3d.XAxis, curOd, curOd, oldEl, curElevMm, up, isPipe: true, sys, sc);
                         undoStack.Push((rIds, curPt, curDn, oldEl, prevDir, hasPrev, prevPipe, null));
                         prevPipe = null;
+                        MepTopDuctBarManager.UpdatePipeDrawingBarValues(sys.Prefix, cfg.PipeMaterialName, curDn, curOd, curElevMm, activeRef, curSlopePct);
                         continue;
                     }
                     if (kw == "EndCap")
@@ -644,6 +706,7 @@ namespace HvacDuctPlugin
                             prevDir = last.PrevDir;
                             hasPrev = last.HadPrev;
                             prevPipe = last.PrevPipe;
+                            MepTopDuctBarManager.UpdatePipeDrawingBarValues(sys.Prefix, cfg.PipeMaterialName, curDn, curOd, curElevMm, activeRef, curSlopePct);
                         }
                         continue;
                     }
@@ -656,7 +719,7 @@ namespace HvacDuctPlugin
 
                 Vector3d dir = (nextPt - curPt).GetNormal();
                 double lenM = (lenDrw * cfg.DrawingToMm) / 1000.0;
-                double deltaZMm = isSloped ? (lenM * cfg.DrainageSlopePct * 10.0) * (cfg.StartAtHighEnd ? -1.0 : 1.0) : 0.0;
+                double deltaZMm = isSloped ? (lenM * curSlopePct * 10.0) * (cfg.StartAtHighEnd ? -1.0 : 1.0) : 0.0;
                 double endElevMm = curElevMm + deltaZMm;
                 double startBotZ = ToPipeBottomZ(curElevMm, activeRef, curOd);
                 double endBotZ = ToPipeBottomZ(endElevMm, activeRef, curOd);
@@ -770,6 +833,12 @@ namespace HvacDuctPlugin
                 prevDir = dir;
                 hasPrev = true;
                 prevPipe = nextPrevPipe;
+                MepTopDuctBarManager.UpdatePipeDrawingBarValues(sys.Prefix, cfg.PipeMaterialName, curDn, curOd, curElevMm, activeRef, curSlopePct);
+            }
+            }
+            finally
+            {
+                MepTopDuctBarManager.EndPipeDrawingMode();
             }
         }
 

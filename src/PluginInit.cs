@@ -161,6 +161,7 @@ namespace HvacDuctPlugin
             var flowPanel = new RibbonPanelSource { Title = "MEP FLOW BIM" };
             tab.Panels.Add(new RibbonPanel { Source = flowPanel });
             flowPanel.Items.Add(CreateRibbonButton("MEP FLOW\nSide Panel", "MEP_FLOW_PANEL "));
+            flowPanel.Items.Add(CreateRibbonButton("Top Live\nBar", "MEPFLOW_TOP_BAR "));
             flowPanel.Items.Add(CreateRibbonButton("3D BIM\nView", "MEPFLOW_3D_VIEW "));
             flowPanel.Items.Add(CreateRibbonButton("3D Clash\nCheck", "MEPFLOW_CLASH_CHECK "));
             flowPanel.Items.Add(CreateRibbonButton("Select\nNetwork", "MEPFLOW_SELECT_NETWORK "));
