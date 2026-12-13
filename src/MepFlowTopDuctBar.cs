@@ -132,7 +132,7 @@ namespace HvacDuctPlugin
 
         private bool _updating;
         private bool _userDragged;
-        private bool _userHidden;
+        private bool _userHidden = true;
         private double _origBodMm = 3200.0;
         private double _origPipeElevMm = 3200.0;
         private double _origPipeSlopePct = 0.0;
@@ -333,6 +333,26 @@ namespace HvacDuctPlugin
             _reducerPanel.Children.Add(MakeCheckBtn(OnReducerCommitTriggered));
             row.Children.Add(_reducerPanel);
 
+            // زر إغلاق الشريط (✕) — يخفي الشريط نهائياً حتى يُعاد إظهاره من زر Top Live Bar
+            row.Children.Add(MakeSep());
+            var btnCloseBar = new Button
+            {
+                Content = "✕",
+                Width = 20,
+                Height = 20,
+                Margin = new Thickness(0, 0, 1, 0),
+                Background = new WpfSolidColorBrush(WpfColor.FromRgb(168, 48, 54)),
+                BorderBrush = new WpfSolidColorBrush(WpfColor.FromRgb(205, 82, 88)),
+                BorderThickness = new Thickness(0.8),
+                Foreground = WpfBrushes.White,
+                FontSize = 10.5,
+                FontWeight = FontWeights.Bold,
+                Cursor = Cursors.Hand,
+                ToolTip = "Close Bar (إغلاق الشريط — أعد إظهاره من زر Top Live Bar)"
+            };
+            btnCloseBar.Click += (s, e) => HideByUser();
+            row.Children.Add(btnCloseBar);
+
             _outerBorder.Child = row;
             Content = _outerBorder;
         }
@@ -344,6 +364,13 @@ namespace HvacDuctPlugin
             _userHidden = false;
             EnsureOwnedAndVisible();
             SnapUnderDrawingTools(force: true);
+        }
+
+        public void HideByUser()
+        {
+            _userHidden = true;
+            try { if (IsVisible) Hide(); } catch { }
+            NativeAcadBarWin32.ReturnFocusToAutoCad();
         }
 
         public void DisplayDuct(
@@ -377,9 +404,6 @@ namespace HvacDuctPlugin
             }
             finally { _updating = false; }
 
-            if (mode == TopBarMode.DrawingDuct || mode == TopBarMode.SelectedDuct)
-                _userHidden = false;
-
             EnsureOwnedAndVisible();
             SnapUnderDrawingTools(force: false);
         }
@@ -411,9 +435,6 @@ namespace HvacDuctPlugin
                 _reducerPanel.Visibility = System.Windows.Visibility.Collapsed;
             }
             finally { _updating = false; }
-
-            if (mode == TopBarMode.DrawingPipe || mode == TopBarMode.SelectedPipe)
-                _userHidden = false;
 
             EnsureOwnedAndVisible();
             SnapUnderDrawingTools(force: false);
@@ -752,8 +773,7 @@ namespace HvacDuctPlugin
                 AcadApp.DocumentManager.DocumentActivated += OnDocActivated;
                 _registered = true;
 
-                ShowDockedBar(ensureReadyView: true);
-
+                // عدم إظهار الشريط تلقائياً عند فتح أوتوكاد — يظهر فقط عند الضغط على زر Top Live Bar
                 _anchorTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(220) };
                 _anchorTimer.Tick += (s, e) =>
                 {
@@ -802,6 +822,20 @@ namespace HvacDuctPlugin
                 ShowStandbyView();
         }
 
+        public static void ToggleDockedBar()
+        {
+            if (_barWin != null && !_barWin.IsUserHidden && _barWin.IsVisible)
+            {
+                _barWin.HideByUser();
+                return;
+            }
+
+            ShowDockedBar(ensureReadyView: true);
+            Document doc = AcadApp.DocumentManager.MdiActiveDocument;
+            if (doc != null && !_isDrawingDuct && !_isDrawingPipe)
+                RefreshFromSelection(doc);
+        }
+
         private static void EnsureBarWindow()
         {
             if (_barWin != null) return;
@@ -824,7 +858,7 @@ namespace HvacDuctPlugin
 
         private static void ShowStandbyView()
         {
-            EnsureBarWindow();
+            if (_barWin == null || _barWin.IsUserHidden) return;
             var cfg = MepFlowSettings.Current;
             if (_lastStandbyWasPipe)
             {
@@ -874,6 +908,7 @@ namespace HvacDuctPlugin
         public static void RefreshFromSelection(Document doc)
         {
             if (_isDrawingDuct || _isDrawingPipe || doc == null) return;
+            if (_barWin == null || _barWin.IsUserHidden) return;
             try
             {
                 if (!string.IsNullOrEmpty(doc.CommandInProgress)) return;
@@ -967,14 +1002,13 @@ namespace HvacDuctPlugin
             _isDrawingPipe = false;
             _lastStandbyWasPipe = false;
             _pendingDuctDrawUpdate = null;
-            EnsureBarWindow();
-            _barWin.DisplayDuct(TopBarMode.DrawingDuct, prefix, wMm, hMm, bodMm, shape == MepDuctShape.Round);
+            if (_barWin != null && !_barWin.IsUserHidden)
+                _barWin.DisplayDuct(TopBarMode.DrawingDuct, prefix, wMm, hMm, bodMm, shape == MepDuctShape.Round);
         }
 
         public static void UpdateDrawingBarValues(string prefix, double wMm, double hMm, double bodMm, MepDuctShape shape)
         {
-            if (!_isDrawingDuct) return;
-            EnsureBarWindow();
+            if (!_isDrawingDuct || _barWin == null || _barWin.IsUserHidden) return;
             _barWin.DisplayDuct(TopBarMode.DrawingDuct, prefix, wMm, hMm, bodMm, shape == MepDuctShape.Round);
         }
 
@@ -1001,14 +1035,13 @@ namespace HvacDuctPlugin
             _isDrawingDuct = false;
             _lastStandbyWasPipe = true;
             _pendingPipeDrawUpdate = null;
-            EnsureBarWindow();
-            _barWin.DisplayPipe(TopBarMode.DrawingPipe, prefix, material, dnMm, odMm, elevMm, eRef, slopePct);
+            if (_barWin != null && !_barWin.IsUserHidden)
+                _barWin.DisplayPipe(TopBarMode.DrawingPipe, prefix, material, dnMm, odMm, elevMm, eRef, slopePct);
         }
 
         public static void UpdatePipeDrawingBarValues(string prefix, string material, double dnMm, double odMm, double elevMm, PipeElevRef eRef, double slopePct)
         {
-            if (!_isDrawingPipe) return;
-            EnsureBarWindow();
+            if (!_isDrawingPipe || _barWin == null || _barWin.IsUserHidden) return;
             _barWin.DisplayPipe(TopBarMode.DrawingPipe, prefix, material, dnMm, odMm, elevMm, eRef, slopePct);
         }
 
@@ -1421,7 +1454,7 @@ namespace HvacDuctPlugin
         public void ShowTopDockedBarCommand()
         {
             if (!LicenseGuard.EnsureAuthorized()) return;
-            MepTopDuctBarManager.ShowDockedBar(ensureReadyView: true);
+            MepTopDuctBarManager.ToggleDockedBar();
         }
 
         [CommandMethod("MEPFLOW_EDIT_REDUCER_BAR", CommandFlags.UsePickSet)]
