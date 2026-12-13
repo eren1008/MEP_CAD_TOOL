@@ -723,6 +723,7 @@ namespace HvacDuctPlugin
         {
             return BuildSimpleButtonStackPage("LIFE SAFETY", new (string Label, string Cmd)[]
             {
+                ("AI Rebuild Arch & Auto-Design", "AI_REBUILD_AND_AUTODESIGN"),
                 ("Auto LS From Arch DXF", "AUTO_LS_FROM_ARCH"),
                 ("Scan Arch Plan", "SCAN_ARCH_PLAN"),
                 ("Edit Arch Scan", "EDIT_ARCH_SCAN"),

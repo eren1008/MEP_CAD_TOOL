@@ -173,7 +173,8 @@ namespace HvacDuctPlugin
             "M-DUCT", "M-SMOKE", "M-HVAC", "P-FIRE", "P-CHW", "P-PVC", "P-PPR", "P-HDPE",
             "P-PIPE", "P-DRAIN", "P-WATER", "FA-", "CO-", "LS-", "E-POWER", "E-LIGHT", "ELV-",
             "MEP-LEGEND", "ARCH-SCAN-", "ARCH-ROOMS", "ARCH-CORRIDORS", "ARCH-STAIRS",
-            "ARCH-DOORS", "ARCH-SHAFTS", "ARCH-COLUMNS", "ARCH-FLOOR-OUTLINE", "ARCH-LABELS"
+            "ARCH-DOORS", "ARCH-SHAFTS", "ARCH-COLUMNS", "ARCH-FLOOR-OUTLINE", "ARCH-LABELS",
+            "ARCH-ORIGINAL-BACKUP", "REV-AI-CODE-CHECK"
         };
 
         private static readonly string[] IgnoredNonWallKeywords =
@@ -777,9 +778,12 @@ namespace HvacDuctPlugin
             List<(Point2d A, Point2d B)> doorSeals,
             ArchPlanScanResult res)
         {
-            if (ent == null || depth > 3) return;
+            if (ent == null || depth > 4) return;
             string rawLayer = ent.Layer ?? "0";
             string lyr = rawLayer.ToUpperInvariant();
+            int pipeIdx = lyr.LastIndexOf('|');
+            if (pipeIdx >= 0 && pipeIdx + 1 < lyr.Length)
+                lyr = lyr.Substring(pipeIdx + 1);
             if (IsMepGeneratedLayer(lyr)) return;
             res.ScannedLayerBreakdown[rawLayer] = res.ScannedLayerBreakdown.TryGetValue(rawLayer, out int lc) ? lc + 1 : 1;
 
@@ -877,6 +881,54 @@ namespace HvacDuctPlugin
                                     tr, childEnt, childXform, depth + 1,
                                     textItems, closedPolySpaces, allSegments, allArcs, doors, doorSeals, res);
                             }
+                        }
+                    }
+                }
+                catch { }
+            }
+            else if (ent is Mline ml)
+            {
+                if (IsIgnoredNonWallLayer(lyr)) return;
+                try
+                {
+                    using (var exploded = new DBObjectCollection())
+                    {
+                        ml.Explode(exploded);
+                        foreach (DBObject dbo in exploded)
+                        {
+                            if (dbo is Entity subEnt)
+                            {
+                                if (string.IsNullOrEmpty(subEnt.Layer) || subEnt.Layer == "0")
+                                    subEnt.Layer = rawLayer;
+                                CollectEntityRecursive(
+                                    tr, subEnt, xform, depth + 1,
+                                    textItems, closedPolySpaces, allSegments, allArcs, doors, doorSeals, res);
+                            }
+                            dbo?.Dispose();
+                        }
+                    }
+                }
+                catch { }
+            }
+            else if (ent is Polyline2d pl2d)
+            {
+                if (IsIgnoredNonWallLayer(lyr)) return;
+                try
+                {
+                    using (var exploded = new DBObjectCollection())
+                    {
+                        pl2d.Explode(exploded);
+                        foreach (DBObject dbo in exploded)
+                        {
+                            if (dbo is Entity subEnt)
+                            {
+                                if (string.IsNullOrEmpty(subEnt.Layer) || subEnt.Layer == "0")
+                                    subEnt.Layer = rawLayer;
+                                CollectEntityRecursive(
+                                    tr, subEnt, xform, depth + 1,
+                                    textItems, closedPolySpaces, allSegments, allArcs, doors, doorSeals, res);
+                            }
+                            dbo?.Dispose();
                         }
                     }
                 }

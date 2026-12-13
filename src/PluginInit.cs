@@ -38,6 +38,7 @@ using AcadApp = Autodesk.AutoCAD.ApplicationServices.Application;
 [assembly: CommandClass(typeof(HvacDuctPlugin.ArchPlanScannerCommands))]
 
 [assembly: CommandClass(typeof(HvacDuctPlugin.ArchDxfAutoDesignCommands))]
+[assembly: CommandClass(typeof(HvacDuctPlugin.AiRebuildAndDesignCommands))]
 
 [assembly: CommandClass(typeof(HvacDuctPlugin.AutoLifeSafetyCommands))]
 [assembly: CommandClass(typeof(HvacDuctPlugin.AutoFireFightingPlanCommands))]
@@ -162,6 +163,7 @@ namespace HvacDuctPlugin
             tab.Panels.Add(new RibbonPanel { Source = flowPanel });
             flowPanel.Items.Add(CreateRibbonButton("MEP FLOW\nSide Panel", "MEP_FLOW_PANEL "));
             flowPanel.Items.Add(CreateRibbonButton("Top Live\nBar", "MEPFLOW_TOP_BAR "));
+            flowPanel.Items.Add(CreateRibbonButton("AI Rebuild Arch\n& Auto-Design", "AI_REBUILD_AND_AUTODESIGN "));
             flowPanel.Items.Add(CreateRibbonButton("3D BIM\nView", "MEPFLOW_3D_VIEW "));
             flowPanel.Items.Add(CreateRibbonButton("3D Clash\nCheck", "MEPFLOW_CLASH_CHECK "));
             flowPanel.Items.Add(CreateRibbonButton("Select\nNetwork", "MEPFLOW_SELECT_NETWORK "));
