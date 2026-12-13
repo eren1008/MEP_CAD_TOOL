@@ -3,7 +3,7 @@
                     AutodeskProduct="AutoCAD"
                     ProductType="Application"
                     Name="MEP, Fire Fighting, Fire Alarm, CO &amp; Life Safety Auto-Design Suite"
-                    AppVersion="13.3.0"
+                    AppVersion="13.4.0"
                     Description="Universal Automatic MEP, HVAC Duct/ESP, Fire Fighting, Fire Alarm, CO &amp; Life Safety Plugin (AutoCAD 2020-2027) - Prepared by Eng. Ahmed Reda"
                     Author="Eng. Ahmed Reda"
                     ProductCode="{A1B2C3D4-E5F6-4789-A012-3456789ABCDE}"
@@ -15,7 +15,7 @@
   <Components Description="AutoCAD 2020-2024">
     <RuntimeRequirements OS="Win64" Platform="AutoCAD*" SeriesMin="R23.1" SeriesMax="R24.3" />
     <ComponentEntry AppName="HvacDuctPlugin"
-                    Version="13.3.0"
+                    Version="13.4.0"
                     ModuleName="./Contents/2020_2024/HvacDuctPlugin.dll"
                     AppDescription="Complete Automatic MEP &amp; Life Safety Engine (2020-2024)"
                     AppType=".Net"
@@ -123,6 +123,10 @@
         <Command Local="MEPFLOW_STRETCH_DUCT" Global="MEPFLOW_STRETCH_DUCT" />
         <Command Local="MEPFLOW_RESIZE_DUCT" Global="MEPFLOW_RESIZE_DUCT" />
         <Command Local="MEPFLOW_TOGGLE_GRIPS" Global="MEPFLOW_TOGGLE_GRIPS" />
+        <Command Local="MEPFLOW_CONTINUE_DUCT" Global="MEPFLOW_CONTINUE_DUCT" />
+        <Command Local="MEPFLOW_CONTINUE_SAME" Global="MEPFLOW_CONTINUE_SAME" />
+        <Command Local="MEPFLOW_CONTINUE_REDUCER" Global="MEPFLOW_CONTINUE_REDUCER" />
+        <Command Local="MEPFLOW_CONTINUE_BRANCH" Global="MEPFLOW_CONTINUE_BRANCH" />
       </Commands>
     </ComponentEntry>
   </Components>
@@ -131,7 +135,7 @@
   <Components Description="AutoCAD 2025-2026">
     <RuntimeRequirements OS="Win64" Platform="AutoCAD*" SeriesMin="R25.0" SeriesMax="R25.1" />
     <ComponentEntry AppName="HvacDuctPlugin"
-                    Version="13.3.0"
+                    Version="13.4.0"
                     ModuleName="./Contents/2025_2026/HvacDuctPlugin.dll"
                     AppDescription="Complete Automatic MEP &amp; Life Safety Engine (2025-2026)"
                     AppType=".Net"
@@ -239,6 +243,10 @@
         <Command Local="MEPFLOW_STRETCH_DUCT" Global="MEPFLOW_STRETCH_DUCT" />
         <Command Local="MEPFLOW_RESIZE_DUCT" Global="MEPFLOW_RESIZE_DUCT" />
         <Command Local="MEPFLOW_TOGGLE_GRIPS" Global="MEPFLOW_TOGGLE_GRIPS" />
+        <Command Local="MEPFLOW_CONTINUE_DUCT" Global="MEPFLOW_CONTINUE_DUCT" />
+        <Command Local="MEPFLOW_CONTINUE_SAME" Global="MEPFLOW_CONTINUE_SAME" />
+        <Command Local="MEPFLOW_CONTINUE_REDUCER" Global="MEPFLOW_CONTINUE_REDUCER" />
+        <Command Local="MEPFLOW_CONTINUE_BRANCH" Global="MEPFLOW_CONTINUE_BRANCH" />
       </Commands>
     </ComponentEntry>
   </Components>
@@ -247,7 +255,7 @@
   <Components Description="AutoCAD 2027">
     <RuntimeRequirements OS="Win64" Platform="AutoCAD*" SeriesMin="R25.2" SeriesMax="R27.9" />
     <ComponentEntry AppName="HvacDuctPlugin"
-                    Version="13.3.0"
+                    Version="13.4.0"
                     ModuleName="./Contents/2027/HvacDuctPlugin.dll"
                     AppDescription="Complete Automatic MEP &amp; Life Safety Engine (2027)"
                     AppType=".Net"
@@ -355,6 +363,10 @@
         <Command Local="MEPFLOW_STRETCH_DUCT" Global="MEPFLOW_STRETCH_DUCT" />
         <Command Local="MEPFLOW_RESIZE_DUCT" Global="MEPFLOW_RESIZE_DUCT" />
         <Command Local="MEPFLOW_TOGGLE_GRIPS" Global="MEPFLOW_TOGGLE_GRIPS" />
+        <Command Local="MEPFLOW_CONTINUE_DUCT" Global="MEPFLOW_CONTINUE_DUCT" />
+        <Command Local="MEPFLOW_CONTINUE_SAME" Global="MEPFLOW_CONTINUE_SAME" />
+        <Command Local="MEPFLOW_CONTINUE_REDUCER" Global="MEPFLOW_CONTINUE_REDUCER" />
+        <Command Local="MEPFLOW_CONTINUE_BRANCH" Global="MEPFLOW_CONTINUE_BRANCH" />
       </Commands>
     </ComponentEntry>
   </Components>
