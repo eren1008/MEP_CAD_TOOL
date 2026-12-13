@@ -543,7 +543,7 @@ namespace HvacDuctPlugin
             return false;
         }
 
-        public override void ViewportDraw(ViewportDraw vd, ObjectId entityId, DrawType type, Point3d? imageGripPoint, int gripSizeInPixels)
+        public override bool ViewportDraw(ViewportDraw vd, ObjectId entityId, DrawType type, Point3d? imageGripPoint, int gripSizeInPixels)
         {
             try
             {
@@ -572,7 +572,7 @@ namespace HvacDuctPlugin
                         pts.Add(pt - arrowDir * (s * 0.55) - arrowPerp * (s * 0.95));
                         vd.Geometry.Polygon(pts);
                     }
-                    return;
+                    return true;
                 }
 
                 if (Kind == SmartGripKind.DuctResizeLeft || Kind == SmartGripKind.DuctResizeRight)
@@ -589,7 +589,7 @@ namespace HvacDuctPlugin
                         pts.Add(pt - outDir * (s * 0.45) - dir * (s * 0.85));
                         vd.Geometry.Polygon(pts);
                     }
-                    return;
+                    return true;
                 }
 
                 if (Kind == SmartGripKind.CenterMove)
@@ -605,7 +605,7 @@ namespace HvacDuctPlugin
                         pts.Add(pt - perp * (s * 1.05));
                         vd.Geometry.Polygon(pts);
                     }
-                    return;
+                    return true;
                 }
 
                 if (Kind == SmartGripKind.DuctContinueStart || Kind == SmartGripKind.DuctContinueEnd)
@@ -616,7 +616,7 @@ namespace HvacDuctPlugin
                     vd.Geometry.Circle(pt, s * 1.15, Vector3d.ZAxis);
                     vd.Geometry.WorldLine(pt - dir * (s * 0.72), pt + dir * (s * 0.72));
                     vd.Geometry.WorldLine(pt - perp * (s * 0.72), pt + perp * (s * 0.72));
-                    return;
+                    return true;
                 }
 
                 if (Kind == SmartGripKind.AccRotate90)
@@ -627,9 +627,15 @@ namespace HvacDuctPlugin
                     vd.Geometry.Circle(pt, s * 1.0, Vector3d.ZAxis);
                     vd.Geometry.WorldLine(pt - Vector3d.XAxis * (s * 0.55), pt + Vector3d.XAxis * (s * 0.55));
                     vd.Geometry.WorldLine(pt, pt + Vector3d.YAxis * (s * 0.65));
+                    return true;
                 }
+
+                return false;
             }
-            catch { }
+            catch
+            {
+                return false;
+            }
         }
 
         public override ReturnValue OnHotGrip(ObjectId entityId, Context contextFlags)
