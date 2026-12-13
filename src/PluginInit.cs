@@ -39,6 +39,7 @@ using AcadApp = Autodesk.AutoCAD.ApplicationServices.Application;
 
 [assembly: CommandClass(typeof(HvacDuctPlugin.ArchDxfAutoDesignCommands))]
 [assembly: CommandClass(typeof(HvacDuctPlugin.AiRebuildAndDesignCommands))]
+[assembly: CommandClass(typeof(HvacDuctPlugin.RevitRoomBoundaryCommands))]
 
 [assembly: CommandClass(typeof(HvacDuctPlugin.AutoLifeSafetyCommands))]
 [assembly: CommandClass(typeof(HvacDuctPlugin.AutoFireFightingPlanCommands))]
