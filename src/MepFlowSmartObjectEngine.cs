@@ -30,6 +30,17 @@ namespace HvacDuctPlugin
         AccRotate90 = 9
     }
 
+    public class CachedConnectedRun
+    {
+        public Point3d Start { get; set; }
+        public Point3d End { get; set; }
+        public Vector3d Dir { get; set; }
+        public double LengthDrw { get; set; }
+        public double WidthMm { get; set; }
+        public short ColorIndex { get; set; }
+        public bool TouchAtEnd { get; set; }
+    }
+
     // =========================================================================
     // 1. مصنع الكائنات الذكية (Smart Parametric MEP Block Factory)
     //    يبني كل قطعة صاج أو كوع أو مسلوب أو ماسورة أو فليكس ككيان BlockReference واحد ذكي!
@@ -177,7 +188,6 @@ namespace HvacDuctPlugin
             if (def.HasEndFlange)
                 ents.Add(new AcadLine(new Point3d(len, hw, 0), new Point3d(len, -hw, 0)) { Layer = lyr, ColorIndex = col });
 
-            // العزل الحراري الخارجي أو الصوتي الداخلي كجزء مدمج في الكائن الذكي
             if (def.InsulThickMm > 0.5 && def.InsulPos != "NONE")
             {
                 bool isOut = def.InsulPos != "INSIDE";
@@ -196,7 +206,6 @@ namespace HvacDuctPlugin
                 }
             }
 
-            // التاج المدمج المقروء دائماً للأعلى
             if (def.ShowTag && len >= 380.0 * sc)
             {
                 bool flipped = IsAngleFlipped(worldRotRad);
@@ -522,8 +531,71 @@ namespace HvacDuctPlugin
     }
 
     // =========================================================================
-    // 2. أشكال المقابض الذكية بأسلوب الريفت (Custom Visual Revit Arrows & '+' Connectors)
-    //    تُرسَم مباشرة فوق الصاج والاكسسوارات بدقة ثابتة على الشاشة بغض النظر عن الزوم!
+    // 2. معاينة السحب الحية السلسة (60-FPS Rubber-Band Preview for Connected Ducts/Pipes)
+    // =========================================================================
+    internal static class MepSmartDragPreviewManager
+    {
+        private static readonly List<Entity> _previewEnts = new List<Entity>();
+
+        public static void UpdateConnectedRunsPreview(List<CachedConnectedRun> runs, Vector3d delta, double sc)
+        {
+            Clear();
+            if (runs == null || runs.Count == 0 || delta.Length < 1e-3) return;
+
+            var vp = new IntegerCollection();
+            foreach (var r in runs)
+            {
+                double along = delta.DotProduct(r.Dir);
+                Vector3d side = delta - r.Dir * along;
+                Point3d sNew, eNew;
+                if (r.TouchAtEnd)
+                {
+                    sNew = r.Start + side;
+                    eNew = r.End + delta;
+                }
+                else
+                {
+                    sNew = r.Start + delta;
+                    eNew = r.End + side;
+                }
+
+                if (sNew.DistanceTo(eNew) < 20.0 * sc) continue;
+                Vector3d perp = new Vector3d(-r.Dir.Y, r.Dir.X, 0.0);
+                double hw = (r.WidthMm * 0.5) * sc;
+                short col = r.ColorIndex > 0 ? r.ColorIndex : (short)4;
+
+                AddPreviewLine(sNew + perp * hw, eNew + perp * hw, col, vp);
+                AddPreviewLine(sNew - perp * hw, eNew - perp * hw, col, vp);
+                AddPreviewLine(sNew, eNew, 2, vp);
+            }
+        }
+
+        private static void AddPreviewLine(Point3d a, Point3d b, short col, IntegerCollection vp)
+        {
+            var ln = new AcadLine(a, b) { ColorIndex = col };
+            try
+            {
+                TransientManager.CurrentTransientManager.AddTransient(ln, TransientDrawingMode.Highlight, 128, vp);
+                _previewEnts.Add(ln);
+            }
+            catch { ln.Dispose(); }
+        }
+
+        public static void Clear()
+        {
+            if (_previewEnts.Count == 0) return;
+            var vp = new IntegerCollection();
+            foreach (var e in _previewEnts)
+            {
+                try { TransientManager.CurrentTransientManager.EraseTransient(e, vp); } catch { }
+                try { e.Dispose(); } catch { }
+            }
+            _previewEnts.Clear();
+        }
+    }
+
+    // =========================================================================
+    // 3. أشكال المقابض الذكية بأسلوب الريفت (Custom Visual Revit Arrows & '+' Connectors)
     // =========================================================================
     public class MepSmartGripGlyph : GripData
     {
@@ -536,10 +608,11 @@ namespace HvacDuctPlugin
         public double OrigWidthMm { get; set; }
         public double OrigHeightMm { get; set; }
         public bool IsSmartBlock { get; set; }
+        public bool IsElbow { get; set; }
+        public List<CachedConnectedRun> ConnectedRuns { get; set; }
 
         public override bool WorldDraw(WorldDraw worldDraw, ObjectId entityId, DrawType type, Point3d? imageGripPoint, double dGripSize)
         {
-            // نعيد false ليقوم أوتوكاد تلقائياً باستدعاء ViewportDraw بحجم شاشة ثابت (بالبكسل)!
             return false;
         }
 
@@ -559,7 +632,6 @@ namespace HvacDuctPlugin
                 if (Kind == SmartGripKind.DuctStartStretch || Kind == SmartGripKind.DuctEndStretch
                     || Kind == SmartGripKind.AccSlideLeft || Kind == SmartGripKind.AccSlideRight)
                 {
-                    // سهم مثلثي ممتلئ (سماوي أو أحمر عند التحديد) يشير لاتجاه السحب والتطويل!
                     Vector3d arrowDir = (Kind == SmartGripKind.DuctStartStretch || Kind == SmartGripKind.AccSlideLeft) ? -dir : dir;
                     Vector3d arrowPerp = new Vector3d(-arrowDir.Y, arrowDir.X, 0.0);
                     vd.SubEntityTraits.Color = isHotOrHover ? (short)1 : (short)4;
@@ -577,7 +649,6 @@ namespace HvacDuctPlugin
 
                 if (Kind == SmartGripKind.DuctResizeLeft || Kind == SmartGripKind.DuctResizeRight)
                 {
-                    // سهم أصفر ممتلئ عمودي على جدار الصاج لتعديل المقاس بالسحب المباشر!
                     Vector3d outDir = Kind == SmartGripKind.DuctResizeLeft ? perp : -perp;
                     vd.SubEntityTraits.Color = isHotOrHover ? (short)1 : (short)2;
                     vd.SubEntityTraits.FillType = FillType.FillAlways;
@@ -594,7 +665,6 @@ namespace HvacDuctPlugin
 
                 if (Kind == SmartGripKind.CenterMove)
                 {
-                    // معيّن أزرق ممتلئ في منتصف الصاج/الاكسسوار للسحب والتحريك الحر!
                     vd.SubEntityTraits.Color = isHotOrHover ? (short)1 : (short)5;
                     vd.SubEntityTraits.FillType = FillType.FillAlways;
                     using (var pts = new Point3dCollection())
@@ -610,7 +680,6 @@ namespace HvacDuctPlugin
 
                 if (Kind == SmartGripKind.DuctContinueStart || Kind == SmartGripKind.DuctContinueEnd)
                 {
-                    // دائرة خضراء بداخلها علامة (+) في طرف الصاج المفتوح — نقرة واحدة لإكمال نفس المقاس أو سلب أو تفريعة!
                     vd.SubEntityTraits.Color = isHotOrHover ? (short)2 : (short)3;
                     vd.SubEntityTraits.FillType = FillType.FillNever;
                     vd.Geometry.Circle(pt, s * 1.15, Vector3d.ZAxis);
@@ -621,7 +690,6 @@ namespace HvacDuctPlugin
 
                 if (Kind == SmartGripKind.AccRotate90)
                 {
-                    // دائرة خضراء بعلامة تدوير 90° للاكسسوارات!
                     vd.SubEntityTraits.Color = isHotOrHover ? (short)2 : (short)3;
                     vd.SubEntityTraits.FillType = FillType.FillNever;
                     vd.Geometry.Circle(pt, s * 1.0, Vector3d.ZAxis);
@@ -670,7 +738,7 @@ namespace HvacDuctPlugin
     }
 
     // =========================================================================
-    // 3. محرك المقابض التلقائي على كل الكائنات الذكية والاكسسوارات (Smart Block GripOverrule)
+    // 4. محرك المقابض التلقائي السلس (Smart Block GripOverrule — Drift-Free & Clamped!)
     // =========================================================================
     public class MepSmartBlockGripOverrule : GripOverrule
     {
@@ -730,38 +798,41 @@ namespace HvacDuctPlugin
                     Point3d ePt = def.GetWorldEnd(br);
                     Vector3d dir = def.GetWorldDir(br);
                     Vector3d perp = new Vector3d(-dir.Y, dir.X, 0.0);
-                    Point3d mid = sPt + (ePt - sPt) * 0.5;
+                    Point3d mid = def.GetWorldArcMid(br);
                     double halfW = (def.WidthMm * 0.5) * sc;
 
                     if (def.IsStraightDuct)
                     {
-                        grips.Add(MakeGlyph(SmartGripKind.DuctStartStretch, sPt, br.ObjectId, dir, sPt, ePt, def.LengthDrw, def.WidthMm, def.HeightMm, true));
-                        grips.Add(MakeGlyph(SmartGripKind.DuctEndStretch, ePt, br.ObjectId, dir, sPt, ePt, def.LengthDrw, def.WidthMm, def.HeightMm, true));
-                        grips.Add(MakeGlyph(SmartGripKind.CenterMove, mid, br.ObjectId, dir, sPt, ePt, def.LengthDrw, def.WidthMm, def.HeightMm, true));
-                        grips.Add(MakeGlyph(SmartGripKind.DuctResizeLeft, mid + perp * halfW, br.ObjectId, dir, sPt, ePt, def.LengthDrw, def.WidthMm, def.HeightMm, true));
-                        grips.Add(MakeGlyph(SmartGripKind.DuctResizeRight, mid - perp * halfW, br.ObjectId, dir, sPt, ePt, def.LengthDrw, def.WidthMm, def.HeightMm, true));
+                        grips.Add(MakeGlyph(SmartGripKind.DuctStartStretch, sPt, br.ObjectId, dir, sPt, ePt, def.LengthDrw, def.WidthMm, def.HeightMm, true, false, null));
+                        grips.Add(MakeGlyph(SmartGripKind.DuctEndStretch, ePt, br.ObjectId, dir, sPt, ePt, def.LengthDrw, def.WidthMm, def.HeightMm, true, false, null));
+                        grips.Add(MakeGlyph(SmartGripKind.CenterMove, mid, br.ObjectId, dir, sPt, ePt, def.LengthDrw, def.WidthMm, def.HeightMm, true, false, null));
+                        grips.Add(MakeGlyph(SmartGripKind.DuctResizeLeft, mid + perp * halfW, br.ObjectId, dir, sPt, ePt, def.LengthDrw, def.WidthMm, def.HeightMm, true, false, null));
+                        grips.Add(MakeGlyph(SmartGripKind.DuctResizeRight, mid - perp * halfW, br.ObjectId, dir, sPt, ePt, def.LengthDrw, def.WidthMm, def.HeightMm, true, false, null));
 
-                        // إضافة زر (+) الأخضر خارج كل طرف مفتوح (للإكمال بنفس المقاس أو عمل سلب أو بناء صاج تاني بنقرة واحدة!)
                         double plusOffset = Math.Min(Math.Max(viewGap, 140.0 * sc), Math.Max(320.0 * sc, def.WidthMm * 0.6 * sc));
-                        grips.Add(MakeGlyph(SmartGripKind.DuctContinueStart, sPt - dir * plusOffset, br.ObjectId, dir, sPt, ePt, def.LengthDrw, def.WidthMm, def.HeightMm, true));
-                        grips.Add(MakeGlyph(SmartGripKind.DuctContinueEnd, ePt + dir * plusOffset, br.ObjectId, dir, sPt, ePt, def.LengthDrw, def.WidthMm, def.HeightMm, true));
+                        grips.Add(MakeGlyph(SmartGripKind.DuctContinueStart, sPt - dir * plusOffset, br.ObjectId, dir, sPt, ePt, def.LengthDrw, def.WidthMm, def.HeightMm, true, false, null));
+                        grips.Add(MakeGlyph(SmartGripKind.DuctContinueEnd, ePt + dir * plusOffset, br.ObjectId, dir, sPt, ePt, def.LengthDrw, def.WidthMm, def.HeightMm, true, false, null));
                         return;
                     }
 
                     if (def.IsStraightPipe || def.IsFlex)
                     {
-                        grips.Add(MakeGlyph(SmartGripKind.DuctStartStretch, sPt, br.ObjectId, dir, sPt, ePt, def.LengthDrw, def.WidthMm, def.HeightMm, true));
-                        grips.Add(MakeGlyph(SmartGripKind.DuctEndStretch, ePt, br.ObjectId, dir, sPt, ePt, def.LengthDrw, def.WidthMm, def.HeightMm, true));
-                        grips.Add(MakeGlyph(SmartGripKind.CenterMove, mid, br.ObjectId, dir, sPt, ePt, def.LengthDrw, def.WidthMm, def.HeightMm, true));
+                        grips.Add(MakeGlyph(SmartGripKind.DuctStartStretch, sPt, br.ObjectId, dir, sPt, ePt, def.LengthDrw, def.WidthMm, def.HeightMm, true, false, null));
+                        grips.Add(MakeGlyph(SmartGripKind.DuctEndStretch, ePt, br.ObjectId, dir, sPt, ePt, def.LengthDrw, def.WidthMm, def.HeightMm, true, false, null));
+                        grips.Add(MakeGlyph(SmartGripKind.CenterMove, mid, br.ObjectId, dir, sPt, ePt, def.LengthDrw, def.WidthMm, def.HeightMm, true, false, null));
                         return;
                     }
 
-                    // الأكواع والمساليب والصواعد الذكية -> مقبض تحريك مركزي
-                    grips.Add(MakeGlyph(SmartGripKind.CenterMove, mid, br.ObjectId, dir, sPt, ePt, def.LengthDrw, def.WidthMm, def.HeightMm, true));
+                    // الكوع الذكي: نضع مقبض التحريك في منتصف القوس الحقيقي + نخزّن الدكتين/الماسورتين المتصلتين للمعاينة الحية والـ Clamping!
+                    List<CachedConnectedRun> connected = null;
+                    if (def.IsElbow)
+                        connected = CacheElbowConnectedRuns(br.Database, br.ObjectId, def, sPt, ePt, sc);
+
+                    grips.Add(MakeGlyph(SmartGripKind.CenterMove, mid, br.ObjectId, dir, sPt, ePt, def.LengthDrw, def.WidthMm, def.HeightMm, true, def.IsElbow, connected));
                     return;
                 }
 
-                // (ب) الاكسسوارات والدمابر والديفيوزرات والمحابس الذكية!
+                // (ب) الاكسسوارات والدمابر والديفيوزرات والمحابس الذكية
                 if (IsMepAccessoryBlock(br))
                 {
                     Point3d pos = new Point3d(br.Position.X, br.Position.Y, 0.0);
@@ -769,17 +840,85 @@ namespace HvacDuctPlugin
                     Vector3d accPerp = new Vector3d(-accDir.Y, accDir.X, 0.0);
                     double off = Math.Min(Math.Max(viewGap, 160.0 * sc), 420.0 * sc);
 
-                    // مقبض التحريك الحر في المنتصف + أسهم الانزلاق على الصاج + زر التدوير 90°!
-                    grips.Add(MakeGlyph(SmartGripKind.CenterMove, pos, br.ObjectId, accDir, pos, pos, 0, 0, 0, false));
-                    grips.Add(MakeGlyph(SmartGripKind.AccSlideLeft, pos - accDir * off, br.ObjectId, accDir, pos, pos, 0, 0, 0, false));
-                    grips.Add(MakeGlyph(SmartGripKind.AccSlideRight, pos + accDir * off, br.ObjectId, accDir, pos, pos, 0, 0, 0, false));
-                    grips.Add(MakeGlyph(SmartGripKind.AccRotate90, pos + accPerp * off, br.ObjectId, accDir, pos, pos, 0, 0, 0, false));
+                    grips.Add(MakeGlyph(SmartGripKind.CenterMove, pos, br.ObjectId, accDir, pos, pos, 0, 0, 0, false, false, null));
+                    grips.Add(MakeGlyph(SmartGripKind.AccSlideLeft, pos - accDir * off, br.ObjectId, accDir, pos, pos, 0, 0, 0, false, false, null));
+                    grips.Add(MakeGlyph(SmartGripKind.AccSlideRight, pos + accDir * off, br.ObjectId, accDir, pos, pos, 0, 0, 0, false, false, null));
+                    grips.Add(MakeGlyph(SmartGripKind.AccRotate90, pos + accPerp * off, br.ObjectId, accDir, pos, pos, 0, 0, 0, false, false, null));
                     return;
                 }
             }
             catch { }
 
             base.GetGripPoints(entity, grips, curViewUnitSize, gripSize, curViewDir, bitFlags);
+        }
+
+        private static List<CachedConnectedRun> CacheElbowConnectedRuns(
+            Database db, ObjectId elbowId, SmartMepDef elbowDef, Point3d t1, Point3d t2, double sc)
+        {
+            var list = new List<CachedConnectedRun>();
+            try
+            {
+                Transaction tr = db.TransactionManager.TopTransaction;
+                if (tr == null) return list;
+
+                bool wantPipe = elbowDef.Kind == "PIPE_ELBOW";
+                double joinTol = Math.Max(65.0 * sc, (elbowDef.WidthMm * 0.5) * sc * 0.35);
+                BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForRead);
+
+                foreach (ObjectId oid in space)
+                {
+                    if (oid.IsNull || oid.IsErased || oid == elbowId) continue;
+                    if (!(tr.GetObject(oid, OpenMode.ForRead) is BlockReference obr)) continue;
+                    if (!SmartMepDef.TryRead(obr, out SmartMepDef odef)) continue;
+                    if (wantPipe ? !odef.IsStraightPipe : !odef.IsStraightDuct) continue;
+
+                    Point3d os = odef.GetWorldStart(obr);
+                    Point3d oe = odef.GetWorldEnd(obr);
+
+                    bool touchEnd = (oe.DistanceTo(t1) <= joinTol || oe.DistanceTo(t2) <= joinTol);
+                    bool touchStart = !touchEnd && (os.DistanceTo(t1) <= joinTol || os.DistanceTo(t2) <= joinTol);
+                    if (!touchEnd && !touchStart) continue;
+
+                    list.Add(new CachedConnectedRun
+                    {
+                        Start = os,
+                        End = oe,
+                        Dir = odef.GetWorldDir(obr),
+                        LengthDrw = odef.LengthDrw,
+                        WidthMm = odef.WidthMm,
+                        ColorIndex = odef.ColorIndex,
+                        TouchAtEnd = touchEnd
+                    });
+                    if (list.Count >= 2) break;
+                }
+            }
+            catch { }
+            return list;
+        }
+
+        public static Vector3d ClampElbowMoveDelta(Vector3d delta, List<CachedConnectedRun> connectedRuns, double sc)
+        {
+            if (connectedRuns == null || connectedRuns.Count == 0) return delta;
+            double minLen = 60.0 * sc;
+            Vector3d d = new Vector3d(delta.X, delta.Y, 0.0);
+
+            foreach (var r in connectedRuns)
+            {
+                double along = d.DotProduct(r.Dir);
+                if (r.TouchAtEnd)
+                {
+                    double newLen = r.LengthDrw + along;
+                    if (newLen < minLen)
+                        d = d + r.Dir * (minLen - newLen);
+                }
+                else
+                {
+                    double newLen = r.LengthDrw - along;
+                    if (newLen < minLen)
+                        d = d - r.Dir * (minLen - newLen);
+                }
+            }
+            return d;
         }
 
         public override void MoveGripPointsAt(
@@ -803,49 +942,62 @@ namespace HvacDuctPlugin
             if (glyph.Kind == SmartGripKind.DuctContinueStart || glyph.Kind == SmartGripKind.DuctContinueEnd || glyph.Kind == SmartGripKind.AccRotate90)
                 return;
 
+            // إيقاف أي رسوم Hover مؤقتة فوراً أثناء السحب لمنع التقطيع والاهتزاز!
+            MepSmartHoverManager.BeginDragSuppression();
+
             Vector3d dir = glyph.AxisDir.Length > 1e-4 ? glyph.AxisDir.GetNormal() : Vector3d.XAxis;
             Vector3d perp = new Vector3d(-dir.Y, dir.X, 0.0);
             double sc = MepFlowSettings.Current.MmToDrawing;
             double dToMm = MepFlowSettings.Current.DrawingToMm;
+            Vector3d delta2d = new Vector3d(offset.X, offset.Y, 0.0);
 
-            // معاينة حية سلسة 60-FPS أثناء سحب المقبض!
+            // ضبط الحركة دائماً بالنسبة إلى glyph.OrigStart (مطلق تماماً — لا يتراكم أبداً ولا يخرج من الرسمة!)
             if (glyph.Kind == SmartGripKind.CenterMove)
             {
-                br.Position = br.Position + new Vector3d(offset.X, offset.Y, 0.0);
+                if (glyph.IsElbow && glyph.ConnectedRuns != null && glyph.ConnectedRuns.Count > 0)
+                {
+                    delta2d = ClampElbowMoveDelta(delta2d, glyph.ConnectedRuns, sc);
+                    if (br.ObjectId.IsNull)
+                        MepSmartDragPreviewManager.UpdateConnectedRunsPreview(glyph.ConnectedRuns, delta2d, sc);
+                }
+                Point3d targetPos = glyph.OrigStart + delta2d;
+                br.Position = new Point3d(targetPos.X, targetPos.Y, br.Position.Z);
             }
             else if (glyph.Kind == SmartGripKind.AccSlideLeft || glyph.Kind == SmartGripKind.AccSlideRight)
             {
-                double along = offset.DotProduct(dir);
-                br.Position = br.Position + dir * along;
+                double along = delta2d.DotProduct(dir);
+                Point3d targetPos = glyph.OrigStart + dir * along;
+                br.Position = new Point3d(targetPos.X, targetPos.Y, br.Position.Z);
             }
             else if (glyph.Kind == SmartGripKind.DuctEndStretch && glyph.OrigLengthDrw > 1e-3)
             {
-                double along = offset.DotProduct(dir);
+                double along = delta2d.DotProduct(dir);
                 double newLen = Math.Max(60.0 * sc, glyph.OrigLengthDrw + along);
-                double sx = newLen / glyph.OrigLengthDrw;
-                br.ScaleFactors = new Scale3d(sx, 1.0, 1.0);
+                br.Position = new Point3d(glyph.OrigStart.X, glyph.OrigStart.Y, br.Position.Z);
+                br.ScaleFactors = new Scale3d(newLen / glyph.OrigLengthDrw, 1.0, 1.0);
             }
             else if (glyph.Kind == SmartGripKind.DuctStartStretch && glyph.OrigLengthDrw > 1e-3)
             {
-                double along = offset.DotProduct(dir);
-                double maxAlong = glyph.OrigLengthDrw - 60.0 * sc;
-                double clamped = Math.Min(along, maxAlong);
+                double along = delta2d.DotProduct(dir);
+                double clamped = Math.Min(along, glyph.OrigLengthDrw - 60.0 * sc);
                 double newLen = glyph.OrigLengthDrw - clamped;
-                br.Position = glyph.OrigStart + dir * clamped;
+                Point3d targetPos = glyph.OrigStart + dir * clamped;
+                br.Position = new Point3d(targetPos.X, targetPos.Y, br.Position.Z);
                 br.ScaleFactors = new Scale3d(newLen / glyph.OrigLengthDrw, 1.0, 1.0);
             }
             else if ((glyph.Kind == SmartGripKind.DuctResizeLeft || glyph.Kind == SmartGripKind.DuctResizeRight) && glyph.OrigWidthMm > 10.0)
             {
                 double sideSign = glyph.Kind == SmartGripKind.DuctResizeLeft ? 1.0 : -1.0;
-                double deltaMm = offset.DotProduct(perp) * sideSign * dToMm * 2.0;
+                double deltaMm = delta2d.DotProduct(perp) * sideSign * dToMm * 2.0;
                 double newW = Math.Max(100.0, Math.Min(3000.0, Math.Round((glyph.OrigWidthMm + deltaMm) / 50.0) * 50.0));
-                double sy = newW / glyph.OrigWidthMm;
-                br.ScaleFactors = new Scale3d(1.0, sy, 1.0);
+                br.Position = new Point3d(glyph.OrigStart.X, glyph.OrigStart.Y, br.Position.Z);
+                br.ScaleFactors = new Scale3d(1.0, newW / glyph.OrigWidthMm, 1.0);
             }
 
-            // عند تثبيت السحب على الكائن الحقيقي -> إعادة بناء البلوك النظيف ومزامنة الاكسسوارات والأكواع والفروع فوراً!
-            if (!br.ObjectId.IsNull && br.Database != null && offset.Length > 1e-4)
+            // عند تثبيت السحب على الكائن الحقيقي في اللوحة -> جدولة المزامنة الشبكية النظيفة فوراً!
+            if (!br.ObjectId.IsNull && br.Database != null && delta2d.Length > 1e-4)
             {
+                MepSmartDragPreviewManager.Clear();
                 Document doc = AcadApp.DocumentManager.MdiActiveDocument;
                 if (doc != null && doc.Database == br.Database)
                 {
@@ -854,7 +1006,7 @@ namespace HvacDuctPlugin
                         Doc = doc,
                         EntityId = br.ObjectId,
                         Kind = glyph.Kind,
-                        Offset = new Vector3d(offset.X, offset.Y, 0.0),
+                        Offset = delta2d,
                         AxisDir = dir,
                         OrigStart = glyph.OrigStart,
                         OrigEnd = glyph.OrigEnd,
@@ -868,7 +1020,8 @@ namespace HvacDuctPlugin
 
         private static MepSmartGripGlyph MakeGlyph(
             SmartGripKind kind, Point3d pt, ObjectId id, Vector3d dir,
-            Point3d s, Point3d e, double lenDrw, double wMm, double hMm, bool isSmart)
+            Point3d s, Point3d e, double lenDrw, double wMm, double hMm,
+            bool isSmart, bool isElbow, List<CachedConnectedRun> connectedRuns)
         {
             return new MepSmartGripGlyph
             {
@@ -881,20 +1034,25 @@ namespace HvacDuctPlugin
                 OrigLengthDrw = lenDrw,
                 OrigWidthMm = wMm,
                 OrigHeightMm = hMm,
-                IsSmartBlock = isSmart
+                IsSmartBlock = isSmart,
+                IsElbow = isElbow,
+                ConnectedRuns = connectedRuns
             };
         }
     }
 
     // =========================================================================
-    // 4. محرك الإظهار الفوري عند التمرير بالماوس (Hover Indicators via PointMonitor + TransientManager)
-    //    بمجرد الإشارة بالماوس على أي قطعة صاج أو اكسسوار تظهر أسهم السحب و(+) والتفاصيل فوراً!
+    // 5. محرك الإظهار الفوري عند التمرير بالماوس (Throttled, Zero-Lag Hover Manager)
+    //    يتوقف تلقائياً أثناء التحديد أو السحب لضمان أقصى سلاسة 60-FPS!
     // =========================================================================
     public static class MepSmartHoverManager
     {
         private static readonly HashSet<Document> _hookedDocs = new HashSet<Document>();
         private static readonly List<Entity> _activeTransients = new List<Entity>();
         private static ObjectId _lastHoveredId = ObjectId.Null;
+        private static bool _hasImpliedSelection;
+        private static bool _isDraggingGrip;
+        private static int _lastTickMs;
 
         public static void Register()
         {
@@ -912,22 +1070,41 @@ namespace HvacDuctPlugin
             try
             {
                 ClearTransients();
+                MepSmartDragPreviewManager.Clear();
                 AcadApp.DocumentManager.DocumentCreated -= OnDocCreated;
                 AcadApp.DocumentManager.DocumentActivated -= OnDocActivated;
                 foreach (var d in _hookedDocs.ToList())
                 {
                     try { d.Editor.PointMonitor -= OnPointMonitor; } catch { }
                     try { d.CommandWillStart -= OnCommandWillStart; } catch { }
+                    try { d.CommandEnded -= OnCommandEnded; } catch { }
+                    try { d.CommandCancelled -= OnCommandEnded; } catch { }
+                    try { d.ImpliedSelectionChanged -= OnImpliedSelectionChanged; } catch { }
                 }
                 _hookedDocs.Clear();
             }
             catch { }
         }
 
+        public static void BeginDragSuppression()
+        {
+            _isDraggingGrip = true;
+            if (_activeTransients.Count > 0) ClearTransients();
+        }
+
+        public static void EndDragSuppression()
+        {
+            _isDraggingGrip = false;
+            MepSmartDragPreviewManager.Clear();
+        }
+
         private static void OnDocCreated(object sender, DocumentCollectionEventArgs e) => AttachToDoc(e?.Document);
         private static void OnDocActivated(object sender, DocumentCollectionEventArgs e)
         {
             ClearTransients();
+            MepSmartDragPreviewManager.Clear();
+            _isDraggingGrip = false;
+            _hasImpliedSelection = false;
             AttachToDoc(e?.Document);
         }
 
@@ -938,6 +1115,9 @@ namespace HvacDuctPlugin
             {
                 doc.Editor.PointMonitor += OnPointMonitor;
                 doc.CommandWillStart += OnCommandWillStart;
+                doc.CommandEnded += OnCommandEnded;
+                doc.CommandCancelled += OnCommandEnded;
+                doc.ImpliedSelectionChanged += OnImpliedSelectionChanged;
                 _hookedDocs.Add(doc);
             }
             catch { }
@@ -948,16 +1128,51 @@ namespace HvacDuctPlugin
             ClearTransients();
         }
 
+        private static void OnCommandEnded(object sender, CommandEventArgs e)
+        {
+            _isDraggingGrip = false;
+            MepSmartDragPreviewManager.Clear();
+        }
+
+        private static void OnImpliedSelectionChanged(object sender, EventArgs e)
+        {
+            try
+            {
+                _isDraggingGrip = false;
+                MepSmartDragPreviewManager.Clear();
+                Document doc = sender as Document ?? AcadApp.DocumentManager.MdiActiveDocument;
+                if (doc == null) { _hasImpliedSelection = false; return; }
+                PromptSelectionResult psr = doc.Editor.SelectImplied();
+                _hasImpliedSelection = (psr.Status == PromptStatus.OK && psr.Value != null && psr.Value.Count > 0);
+                if (_hasImpliedSelection)
+                    ClearTransients();
+            }
+            catch { _hasImpliedSelection = false; }
+        }
+
         private static void OnPointMonitor(object sender, PointMonitorEventArgs e)
         {
             try
             {
+                // توقف فوري بدون أي معالجة عند السحب أو وجود عنصر محدد بالفعل (0ms overhead!)
+                if (_isDraggingGrip || _hasImpliedSelection)
+                {
+                    if (_activeTransients.Count > 0) ClearTransients();
+                    return;
+                }
+
                 Document doc = AcadApp.DocumentManager.MdiActiveDocument;
                 if (doc == null || !string.IsNullOrEmpty(doc.CommandInProgress))
                 {
                     if (_activeTransients.Count > 0) ClearTransients();
                     return;
                 }
+
+                // تقنين التحديث إلى ~70 مللي ثانية لضمان سلاسة فائقة لحركة الماوس
+                int now = Environment.TickCount;
+                if (unchecked(now - _lastTickMs) < 70)
+                    return;
+                _lastTickMs = now;
 
                 FullSubentityPath[] picked = e.Context.GetPickedEntities();
                 ObjectId hitId = ObjectId.Null;
@@ -990,10 +1205,13 @@ namespace HvacDuctPlugin
                             double lenM = def.LengthDrw * MepFlowSettings.Current.DrawingToMm / 1000.0;
                             string sizeTxt = def.Shape == "ROUND" || def.Kind.StartsWith("PIPE")
                                 ? $"Ø{def.WidthMm:0} mm" : $"{def.WidthMm:0}×{def.HeightMm:0} mm";
+                            string extraHint = def.IsElbow
+                                ? "Click to Drag Elbow smoothly with connected Ducts/Pipes"
+                                : "Click to Drag / Stretch / Resize / + Continue";
                             e.AppendToolTipText(
                                 $"MEP FLOW Smart {def.Kind} | {def.SystemName}\n" +
-                                $"Size: {sizeTxt}  |  Length: {lenM:0.00} m  |  {def.Spec}\n" +
-                                $"BOD: {(def.StartZBottomMm >= 0 ? "+" : "")}{def.StartZBottomMm:0} mm  (Click to Drag / Stretch / Resize / + Continue)");
+                                $"Size: {sizeTxt}  |  {(def.IsElbow ? $"R={def.LengthDrw * MepFlowSettings.Current.DrawingToMm:0} mm" : $"Length: {lenM:0.00} m")}  |  {def.Spec}\n" +
+                                $"BOD: {(def.StartZBottomMm >= 0 ? "+" : "")}{def.StartZBottomMm:0} mm  ({extraHint})");
 
                             if (hitId != _lastHoveredId)
                             {
@@ -1026,34 +1244,38 @@ namespace HvacDuctPlugin
         private static void DrawSmartHoverGlyphs(BlockReference br, SmartMepDef def)
         {
             ClearTransients();
-            if (!def.IsStraightDuct && !def.IsStraightPipe && !def.IsFlex) return;
-
             double sc = MepFlowSettings.Current.MmToDrawing;
-            Point3d s = def.GetWorldStart(br);
-            Point3d e = def.GetWorldEnd(br);
-            Vector3d dir = def.GetWorldDir(br);
-            Vector3d perp = new Vector3d(-dir.Y, dir.X, 0.0);
-            Point3d mid = s + (e - s) * 0.5;
             double hw = (def.WidthMm * 0.5) * sc;
             double sz = Math.Max(48.0 * sc, Math.Min(110.0 * sc, hw * 0.38));
 
-            // أسهم التطويل السماوية على الطرفين
-            AddArrowTransient(s, -dir, sz, 4);
-            AddArrowTransient(e, dir, sz, 4);
+            if (def.IsElbow)
+            {
+                Point3d mid = def.GetWorldArcMid(br);
+                Vector3d dir = def.GetWorldDir(br);
+                Vector3d perp = new Vector3d(-dir.Y, dir.X, 0.0);
+                AddDiamondTransient(mid, dir, perp, sz * 0.9, 5);
+                return;
+            }
 
-            // معيّن التحريك في المنتصف
-            AddDiamondTransient(mid, dir, perp, sz * 0.85, 5);
+            if (!def.IsStraightDuct && !def.IsStraightPipe && !def.IsFlex) return;
+
+            Point3d s = def.GetWorldStart(br);
+            Point3d e = def.GetWorldEnd(br);
+            Vector3d d = def.GetWorldDir(br);
+            Vector3d p = new Vector3d(-d.Y, d.X, 0.0);
+            Point3d c = s + (e - s) * 0.5;
+
+            AddArrowTransient(s, -d, sz, 4);
+            AddArrowTransient(e, d, sz, 4);
+            AddDiamondTransient(c, d, p, sz * 0.85, 5);
 
             if (def.IsStraightDuct)
             {
-                // أسهُم تعديل العرض الصفراء على الجانبين
-                AddArrowTransient(mid + perp * hw, perp, sz * 0.85, 2);
-                AddArrowTransient(mid - perp * hw, -perp, sz * 0.85, 2);
-
-                // دائرتا (+) الخضراوان في الطرفين
+                AddArrowTransient(c + p * hw, p, sz * 0.85, 2);
+                AddArrowTransient(c - p * hw, -p, sz * 0.85, 2);
                 double pOff = Math.Max(140.0 * sc, sz * 2.2);
-                AddPlusTransient(s - dir * pOff, dir, perp, sz * 0.8, 3);
-                AddPlusTransient(e + dir * pOff, dir, perp, sz * 0.8, 3);
+                AddPlusTransient(s - d * pOff, d, p, sz * 0.8, 3);
+                AddPlusTransient(e + d * pOff, d, p, sz * 0.8, 3);
             }
         }
 
@@ -1139,10 +1361,20 @@ namespace HvacDuctPlugin
     }
 
     // =========================================================================
-    // 5. النواة الذكية للمزامنة الفورية بعد السحب (Rebuild + Accessories + Elbows + Connected Branches + Flex)
+    // 6. النواة الذكية للمزامنة الشبكية الشاملة (Elbow + Straight Duct/Pipe + Accessories + Flex)
     // =========================================================================
     internal static class MepSmartSyncKernel
     {
+        private class SmartNodeInfo
+        {
+            public ObjectId Id;
+            public BlockReference Br;
+            public SmartMepDef Def;
+            public Point3d S;
+            public Point3d E;
+            public Vector3d Dir;
+        }
+
         public static void ApplySmartGripSync(PendingSmartGripSync op)
         {
             Database db = op.Doc.Database;
@@ -1155,7 +1387,7 @@ namespace HvacDuctPlugin
                 BlockReference br = tr.GetObject(op.EntityId, OpenMode.ForWrite) as BlockReference;
                 if (br == null) { tr.Commit(); return; }
 
-                // (أ) كائن صاج / ماسورة / فليكس ذكي
+                // (أ) كائن صاج / كوع / مسلوب / ماسورة / فليكس ذكي
                 if (SmartMepDef.TryRead(br, out SmartMepDef def))
                 {
                     Point3d oldS = op.OrigStart;
@@ -1164,9 +1396,20 @@ namespace HvacDuctPlugin
                     Vector3d perp = new Vector3d(-dir.Y, dir.X, 0.0);
                     double oldW = def.WidthMm;
 
+                    // 1. حالة تحريك كوع ذكي (DUCT_ELBOW / PIPE_ELBOW) — يسحب ويمد القطعتين المتصلتين به بسلاسة كاملة!
+                    if (def.IsElbow && op.Kind == SmartGripKind.CenterMove)
+                    {
+                        SyncElbowMoveFullNetwork(tr, db, br, def, oldS, oldE, op.Offset, sc);
+                        tr.Commit();
+                        RefreshSelectionGrips(op.Doc, op.EntityId);
+                        return;
+                    }
+
+                    // 2. حالة تحريك أو تطويل أو تعديل مقاس صاج أو ماسورة مستقيمة
                     Point3d newS = oldS;
                     Point3d newE = oldE;
                     Vector3d bodyMove = new Vector3d(0.0, 0.0, 0.0);
+                    bool needGeometryRebuild = false;
 
                     if (op.Kind == SmartGripKind.DuctEndStretch)
                     {
@@ -1174,6 +1417,7 @@ namespace HvacDuctPlugin
                         double newLen = Math.Max(60.0 * sc, op.OrigLengthDrw + along);
                         newE = oldS + dir * newLen;
                         def.LengthDrw = newLen;
+                        needGeometryRebuild = true;
                     }
                     else if (op.Kind == SmartGripKind.DuctStartStretch)
                     {
@@ -1182,12 +1426,14 @@ namespace HvacDuctPlugin
                         double newLen = op.OrigLengthDrw - clamped;
                         newS = oldS + dir * clamped;
                         def.LengthDrw = newLen;
+                        needGeometryRebuild = true;
                     }
                     else if (op.Kind == SmartGripKind.CenterMove)
                     {
                         bodyMove = op.Offset;
                         newS = oldS + bodyMove;
                         newE = oldE + bodyMove;
+                        needGeometryRebuild = false; // نقل فوري بدون إعادة بناء البلوك!
                     }
                     else if (op.Kind == SmartGripKind.DuctResizeLeft || op.Kind == SmartGripKind.DuctResizeRight)
                     {
@@ -1202,21 +1448,30 @@ namespace HvacDuctPlugin
                             def.Shape == "ROUND" ? MepDuctShape.Round : MepDuctShape.Rectangular,
                             MepFlowSettings.Current.DuctPressureClass, def.Material);
                         def.Spec = $"GA{sm.GaugeNumber}";
+                        needGeometryRebuild = true;
                     }
 
-                    // إعادة بناء البلوك الذكي النظيف بـ Scale 1:1 مع التاج المحدّث والفلانشات والعزل!
-                    double newRot = Math.Atan2(dir.Y, dir.X);
-                    SmartMepBlockFactory.RebuildSmartBlock(tr, db, br, def, newS, newRot, sc);
+                    if (needGeometryRebuild)
+                    {
+                        double newRot = Math.Atan2(dir.Y, dir.X);
+                        SmartMepBlockFactory.RebuildSmartBlock(tr, db, br, def, newS, newRot, sc);
+                    }
+                    else
+                    {
+                        br.UpgradeOpen();
+                        br.Position = new Point3d(newS.X, newS.Y, 0.0);
+                        br.ScaleFactors = new Scale3d(1.0, 1.0, 1.0);
+                        br.RecordGraphicsModified(true);
+                    }
 
-                    // مزامنة الاكسسوارات المحمولة + الأكواع المتصلة + الفروع العمودية المتصلة!
-                    SyncConnectedNetworkAfterDuctEdit(tr, db, br.ObjectId, def, oldS, oldE, newS, newE, oldW, bodyMove, op.Kind, sc);
+                    SyncStraightRunConnectedNetwork(tr, db, br.ObjectId, def, oldS, oldE, newS, newE, oldW, bodyMove, op.Kind, sc);
 
                     tr.Commit();
-                    op.Doc.Editor.UpdateScreen();
+                    RefreshSelectionGrips(op.Doc, op.EntityId);
                     return;
                 }
 
-                // (ب) اكسسوار / ديفيوزر / دامبر / محبس ذكي!
+                // (ب) اكسسوار / ديفيوزر / دامبر / محبس ذكي
                 if (MepSmartBlockGripOverrule.IsMepAccessoryBlock(br))
                 {
                     Vector3d disp = op.Kind == SmartGripKind.CenterMove
@@ -1227,11 +1482,10 @@ namespace HvacDuctPlugin
                     br.Position = new Point3d(newPos.X, newPos.Y, br.Position.Z);
                     br.RecordGraphicsModified(true);
 
-                    // تحريك التاج القريب + تمديد أي وصلة مرنة (Smart Flex) متصلة بالديفيوزر تلقائياً!
                     SyncAccessoryTagAndConnectedFlex(tr, db, br.ObjectId, op.OrigStart, newPos, disp, sc);
 
                     tr.Commit();
-                    op.Doc.Editor.UpdateScreen();
+                    RefreshSelectionGrips(op.Doc, op.EntityId);
                     return;
                 }
 
@@ -1239,133 +1493,348 @@ namespace HvacDuctPlugin
             }
         }
 
-        private static void SyncConnectedNetworkAfterDuctEdit(
+        private static void RefreshSelectionGrips(Document doc, ObjectId entityId)
+        {
+            if (doc == null || entityId.IsNull) return;
+            try
+            {
+                doc.Editor.SetImpliedSelection(new[] { entityId });
+                doc.Editor.UpdateScreen();
+            }
+            catch { }
+        }
+
+        private static List<SmartNodeInfo> ScanSmartNetwork(Transaction tr, Database db, ObjectId skipId)
+        {
+            var nodes = new List<SmartNodeInfo>();
+            BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForRead);
+            foreach (ObjectId oid in space)
+            {
+                if (oid.IsNull || oid.IsErased || oid == skipId) continue;
+                if (!(tr.GetObject(oid, OpenMode.ForRead) is BlockReference obr)) continue;
+                if (!SmartMepDef.TryRead(obr, out SmartMepDef odef)) continue;
+                nodes.Add(new SmartNodeInfo
+                {
+                    Id = oid,
+                    Br = obr,
+                    Def = odef,
+                    S = odef.GetWorldStart(obr),
+                    E = odef.GetWorldEnd(obr),
+                    Dir = odef.GetWorldDir(obr)
+                });
+            }
+            return nodes;
+        }
+
+        /// <summary>
+        /// تحريك الكوع الذكي مع تمديد/تقصير وانزلاق القطعتين المتصلتين به تلقائياً + استمرار الربط عند الطرفين البعيدين!
+        /// </summary>
+        private static void SyncElbowMoveFullNetwork(
+            Transaction tr, Database db, BlockReference elbowBr, SmartMepDef elbowDef,
+            Point3d oldT1, Point3d oldT2, Vector3d requestedDelta, double sc)
+        {
+            bool isPipeFamily = elbowDef.Kind == "PIPE_ELBOW";
+            double joinTol = Math.Max(65.0 * sc, (elbowDef.WidthMm * 0.5) * sc * 0.35);
+            var nodes = ScanSmartNetwork(tr, db, elbowBr.ObjectId);
+
+            // إيجاد القطعتين المستقيمتين المتصلتين بالكوع عند oldT1 و oldT2
+            var connectedRuns = new List<(SmartNodeInfo Node, bool TouchAtEnd, Point3d OldJoint)>();
+            foreach (var n in nodes)
+            {
+                if (isPipeFamily ? !n.Def.IsStraightPipe : !n.Def.IsStraightDuct) continue;
+                if (n.E.DistanceTo(oldT1) <= joinTol)
+                    connectedRuns.Add((n, true, oldT1));
+                else if (n.S.DistanceTo(oldT1) <= joinTol)
+                    connectedRuns.Add((n, false, oldT1));
+                else if (n.E.DistanceTo(oldT2) <= joinTol)
+                    connectedRuns.Add((n, true, oldT2));
+                else if (n.S.DistanceTo(oldT2) <= joinTol)
+                    connectedRuns.Add((n, false, oldT2));
+            }
+
+            // ضبط حدود الحركة (Clamping) حتى لا تنقلب أي قطعة صاج أو تصغر عن 60 مم
+            var cachedForClamp = connectedRuns.Select(c => new CachedConnectedRun
+            {
+                Start = c.Node.S, End = c.Node.E, Dir = c.Node.Dir,
+                LengthDrw = c.Node.Def.LengthDrw, WidthMm = c.Node.Def.WidthMm,
+                TouchAtEnd = c.TouchAtEnd
+            }).ToList();
+            Vector3d safeDelta = MepSmartBlockGripOverrule.ClampElbowMoveDelta(requestedDelta, cachedForClamp, sc);
+
+            // تحريك الكوع نفسه بدقة تامة (بدون إعادة بناء البلوك!)
+            Point3d newT1 = oldT1 + safeDelta;
+            elbowBr.UpgradeOpen();
+            elbowBr.Position = new Point3d(newT1.X, newT1.Y, 0.0);
+            elbowBr.ScaleFactors = new Scale3d(1.0, 1.0, 1.0);
+            elbowBr.RecordGraphicsModified(true);
+
+            var visited = new HashSet<ObjectId> { elbowBr.ObjectId };
+
+            // تحديث كل قطعة متصلة بالكوع (تطويل على محورها + إزاحة جانبية إن وُجدت + تحريك اكسسواراتها + استمرار الربط عند طرفها الآخر!)
+            foreach (var c in connectedRuns)
+            {
+                ApplyJointDisplacementToRun(tr, db, nodes, visited, c.Node, c.TouchAtEnd, safeDelta, sc);
+            }
+        }
+
+        private static void ApplyJointDisplacementToRun(
+            Transaction tr, Database db, List<SmartNodeInfo> allNodes, HashSet<ObjectId> visited,
+            SmartNodeInfo run, bool touchAtEnd, Vector3d jointDelta, double sc)
+        {
+            if (!visited.Add(run.Id)) return;
+            if (jointDelta.Length < 1e-4) return;
+
+            double along = jointDelta.DotProduct(run.Dir);
+            Vector3d side = jointDelta - run.Dir * along;
+            double minLen = 60.0 * sc;
+
+            Point3d oldS = run.S;
+            Point3d oldE = run.E;
+            Point3d newS, newE;
+            double newLen;
+
+            if (touchAtEnd)
+            {
+                newS = oldS + side;
+                newLen = Math.Max(minLen, run.Def.LengthDrw + along);
+                newE = newS + run.Dir * newLen;
+            }
+            else
+            {
+                double clampedAlong = Math.Min(along, run.Def.LengthDrw - minLen);
+                newLen = run.Def.LengthDrw - clampedAlong;
+                newS = oldS + side + run.Dir * clampedAlong;
+                newE = oldE + side;
+            }
+
+            bool lenChanged = Math.Abs(newLen - run.Def.LengthDrw) > 1e-3;
+            run.Def.LengthDrw = newLen;
+            if (lenChanged)
+            {
+                SmartMepBlockFactory.RebuildSmartBlock(tr, db, run.Br, run.Def, newS, run.Br.Rotation, sc);
+            }
+            else
+            {
+                run.Br.UpgradeOpen();
+                run.Br.Position = new Point3d(newS.X, newS.Y, 0.0);
+                run.Br.ScaleFactors = new Scale3d(1.0, 1.0, 1.0);
+                run.Br.RecordGraphicsModified(true);
+            }
+
+            // تحريك الاكسسوارات والدمابر المحمولة على هذه القطعة بالإزاحة الجانبية side
+            if (side.Length > 1e-3)
+            {
+                MoveHostedAccessoriesOnRun(tr, db, run.Id, oldS, oldE, run.Def.WidthMm, side, sc);
+
+                // إذا كان الطرف البعيد لهذه القطعة متصلاً بكوع آخر -> نحرك الكوع البعيد بـ side ونمد القطعة المتعامدة بعده!
+                Point3d farOldPt = touchAtEnd ? oldS : oldE;
+                double joinTol = Math.Max(65.0 * sc, (run.Def.WidthMm * 0.5) * sc * 0.35);
+                bool isPipe = run.Def.IsStraightPipe;
+
+                foreach (var n in allNodes)
+                {
+                    if (visited.Contains(n.Id)) continue;
+                    if (!n.Def.IsElbow) continue;
+                    if (isPipe ? (n.Def.Kind != "PIPE_ELBOW") : (n.Def.Kind != "DUCT_ELBOW")) continue;
+
+                    bool fAtS = n.S.DistanceTo(farOldPt) <= joinTol;
+                    bool fAtE = !fAtS && n.E.DistanceTo(farOldPt) <= joinTol;
+                    if (!fAtS && !fAtE) continue;
+
+                    visited.Add(n.Id);
+                    n.Br.UpgradeOpen();
+                    n.Br.Position = new Point3d(n.S.X + side.X, n.S.Y + side.Y, 0.0);
+                    n.Br.RecordGraphicsModified(true);
+
+                    Point3d otherElbowPt = fAtS ? n.E : n.S;
+                    foreach (var nextRun in allNodes)
+                    {
+                        if (visited.Contains(nextRun.Id)) continue;
+                        if (isPipe ? !nextRun.Def.IsStraightPipe : !nextRun.Def.IsStraightDuct) continue;
+                        if (nextRun.E.DistanceTo(otherElbowPt) <= joinTol)
+                        {
+                            ApplyJointDisplacementToRun(tr, db, allNodes, visited, nextRun, true, side, sc);
+                            break;
+                        }
+                        if (nextRun.S.DistanceTo(otherElbowPt) <= joinTol)
+                        {
+                            ApplyJointDisplacementToRun(tr, db, allNodes, visited, nextRun, false, side, sc);
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        private static void SyncStraightRunConnectedNetwork(
             Transaction tr, Database db, ObjectId selfId, SmartMepDef selfDef,
             Point3d oldS, Point3d oldE, Point3d newS, Point3d newE, double oldWMm,
             Vector3d bodyMove, SmartGripKind kind, double sc)
         {
-            BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForRead);
-            Vector3d dir = (oldE - oldS).Length > 1e-3 ? (oldE - oldS).GetNormal() : Vector3d.XAxis;
-            Vector3d perp = new Vector3d(-dir.Y, dir.X, 0.0);
-            double oldLen = oldS.DistanceTo(oldE);
-            double oldHalfW = (oldWMm * 0.5) * sc;
-            double joinTol = Math.Max(65.0 * sc, oldHalfW * 0.35);
+            bool isPipe = selfDef.IsStraightPipe;
+            double joinTol = Math.Max(65.0 * sc, (oldWMm * 0.5) * sc * 0.35);
+            var nodes = ScanSmartNetwork(tr, db, selfId);
+            var visited = new HashSet<ObjectId> { selfId };
 
-            var hostedAccessories = new List<BlockReference>();
-            var attachedElbows = new List<(BlockReference ElbowBr, SmartMepDef ElbowDef, Point3d OtherEndPt)>();
-            var allStraightSmart = new List<(BlockReference Br, SmartMepDef Def, Point3d S, Point3d E, Vector3d Dir)>();
-
-            foreach (ObjectId oid in space)
-            {
-                if (oid.IsNull || oid.IsErased || oid == selfId) continue;
-                if (!(tr.GetObject(oid, OpenMode.ForRead) is BlockReference obr)) continue;
-
-                if (SmartMepDef.TryRead(obr, out SmartMepDef odef))
-                {
-                    Point3d os = odef.GetWorldStart(obr);
-                    Point3d oe = odef.GetWorldEnd(obr);
-
-                    if (odef.IsElbow && kind == SmartGripKind.CenterMove)
-                    {
-                        bool touchS = (os.DistanceTo(oldS) <= joinTol || os.DistanceTo(oldE) <= joinTol);
-                        bool touchE = (oe.DistanceTo(oldS) <= joinTol || oe.DistanceTo(oldE) <= joinTol);
-                        if (touchS || touchE)
-                        {
-                            Point3d otherEnd = touchS ? oe : os;
-                            attachedElbows.Add((obr, odef, otherEnd));
-                        }
-                    }
-                    else if ((odef.IsStraightDuct && selfDef.IsStraightDuct) || (odef.IsStraightPipe && selfDef.IsStraightPipe))
-                    {
-                        allStraightSmart.Add((obr, odef, os, oe, odef.GetWorldDir(obr)));
-                    }
-                    continue;
-                }
-
-                // اكسسوارات مركّبة على الدكت/الماسورة (دمابر / محابس / جريلات)
-                if (MepSmartBlockGripOverrule.IsMepAccessoryBlock(obr))
-                {
-                    Point3d bp = new Point3d(obr.Position.X, obr.Position.Y, 0.0);
-                    double t = (bp - oldS).DotProduct(dir);
-                    double lat = Math.Abs((bp - oldS).DotProduct(perp));
-                    if (t >= -120.0 * sc && t <= oldLen + 120.0 * sc && lat <= oldHalfW + 140.0 * sc)
-                        hostedAccessories.Add(obr);
-                }
-            }
-
-            // 1. مزامنة الاكسسوارات المحمولة على الدكت (تحريك أو تغيير مقاس الدامبر!)
-            foreach (var acc in hostedAccessories)
-            {
-                acc.UpgradeOpen();
-                if (kind == SmartGripKind.CenterMove && bodyMove.Length > 1e-4)
-                {
-                    Point3d oldP = new Point3d(acc.Position.X, acc.Position.Y, 0.0);
-                    acc.TransformBy(Matrix3d.Displacement(bodyMove));
-                    SyncAccessoryTagAndConnectedFlex(tr, db, acc.ObjectId, oldP, oldP + bodyMove, bodyMove, sc);
-                }
-                else if ((kind == SmartGripKind.DuctResizeLeft || kind == SmartGripKind.DuctResizeRight) && oldWMm > 10.0)
-                {
-                    using (var rbAcc = acc.GetXDataForApplication(AccessoryXDataHelper.AppName))
-                    {
-                        if (rbAcc != null)
-                        {
-                            double ratio = selfDef.WidthMm / oldWMm;
-                            acc.ScaleFactors = new Scale3d(acc.ScaleFactors.X, acc.ScaleFactors.Y * ratio, acc.ScaleFactors.Z);
-                        }
-                    }
-                }
-                acc.RecordGraphicsModified(true);
-            }
-
-            // 2. عند السحب الجانبي (CenterMove): تحريك الأكواع المتصلة + تطويل/تقصير الدكتات العمودية المتصلة تلقائياً!
+            // 1. الاكسسوارات المحمولة على الصاج/الماسورة
             if (kind == SmartGripKind.CenterMove && bodyMove.Length > 1e-4)
             {
-                var movedAnchors = new List<(Point3d OldAnchor, Point3d NewAnchor)>
-                {
-                    (oldS, newS),
-                    (oldE, newE)
-                };
+                MoveHostedAccessoriesOnRun(tr, db, selfId, oldS, oldE, oldWMm, bodyMove, sc);
+            }
+            else if ((kind == SmartGripKind.DuctResizeLeft || kind == SmartGripKind.DuctResizeRight) && oldWMm > 10.0)
+            {
+                ScaleHostedDampersOnRun(tr, db, selfId, oldS, oldE, oldWMm, selfDef.WidthMm, sc);
 
-                foreach (var elb in attachedElbows)
+                // تحديث عرض الأكواع الملاصقة للصاج عند تغيير مقاس الصاج بالسحب!
+                if (selfDef.IsStraightDuct)
                 {
-                    elb.ElbowBr.UpgradeOpen();
-                    elb.ElbowBr.TransformBy(Matrix3d.Displacement(bodyMove));
-                    elb.ElbowBr.RecordGraphicsModified(true);
-                    movedAnchors.Add((elb.OtherEndPt, elb.OtherEndPt + bodyMove));
+                    foreach (var n in nodes)
+                    {
+                        if (n.Def.Kind != "DUCT_ELBOW") continue;
+                        if (Math.Abs(n.Def.WidthMm - oldWMm) > 1.0) continue;
+                        bool touches = n.S.DistanceTo(oldS) <= joinTol || n.S.DistanceTo(oldE) <= joinTol
+                                    || n.E.DistanceTo(oldS) <= joinTol || n.E.DistanceTo(oldE) <= joinTol;
+                        if (!touches) continue;
+                        n.Def.WidthMm = selfDef.WidthMm;
+                        n.Def.Spec = selfDef.Spec;
+                        SmartMepBlockFactory.RebuildSmartBlock(tr, db, n.Br, n.Def, n.Br.Position, n.Br.Rotation, sc);
+                    }
+                }
+                return;
+            }
+
+            // 2. تحديد الأطراف التي تحركت ومقدار إزاحة كل طرف (سواء في CenterMove أو StartStretch أو EndStretch!)
+            var movedEnds = new List<(Point3d OldPt, Vector3d Delta)>();
+            if (kind == SmartGripKind.CenterMove && bodyMove.Length > 1e-4)
+            {
+                movedEnds.Add((oldS, bodyMove));
+                movedEnds.Add((oldE, bodyMove));
+            }
+            else if (kind == SmartGripKind.DuctStartStretch && newS.DistanceTo(oldS) > 1e-4)
+            {
+                movedEnds.Add((oldS, newS - oldS));
+            }
+            else if (kind == SmartGripKind.DuctEndStretch && newE.DistanceTo(oldE) > 1e-4)
+            {
+                movedEnds.Add((oldE, newE - oldE));
+            }
+
+            if (movedEnds.Count == 0) return;
+
+            // 3. تحريك الأكواع الملاصقة للأطراف المتحركة + تمديد/تحريك القطع المتعامدة المتصلة بها (حتى مع السحب المائل!)
+            foreach (var me in movedEnds)
+            {
+                bool foundElbow = false;
+                foreach (var n in nodes)
+                {
+                    if (visited.Contains(n.Id) || !n.Def.IsElbow) continue;
+                    if (isPipe ? (n.Def.Kind != "PIPE_ELBOW") : (n.Def.Kind != "DUCT_ELBOW")) continue;
+
+                    bool atS = n.S.DistanceTo(me.OldPt) <= joinTol;
+                    bool atE = !atS && n.E.DistanceTo(me.OldPt) <= joinTol;
+                    if (!atS && !atE) continue;
+
+                    foundElbow = true;
+                    visited.Add(n.Id);
+                    n.Br.UpgradeOpen();
+                    n.Br.Position = new Point3d(n.S.X + me.Delta.X, n.S.Y + me.Delta.Y, 0.0);
+                    n.Br.RecordGraphicsModified(true);
+
+                    Point3d otherEnd = atS ? n.E : n.S;
+                    foreach (var adj in nodes)
+                    {
+                        if (visited.Contains(adj.Id)) continue;
+                        if (isPipe ? !adj.Def.IsStraightPipe : !adj.Def.IsStraightDuct) continue;
+                        if (adj.E.DistanceTo(otherEnd) <= joinTol)
+                        {
+                            ApplyJointDisplacementToRun(tr, db, nodes, visited, adj, true, me.Delta, sc);
+                            break;
+                        }
+                        if (adj.S.DistanceTo(otherEnd) <= joinTol)
+                        {
+                            ApplyJointDisplacementToRun(tr, db, nodes, visited, adj, false, me.Delta, sc);
+                            break;
+                        }
+                    }
                 }
 
-                // تطويل/تقصير أي قطعة صاج/ماسورة عمودية متصلة بالأكواع أو بأطراف الصاج
-                foreach (var adj in allStraightSmart)
+                // إذا كان هناك فرع متصل مباشرة بدون كوع عند الطرف المتحرك
+                if (!foundElbow)
                 {
-                    if (Math.Abs(adj.Dir.DotProduct(dir)) > 0.35) continue; // فقط القطع العمودية المتصلة
-
-                    foreach (var anc in movedAnchors)
+                    foreach (var adj in nodes)
                     {
-                        bool atStart = adj.S.DistanceTo(anc.OldAnchor) <= joinTol;
-                        bool atEnd = adj.E.DistanceTo(anc.OldAnchor) <= joinTol;
-                        if (!atStart && !atEnd) continue;
-
-                        double stretch = (anc.NewAnchor - anc.OldAnchor).DotProduct(adj.Dir);
-                        if (Math.Abs(stretch) < 1e-3) continue;
-
-                        Point3d adjNewS = adj.S;
-                        double adjNewLen = adj.Def.LengthDrw;
-
-                        if (atEnd)
-                        {
-                            adjNewLen = Math.Max(60.0 * sc, adj.Def.LengthDrw + stretch);
-                        }
-                        else
-                        {
-                            double clamped = Math.Min(stretch, adj.Def.LengthDrw - 60.0 * sc);
-                            adjNewS = adj.S + adj.Dir * clamped;
-                            adjNewLen = adj.Def.LengthDrw - clamped;
-                        }
-
-                        adj.Def.LengthDrw = adjNewLen;
-                        SmartMepBlockFactory.RebuildSmartBlock(tr, db, adj.Br, adj.Def, adjNewS, adj.Br.Rotation, sc);
-                        break;
+                        if (visited.Contains(adj.Id)) continue;
+                        if (isPipe ? !adj.Def.IsStraightPipe : !adj.Def.IsStraightDuct) continue;
+                        if (adj.E.DistanceTo(me.OldPt) <= joinTol)
+                            ApplyJointDisplacementToRun(tr, db, nodes, visited, adj, true, me.Delta, sc);
+                        else if (adj.S.DistanceTo(me.OldPt) <= joinTol)
+                            ApplyJointDisplacementToRun(tr, db, nodes, visited, adj, false, me.Delta, sc);
                     }
+                }
+            }
+        }
+
+        private static void MoveHostedAccessoriesOnRun(
+            Transaction tr, Database db, ObjectId runId, Point3d oldS, Point3d oldE, double runWMm, Vector3d moveVec, double sc)
+        {
+            double oldLen = oldS.DistanceTo(oldE);
+            if (oldLen < 1.0) return;
+            Vector3d dir = (oldE - oldS).GetNormal();
+            Vector3d perp = new Vector3d(-dir.Y, dir.X, 0.0);
+            double halfW = (runWMm * 0.5) * sc;
+
+            BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForRead);
+            foreach (ObjectId oid in space)
+            {
+                if (oid.IsNull || oid.IsErased || oid == runId) continue;
+                if (!(tr.GetObject(oid, OpenMode.ForRead) is BlockReference obr)) continue;
+                if (SmartMepDef.TryRead(obr, out _)) continue;
+                if (!MepSmartBlockGripOverrule.IsMepAccessoryBlock(obr)) continue;
+
+                Point3d bp = new Point3d(obr.Position.X, obr.Position.Y, 0.0);
+                double t = (bp - oldS).DotProduct(dir);
+                double lat = Math.Abs((bp - oldS).DotProduct(perp));
+                if (t >= -120.0 * sc && t <= oldLen + 120.0 * sc && lat <= halfW + 140.0 * sc)
+                {
+                    obr.UpgradeOpen();
+                    obr.TransformBy(Matrix3d.Displacement(moveVec));
+                    obr.RecordGraphicsModified(true);
+                    SyncAccessoryTagAndConnectedFlex(tr, db, obr.ObjectId, bp, bp + moveVec, moveVec, sc);
+                }
+            }
+        }
+
+        private static void ScaleHostedDampersOnRun(
+            Transaction tr, Database db, ObjectId runId, Point3d oldS, Point3d oldE, double oldWMm, double newWMm, double sc)
+        {
+            double oldLen = oldS.DistanceTo(oldE);
+            if (oldLen < 1.0 || oldWMm < 10.0) return;
+            Vector3d dir = (oldE - oldS).GetNormal();
+            Vector3d perp = new Vector3d(-dir.Y, dir.X, 0.0);
+            double halfW = (oldWMm * 0.5) * sc;
+            double ratio = newWMm / oldWMm;
+
+            BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForRead);
+            foreach (ObjectId oid in space)
+            {
+                if (oid.IsNull || oid.IsErased || oid == runId) continue;
+                if (!(tr.GetObject(oid, OpenMode.ForRead) is BlockReference obr)) continue;
+                if (SmartMepDef.TryRead(obr, out _)) continue;
+
+                using (var rbAcc = obr.GetXDataForApplication(AccessoryXDataHelper.AppName))
+                {
+                    if (rbAcc == null) continue;
+                }
+
+                Point3d bp = new Point3d(obr.Position.X, obr.Position.Y, 0.0);
+                double t = (bp - oldS).DotProduct(dir);
+                double lat = Math.Abs((bp - oldS).DotProduct(perp));
+                if (t >= -120.0 * sc && t <= oldLen + 120.0 * sc && lat <= halfW + 140.0 * sc)
+                {
+                    obr.UpgradeOpen();
+                    obr.ScaleFactors = new Scale3d(obr.ScaleFactors.X, obr.ScaleFactors.Y * ratio, obr.ScaleFactors.Z);
+                    obr.RecordGraphicsModified(true);
                 }
             }
         }
@@ -1384,7 +1853,6 @@ namespace HvacDuctPlugin
                 Entity e = tr.GetObject(oid, OpenMode.ForRead) as Entity;
                 if (e == null) continue;
 
-                // تمديد أي Smart Flex Duct متصل بهذا الديفيوزر تلقائياً!
                 if (e is BlockReference fbr && SmartMepDef.TryRead(fbr, out SmartMepDef fdef) && fdef.IsFlex)
                 {
                     Point3d fs = fdef.GetWorldStart(fbr);
@@ -1406,7 +1874,6 @@ namespace HvacDuctPlugin
                     continue;
                 }
 
-                // تحريك التاج المرافق للاكسسوار (مثل SCD-01)
                 if (e is MText mt && (mt.Layer == DuctGeometryBuilder.TagLayer || mt.Layer == PipeCatalog.PipeTagLayer))
                 {
                     double dt = mt.Location.DistanceTo(oldPos);
@@ -1423,7 +1890,7 @@ namespace HvacDuctPlugin
     }
 
     // =========================================================================
-    // 6. المدير العام لتفعيل Overrules + Hover + أحداث النقر على (+) والتدوير 90°
+    // 7. المدير العام لتفعيل Overrules + Hover + أحداث النقر على (+) والتدوير 90°
     // =========================================================================
     public static class MepSmartOverruleAndHoverHost
     {
@@ -1455,6 +1922,7 @@ namespace HvacDuctPlugin
             try
             {
                 MepSmartHoverManager.Unregister();
+                MepSmartDragPreviewManager.Clear();
                 if (_idleHooked)
                 {
                     AcadApp.Idle -= OnIdleFlush;
@@ -1507,6 +1975,7 @@ namespace HvacDuctPlugin
         {
             AcadApp.Idle -= OnIdleFlush;
             _idleHooked = false;
+            MepSmartHoverManager.EndDragSuppression();
 
             // 1. تنفيذ مزامنة السحب/التطويل/تعديل المقاس
             if (_pendingSyncs.Count > 0)
@@ -1554,7 +2023,7 @@ namespace HvacDuctPlugin
                 }
             }
 
-            // 3. تنفيذ نقرة زر (+) الأخضر على طرف الصاج (إكمال نفس المقاس / سلب / تفريعة)
+            // 3. تنفيذ نقرة زر (+) الأخضر على طرف الصاج
             if (PendingConnectorClick.HasValue)
             {
                 Document doc = AcadApp.DocumentManager.MdiActiveDocument;

@@ -457,6 +457,33 @@ namespace HvacDuctPlugin
             return s + GetWorldDir(br) * LengthDrw;
         }
 
+        public Point3d GetWorldArcMid(BlockReference br)
+        {
+            Point3d s = GetWorldStart(br);
+            if (IsElbow && TryParseElbowParams(out double rc, out double sweepRad, out bool isCcw))
+            {
+                Vector3d d1 = GetWorldDir(br);
+                Vector3d inw = isCcw ? new Vector3d(-d1.Y, d1.X, 0.0) : new Vector3d(d1.Y, -d1.X, 0.0);
+                Point3d ctr = s + inw * rc;
+                Vector3d v1 = s - ctr;
+                double a1 = Math.Atan2(v1.Y, v1.X);
+                double aMid = isCcw ? (a1 + sweepRad * 0.5) : (a1 - sweepRad * 0.5);
+                return new Point3d(ctr.X + rc * Math.Cos(aMid), ctr.Y + rc * Math.Sin(aMid), 0.0);
+            }
+            Point3d e = GetWorldEnd(br);
+            return s + (e - s) * 0.5;
+        }
+
+        public Vector3d GetWorldExitDir(BlockReference br)
+        {
+            if (IsElbow && TryParseElbowParams(out _, out double sweepRad, out bool isCcw))
+            {
+                double rot2 = isCcw ? (br.Rotation + sweepRad) : (br.Rotation - sweepRad);
+                return new Vector3d(Math.Cos(rot2), Math.Sin(rot2), 0.0);
+            }
+            return GetWorldDir(br);
+        }
+
         public bool TryParseElbowParams(out double rc, out double sweepRad, out bool isCcw)
         {
             rc = LengthDrw; sweepRad = Math.PI * 0.5; isCcw = true;
