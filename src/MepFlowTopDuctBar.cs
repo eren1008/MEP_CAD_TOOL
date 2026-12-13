@@ -6,25 +6,46 @@ using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Threading;
 using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.EditorInput;
 using Autodesk.AutoCAD.Geometry;
 using Autodesk.AutoCAD.Runtime;
+using Autodesk.Windows;
 using AcadApp = Autodesk.AutoCAD.ApplicationServices.Application;
-using AcadDockSides = Autodesk.AutoCAD.Windows.DockSides;
-using AcadPaletteSet = Autodesk.AutoCAD.Windows.PaletteSet;
-using AcadPaletteSetStyles = Autodesk.AutoCAD.Windows.PaletteSetStyles;
-using AcadTitleBarLoc = Autodesk.AutoCAD.Windows.PaletteSetTitleBarLocation;
 using WpfBrushes = System.Windows.Media.Brushes;
 using WpfColor = System.Windows.Media.Color;
 using WpfSolidColorBrush = System.Windows.Media.SolidColorBrush;
+using WpfWindow = System.Windows.Window;
 
 namespace HvacDuctPlugin
 {
-    internal static class NativeAcadFocusHelper
+    internal static class NativeAcadBarWin32
     {
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RECT
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool IsWindowVisible(IntPtr hWnd);
+
         [DllImport("user32.dll")]
         public static extern IntPtr SetFocus(IntPtr hWnd);
 
@@ -78,57 +99,53 @@ namespace HvacDuctPlugin
     }
 
     /// <summary>
-    /// الشريط العلوي الملتصق بأعلى أوتوكاد (Docked Top WPF UserControl inside PaletteSet):
-    /// يظل موجوداً وثابتاً أعلى مساحة الرسم ويعرض/يعدّل معلومات الصاج (W×H, BOD, SMACNA)
-    /// ومعلومات المواسير (DN, OD, Elev, Slope%) وتعديل المسلوب لحظياً.
+    /// شريط خيارات رفيع وبسيط بأسلوب الريفت (Revit Options Bar — ارتفاع 28px فقط):
+    /// يلتصق مباشرة تحت أدوات الرسم (الريبون) ويعرض ويعدّل مقاس الصاج والمواسير والمسلوب ببساطة.
     /// </summary>
-    public class MepTopBarControl : UserControl
+    public class MepSlimRevitBarWindow : WpfWindow
     {
-        private readonly Button _btnTabDuct;
-        private readonly Button _btnTabPipe;
-        private readonly TextBlock _lblModeBadge;
+        private readonly Border _outerBorder;
+        private readonly Button _btnDuct;
+        private readonly Button _btnPipe;
 
-        // 1. Duct panel
+        // 1. Duct (W × H | Elev | [C/L/R])
         private readonly StackPanel _ductPanel;
-        private readonly TextBlock _lblDuctSys;
         private readonly ComboBox _cmbW;
         private readonly TextBlock _lblX;
         private readonly ComboBox _cmbH;
         private readonly TextBox _txtBod;
-        private readonly TextBlock _lblDuctLen;
-        private readonly TextBlock _lblSmacna;
-        private readonly StackPanel _autoRedAlignWrap;
-        private readonly ComboBox _cmbAutoPlanAlign;
-        private readonly ComboBox _cmbAutoSecAlign;
+        private readonly ComboBox _cmbDrawAlign;
 
-        // 2. Pipe panel
+        // 2. Pipe (Ø | Elev | Slope%)
         private readonly StackPanel _pipePanel;
-        private readonly TextBlock _lblPipeSys;
-        private readonly TextBlock _lblPipeMat;
         private readonly ComboBox _cmbPipeDn;
-        private readonly TextBlock _lblPipeOd;
-        private readonly TextBlock _lblPipeElevTitle;
+        private readonly TextBlock _lblPipeElev;
         private readonly TextBox _txtPipeElev;
         private readonly TextBox _txtPipeSlope;
-        private readonly TextBlock _lblPipeLen;
 
-        // 3. Reducer panel
+        // 3. Reducer (From → W × H | [C/L/R])
         private readonly StackPanel _reducerPanel;
-        private readonly ComboBox _cmbRedOldW;
-        private readonly ComboBox _cmbRedOldH;
+        private readonly TextBlock _lblRedFrom;
         private readonly ComboBox _cmbRedNewW;
         private readonly ComboBox _cmbRedNewH;
-        private readonly ComboBox _cmbRedPlan;
-        private readonly ComboBox _cmbRedSec;
+        private readonly ComboBox _cmbRedAlign;
 
         private bool _updating;
+        private bool _userDragged;
+        private bool _userHidden;
         private double _origBodMm = 3200.0;
         private double _origPipeElevMm = 3200.0;
         private double _origPipeSlopePct = 0.0;
+        private double _redOldW = 500.0;
+        private double _redOldH = 300.0;
+        private int _redSecAlign = 2;
+        private double _lastAnchorX = double.NaN;
+        private double _lastAnchorY = double.NaN;
 
+        public bool AllowClose { get; set; }
         public TopBarMode CurrentMode { get; private set; } = TopBarMode.ReadyDuct;
 
-        public event Action<bool> ManualModeSwitched; // true = Duct, false = Pipe
+        public event Action<bool> ManualModeSwitched;
         public event Action<double, double, double, bool, ReducerPlanAlign, ReducerSectionAlign> DuctValuesCommitted;
         public event Action<double, double, bool, double, bool> PipeValuesCommitted;
         public event Action<double, double, double, double, ReducerPlanAlign, ReducerSectionAlign> ReducerValuesCommitted;
@@ -136,238 +153,197 @@ namespace HvacDuctPlugin
         private static readonly string[] StdDuctSizes =
         {
             "150", "200", "250", "300", "350", "400", "450", "500",
-            "550", "600", "700", "800", "900", "1000", "1200", "1400"
+            "550", "600", "700", "800", "900", "1000", "1200"
         };
 
         private static readonly string[] StdPipeDns =
         {
             "20", "25", "32", "40", "50", "65", "75", "80",
-            "100", "110", "125", "150", "160", "200", "250"
+            "100", "110", "125", "150", "160", "200"
         };
 
-        public MepTopBarControl()
+        public MepSlimRevitBarWindow()
         {
-            Height = 38;
-            MinHeight = 34;
-            Background = new WpfSolidColorBrush(WpfColor.FromRgb(22, 27, 36));
+            Title = "MEP Options Bar";
+            WindowStyle = WindowStyle.None;
+            ResizeMode = ResizeMode.NoResize;
+            ShowInTaskbar = false;
+            ShowActivated = false;
+            Height = 28;
+            SizeToContent = SizeToContent.Width;
+            AllowsTransparency = false;
+            Background = new WpfSolidColorBrush(WpfColor.FromRgb(34, 39, 48));
             Foreground = WpfBrushes.White;
 
-            var scroll = new ScrollViewer
+            Closing += (s, e) =>
             {
-                HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
-                VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
-                Background = new WpfSolidColorBrush(WpfColor.FromRgb(22, 27, 36))
+                if (!AllowClose)
+                {
+                    e.Cancel = true;
+                    _userHidden = true;
+                    Hide();
+                }
             };
 
-            var mainRow = new StackPanel
+            _outerBorder = new Border
             {
-                Orientation = Orientation.Horizontal,
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(8, 3, 8, 3)
+                Background = new WpfSolidColorBrush(WpfColor.FromRgb(34, 39, 48)),
+                BorderBrush = new WpfSolidColorBrush(WpfColor.FromRgb(70, 84, 104)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(4, 2, 4, 2)
             };
 
-            // أزرار التبديل السريع بين الصاج والمواسير في الشريط العلوي
-            _btnTabDuct = MakeSwitchBtn("Duct", true, () => ManualModeSwitched?.Invoke(true));
-            _btnTabPipe = MakeSwitchBtn("Pipe", false, () => ManualModeSwitched?.Invoke(false));
-            mainRow.Children.Add(_btnTabDuct);
-            mainRow.Children.Add(_btnTabPipe);
-
-            mainRow.Children.Add(MakeDivider());
-
-            _lblModeBadge = new TextBlock
-            {
-                Text = "DUCT READY",
-                FontSize = 11.0,
-                FontWeight = FontWeights.Bold,
-                Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(120, 220, 255)),
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(0, 0, 10, 0)
-            };
-            mainRow.Children.Add(_lblModeBadge);
-
-            // ================================================================
-            // 1. لوحة معلومات الصاج (Duct Bar)
-            // ================================================================
-            _ductPanel = new StackPanel
+            var row = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
                 VerticalAlignment = VerticalAlignment.Center
             };
 
-            _lblDuctSys = new TextBlock
+            // مقبض سحب صغير جداً (دبل كليك لإعادته تحت أدوات الرسم)
+            var grip = new TextBlock
             {
-                Text = "SA",
-                FontSize = 11.2,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(225, 236, 248)),
+                Text = "⋮",
+                FontSize = 12,
+                Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(120, 134, 152)),
                 VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(0, 0, 6, 0)
+                Margin = new Thickness(1, 0, 4, 0),
+                Cursor = Cursors.SizeAll,
+                ToolTip = "Drag to move | Double-click to snap under Ribbon"
             };
-            _ductPanel.Children.Add(_lblDuctSys);
+            grip.MouseLeftButtonDown += (s, e) =>
+            {
+                if (e.ClickCount == 2)
+                {
+                    _userDragged = false;
+                    SnapUnderDrawingTools(force: true);
+                    NativeAcadBarWin32.ReturnFocusToAutoCad();
+                    return;
+                }
+                try { _userDragged = true; DragMove(); } catch { }
+            };
+            row.Children.Add(grip);
 
-            _ductPanel.Children.Add(MakeLbl("W:"));
-            _cmbW = MakeEditableCombo(StdDuctSizes, "500", 66, OnDuctCommitTriggered);
+            // تبديل بسيط وصغير: Duct | Pipe
+            _btnDuct = MakeMiniTab("Duct", true, () => ManualModeSwitched?.Invoke(true));
+            _btnPipe = MakeMiniTab("Pipe", false, () => ManualModeSwitched?.Invoke(false));
+            row.Children.Add(_btnDuct);
+            row.Children.Add(_btnPipe);
+            row.Children.Add(MakeSep());
+
+            // ---------------- 1. شريط الصاج البسيط ----------------
+            _ductPanel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            _ductPanel.Children.Add(MakeLbl("W"));
+            _cmbW = MakeCompactCombo(StdDuctSizes, "500", 54, OnDuctCommitTriggered);
             _ductPanel.Children.Add(_cmbW);
 
-            _lblX = MakeLbl("× H:");
+            _lblX = MakeLbl("× H");
             _ductPanel.Children.Add(_lblX);
-            _cmbH = MakeEditableCombo(StdDuctSizes, "300", 66, OnDuctCommitTriggered);
+            _cmbH = MakeCompactCombo(StdDuctSizes, "300", 54, OnDuctCommitTriggered);
             _ductPanel.Children.Add(_cmbH);
 
-            _ductPanel.Children.Add(MakeLbl("BOD:"));
-            _txtBod = MakeNumBox("3200", 58, OnDuctCommitTriggered);
+            _ductPanel.Children.Add(MakeLbl("Elev"));
+            _txtBod = MakeCompactBox("3200", 48, OnDuctCommitTriggered);
             _ductPanel.Children.Add(_txtBod);
 
-            _lblDuctLen = new TextBlock
+            // محاذاة السلب التلقائي (تظهر فقط أثناء الرسم)
+            _cmbDrawAlign = new ComboBox
             {
-                Text = "",
-                FontSize = 10.9,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(255, 215, 125)),
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(8, 0, 2, 0),
+                Width = 42,
+                Height = 20,
+                FontSize = 10.5,
+                Margin = new Thickness(4, 0, 0, 0),
+                Padding = new Thickness(3, 0, 0, 0),
+                VerticalContentAlignment = VerticalAlignment.Center,
+                ToolTip = "Auto-Reducer Alignment: C=Concentric, L=Left, R=Right",
                 Visibility = System.Windows.Visibility.Collapsed
             };
-            _ductPanel.Children.Add(_lblDuctLen);
+            _cmbDrawAlign.Items.Add("C");
+            _cmbDrawAlign.Items.Add("L");
+            _cmbDrawAlign.Items.Add("R");
+            _cmbDrawAlign.SelectedIndex = 0;
+            _ductPanel.Children.Add(_cmbDrawAlign);
 
-            _lblSmacna = new TextBlock
-            {
-                Text = "GA24",
-                FontSize = 10.9,
-                FontWeight = FontWeights.Bold,
-                Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(120, 235, 175)),
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(8, 0, 4, 0)
-            };
-            _ductPanel.Children.Add(_lblSmacna);
+            _ductPanel.Children.Add(MakeCheckBtn(OnDuctCommitTriggered));
+            row.Children.Add(_ductPanel);
 
-            _autoRedAlignWrap = new StackPanel
-            {
-                Orientation = Orientation.Horizontal,
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(4, 0, 0, 0)
-            };
-            _autoRedAlignWrap.Children.Add(MakeLbl("Reducer:"));
-            _cmbAutoPlanAlign = MakeFixedCombo(new[] { "Concentric", "Straight L", "Straight R" }, 0, 86);
-            _cmbAutoSecAlign = MakeFixedCombo(new[] { "Top", "Center", "Bottom" }, 2, 66);
-            _autoRedAlignWrap.Children.Add(_cmbAutoPlanAlign);
-            _autoRedAlignWrap.Children.Add(_cmbAutoSecAlign);
-            _ductPanel.Children.Add(_autoRedAlignWrap);
-
-            _ductPanel.Children.Add(MakeActionBtn("Apply", OnDuctCommitTriggered));
-            mainRow.Children.Add(_ductPanel);
-
-            // ================================================================
-            // 2. لوحة معلومات المواسير (Pipe Bar)
-            // ================================================================
+            // ---------------- 2. شريط المواسير البسيط ----------------
             _pipePanel = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
                 VerticalAlignment = VerticalAlignment.Center,
                 Visibility = System.Windows.Visibility.Collapsed
             };
-
-            _lblPipeSys = new TextBlock
-            {
-                Text = "CW",
-                FontSize = 11.2,
-                FontWeight = FontWeights.Bold,
-                Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(150, 225, 255)),
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(0, 0, 6, 0)
-            };
-            _pipePanel.Children.Add(_lblPipeSys);
-
-            _lblPipeMat = new TextBlock
-            {
-                Text = "PPR",
-                FontSize = 10.9,
-                Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(200, 214, 232)),
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(0, 0, 8, 0)
-            };
-            _pipePanel.Children.Add(_lblPipeMat);
-
-            _pipePanel.Children.Add(MakeLbl("Ø DN:"));
-            _cmbPipeDn = MakeEditableCombo(StdPipeDns, "50", 62, OnPipeCommitTriggered);
+            _pipePanel.Children.Add(MakeLbl("Ø"));
+            _cmbPipeDn = MakeCompactCombo(StdPipeDns, "50", 52, OnPipeCommitTriggered);
             _pipePanel.Children.Add(_cmbPipeDn);
 
-            _lblPipeOd = new TextBlock
-            {
-                Text = "(OD 50)",
-                FontSize = 10.8,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(120, 235, 175)),
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(5, 0, 6, 0)
-            };
-            _pipePanel.Children.Add(_lblPipeOd);
-
-            _lblPipeElevTitle = MakeLbl("COP:");
-            _pipePanel.Children.Add(_lblPipeElevTitle);
-            _txtPipeElev = MakeNumBox("3200", 58, OnPipeCommitTriggered);
+            _lblPipeElev = MakeLbl("Elev");
+            _pipePanel.Children.Add(_lblPipeElev);
+            _txtPipeElev = MakeCompactBox("3200", 48, OnPipeCommitTriggered);
             _pipePanel.Children.Add(_txtPipeElev);
 
-            _pipePanel.Children.Add(MakeLbl("Slope %:"));
-            _txtPipeSlope = MakeNumBox("0", 44, OnPipeCommitTriggered);
+            _pipePanel.Children.Add(MakeLbl("Slope%"));
+            _txtPipeSlope = MakeCompactBox("0", 36, OnPipeCommitTriggered);
             _pipePanel.Children.Add(_txtPipeSlope);
 
-            _lblPipeLen = new TextBlock
-            {
-                Text = "",
-                FontSize = 10.9,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(255, 215, 125)),
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(8, 0, 2, 0),
-                Visibility = System.Windows.Visibility.Collapsed
-            };
-            _pipePanel.Children.Add(_lblPipeLen);
+            _pipePanel.Children.Add(MakeCheckBtn(OnPipeCommitTriggered));
+            row.Children.Add(_pipePanel);
 
-            _pipePanel.Children.Add(MakeActionBtn("Apply", OnPipeCommitTriggered));
-            mainRow.Children.Add(_pipePanel);
-
-            // ================================================================
-            // 3. لوحة تعديل المسلوب (Reducer Bar)
-            // ================================================================
+            // ---------------- 3. شريط تعديل المسلوب البسيط ----------------
             _reducerPanel = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
                 VerticalAlignment = VerticalAlignment.Center,
                 Visibility = System.Windows.Visibility.Collapsed
             };
+            _lblRedFrom = new TextBlock
+            {
+                Text = "500×300 →",
+                FontSize = 10.8,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(255, 210, 115)),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(2, 0, 4, 0)
+            };
+            _reducerPanel.Children.Add(_lblRedFrom);
 
-            _reducerPanel.Children.Add(MakeLbl("From W:"));
-            _cmbRedOldW = MakeEditableCombo(StdDuctSizes, "500", 62, OnReducerCommitTriggered);
-            _reducerPanel.Children.Add(_cmbRedOldW);
-
-            _reducerPanel.Children.Add(MakeLbl("×H:"));
-            _cmbRedOldH = MakeEditableCombo(StdDuctSizes, "300", 62, OnReducerCommitTriggered);
-            _reducerPanel.Children.Add(_cmbRedOldH);
-
-            _reducerPanel.Children.Add(MakeLbl("→ To W:"));
-            _cmbRedNewW = MakeEditableCombo(StdDuctSizes, "400", 62, OnReducerCommitTriggered);
+            _cmbRedNewW = MakeCompactCombo(StdDuctSizes, "400", 52, OnReducerCommitTriggered);
             _reducerPanel.Children.Add(_cmbRedNewW);
-
-            _reducerPanel.Children.Add(MakeLbl("×H:"));
-            _cmbRedNewH = MakeEditableCombo(StdDuctSizes, "300", 62, OnReducerCommitTriggered);
+            _reducerPanel.Children.Add(MakeLbl("×"));
+            _cmbRedNewH = MakeCompactCombo(StdDuctSizes, "300", 52, OnReducerCommitTriggered);
             _reducerPanel.Children.Add(_cmbRedNewH);
 
-            _reducerPanel.Children.Add(MakeLbl("Plan:"));
-            _cmbRedPlan = MakeFixedCombo(new[] { "Concentric", "Straight L", "Straight R" }, 0, 84);
-            _cmbRedPlan.SelectionChanged += (s, e) => { if (!_updating) OnReducerCommitTriggered(); };
-            _reducerPanel.Children.Add(_cmbRedPlan);
+            _cmbRedAlign = new ComboBox
+            {
+                Width = 42,
+                Height = 20,
+                FontSize = 10.5,
+                Margin = new Thickness(4, 0, 0, 0),
+                Padding = new Thickness(3, 0, 0, 0),
+                VerticalContentAlignment = VerticalAlignment.Center,
+                ToolTip = "Reducer Alignment: C=Concentric, L=Left, R=Right"
+            };
+            _cmbRedAlign.Items.Add("C");
+            _cmbRedAlign.Items.Add("L");
+            _cmbRedAlign.Items.Add("R");
+            _cmbRedAlign.SelectedIndex = 0;
+            _cmbRedAlign.SelectionChanged += (s, e) => { if (!_updating) OnReducerCommitTriggered(); };
+            _reducerPanel.Children.Add(_cmbRedAlign);
 
-            _reducerPanel.Children.Add(MakeLbl("Sec:"));
-            _cmbRedSec = MakeFixedCombo(new[] { "Top", "Center", "Bottom" }, 2, 64);
-            _cmbRedSec.SelectionChanged += (s, e) => { if (!_updating) OnReducerCommitTriggered(); };
-            _reducerPanel.Children.Add(_cmbRedSec);
+            _reducerPanel.Children.Add(MakeCheckBtn(OnReducerCommitTriggered));
+            row.Children.Add(_reducerPanel);
 
-            _reducerPanel.Children.Add(MakeActionBtn("Update", OnReducerCommitTriggered));
-            mainRow.Children.Add(_reducerPanel);
+            _outerBorder.Child = row;
+            Content = _outerBorder;
+        }
 
-            scroll.Content = mainRow;
-            Content = scroll;
+        public bool IsUserHidden => _userHidden;
+
+        public void ForceShowUnderTools()
+        {
+            _userHidden = false;
+            EnsureOwnedAndVisible();
+            SnapUnderDrawingTools(force: true);
         }
 
         public void DisplayDuct(
@@ -379,52 +355,33 @@ namespace HvacDuctPlugin
             {
                 CurrentMode = mode;
                 _origBodMm = bodMm;
-                SetSwitchVisual(isDuctActive: true);
+                SetTabState(isDuct: true, isDrawing: mode == TopBarMode.DrawingDuct);
 
-                if (mode == TopBarMode.DrawingDuct)
-                {
-                    _lblModeBadge.Text = "DRAW DUCT (AUTO-REDUCER)";
-                    _lblModeBadge.Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(120, 240, 175));
-                }
-                else if (mode == TopBarMode.SelectedDuct)
-                {
-                    _lblModeBadge.Text = selCount > 1 ? $"SELECTED DUCTS ({selCount})" : "SELECTED DUCT";
-                    _lblModeBadge.Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(120, 220, 255));
-                }
-                else
-                {
-                    _lblModeBadge.Text = "DUCT SPECS";
-                    _lblModeBadge.Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(175, 205, 235));
-                }
-
-                _lblDuctSys.Text = prefix ?? "SA";
                 _cmbW.Text = wMm.ToString("0", CultureInfo.InvariantCulture);
                 _cmbH.Text = hMm.ToString("0", CultureInfo.InvariantCulture);
                 _lblX.Visibility = isRound ? System.Windows.Visibility.Collapsed : System.Windows.Visibility.Visible;
                 _cmbH.Visibility = isRound ? System.Windows.Visibility.Collapsed : System.Windows.Visibility.Visible;
                 _cmbH.IsEnabled = !isRound;
                 _txtBod.Text = bodMm.ToString("0", CultureInfo.InvariantCulture);
-
-                if (lengthM.HasValue && lengthM.Value > 0.01)
-                {
-                    _lblDuctLen.Text = $"L: {lengthM.Value:0.00} m";
-                    _lblDuctLen.Visibility = System.Windows.Visibility.Visible;
-                }
-                else
-                {
-                    _lblDuctLen.Visibility = System.Windows.Visibility.Collapsed;
-                }
-
-                UpdateSmacnaBadge(wMm, hMm, isRound);
-                _autoRedAlignWrap.Visibility = mode == TopBarMode.DrawingDuct
+                _cmbDrawAlign.Visibility = mode == TopBarMode.DrawingDuct
                     ? System.Windows.Visibility.Visible
                     : System.Windows.Visibility.Collapsed;
+
+                string lenPart = (lengthM.HasValue && lengthM.Value > 0.01) ? $" | L={lengthM.Value:0.00}m" : "";
+                string cntPart = selCount > 1 ? $" ({selCount} selected)" : "";
+                _outerBorder.ToolTip = $"Duct [{prefix}] {wMm:0}×{hMm:0} | BOD {bodMm:0}{lenPart}{cntPart}";
 
                 _ductPanel.Visibility = System.Windows.Visibility.Visible;
                 _pipePanel.Visibility = System.Windows.Visibility.Collapsed;
                 _reducerPanel.Visibility = System.Windows.Visibility.Collapsed;
             }
             finally { _updating = false; }
+
+            if (mode == TopBarMode.DrawingDuct || mode == TopBarMode.SelectedDuct)
+                _userHidden = false;
+
+            EnsureOwnedAndVisible();
+            SnapUnderDrawingTools(force: false);
         }
 
         public void DisplayPipe(
@@ -438,47 +395,28 @@ namespace HvacDuctPlugin
                 CurrentMode = mode;
                 _origPipeElevMm = elevMm;
                 _origPipeSlopePct = slopePct;
-                SetSwitchVisual(isDuctActive: false);
+                SetTabState(isDuct: false, isDrawing: mode == TopBarMode.DrawingPipe);
 
-                if (mode == TopBarMode.DrawingPipe)
-                {
-                    _lblModeBadge.Text = "DRAW PIPE (AUTO-REDUCER)";
-                    _lblModeBadge.Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(120, 240, 175));
-                }
-                else if (mode == TopBarMode.SelectedPipe)
-                {
-                    _lblModeBadge.Text = selCount > 1 ? $"SELECTED PIPES ({selCount})" : "SELECTED PIPE";
-                    _lblModeBadge.Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(120, 220, 255));
-                }
-                else
-                {
-                    _lblModeBadge.Text = "PIPE SPECS";
-                    _lblModeBadge.Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(175, 205, 235));
-                }
-
-                _lblPipeSys.Text = prefix ?? "CW";
-                _lblPipeMat.Text = string.IsNullOrWhiteSpace(material) ? "PPR" : material;
                 _cmbPipeDn.Text = dnMm.ToString("0", CultureInfo.InvariantCulture);
-                _lblPipeOd.Text = $"(OD {odMm:0} mm)";
-                _lblPipeElevTitle.Text = $"{elevRef}:";
+                _lblPipeElev.Text = elevRef == PipeElevRef.IL ? "IL" : "Elev";
                 _txtPipeElev.Text = elevMm.ToString("0", CultureInfo.InvariantCulture);
                 _txtPipeSlope.Text = slopePct.ToString("0.##", CultureInfo.InvariantCulture);
 
-                if (lengthM.HasValue && lengthM.Value > 0.01)
-                {
-                    _lblPipeLen.Text = $"L: {lengthM.Value:0.00} m";
-                    _lblPipeLen.Visibility = System.Windows.Visibility.Visible;
-                }
-                else
-                {
-                    _lblPipeLen.Visibility = System.Windows.Visibility.Collapsed;
-                }
+                string lenPart = (lengthM.HasValue && lengthM.Value > 0.01) ? $" | L={lengthM.Value:0.00}m" : "";
+                string cntPart = selCount > 1 ? $" ({selCount} selected)" : "";
+                _outerBorder.ToolTip = $"Pipe [{prefix} {material}] DN{dnMm:0} (OD {odMm:0}mm) | {elevRef} {elevMm:0} | Slope {slopePct:0.##}%{lenPart}{cntPart}";
 
                 _ductPanel.Visibility = System.Windows.Visibility.Collapsed;
                 _pipePanel.Visibility = System.Windows.Visibility.Visible;
                 _reducerPanel.Visibility = System.Windows.Visibility.Collapsed;
             }
             finally { _updating = false; }
+
+            if (mode == TopBarMode.DrawingPipe || mode == TopBarMode.SelectedPipe)
+                _userHidden = false;
+
+            EnsureOwnedAndVisible();
+            SnapUnderDrawingTools(force: false);
         }
 
         public void DisplayReducer(double oldW, double oldH, double newW, double newH, int planAlign, int secAlign)
@@ -487,37 +425,131 @@ namespace HvacDuctPlugin
             try
             {
                 CurrentMode = TopBarMode.EditReducer;
-                SetSwitchVisual(isDuctActive: true);
-                _lblModeBadge.Text = "REDUCER (المسلوب)";
-                _lblModeBadge.Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(255, 210, 110));
+                _redOldW = oldW;
+                _redOldH = oldH;
+                _redSecAlign = secAlign;
+                SetTabState(isDuct: true, isDrawing: false);
 
-                _cmbRedOldW.Text = oldW.ToString("0", CultureInfo.InvariantCulture);
-                _cmbRedOldH.Text = oldH.ToString("0", CultureInfo.InvariantCulture);
+                _lblRedFrom.Text = $"{oldW:0}×{oldH:0} →";
                 _cmbRedNewW.Text = newW.ToString("0", CultureInfo.InvariantCulture);
                 _cmbRedNewH.Text = newH.ToString("0", CultureInfo.InvariantCulture);
-                _cmbRedPlan.SelectedIndex = Math.Max(0, Math.Min(2, planAlign));
-                _cmbRedSec.SelectedIndex = Math.Max(0, Math.Min(2, secAlign));
+                _cmbRedAlign.SelectedIndex = Math.Max(0, Math.Min(2, planAlign));
+                _outerBorder.ToolTip = $"Reducer: {oldW:0}×{oldH:0} → {newW:0}×{newH:0}";
 
                 _ductPanel.Visibility = System.Windows.Visibility.Collapsed;
                 _pipePanel.Visibility = System.Windows.Visibility.Collapsed;
                 _reducerPanel.Visibility = System.Windows.Visibility.Visible;
             }
             finally { _updating = false; }
+
+            _userHidden = false;
+            EnsureOwnedAndVisible();
+            SnapUnderDrawingTools(force: false);
         }
 
-        private void SetSwitchVisual(bool isDuctActive)
+        private void SetTabState(bool isDuct, bool isDrawing)
         {
-            _btnTabDuct.Background = new WpfSolidColorBrush(isDuctActive ? WpfColor.FromRgb(30, 117, 184) : WpfColor.FromRgb(38, 45, 57));
-            _btnTabPipe.Background = new WpfSolidColorBrush(!isDuctActive ? WpfColor.FromRgb(30, 117, 184) : WpfColor.FromRgb(38, 45, 57));
+            WpfColor activeBg = isDrawing ? WpfColor.FromRgb(26, 138, 92) : WpfColor.FromRgb(30, 117, 184);
+            WpfColor idleBg = WpfColor.FromRgb(44, 51, 62);
+            _btnDuct.Background = new WpfSolidColorBrush(isDuct ? activeBg : idleBg);
+            _btnPipe.Background = new WpfSolidColorBrush(!isDuct ? activeBg : idleBg);
+            _outerBorder.BorderBrush = new WpfSolidColorBrush(isDrawing ? WpfColor.FromRgb(55, 195, 130) : WpfColor.FromRgb(70, 84, 104));
         }
 
-        private void UpdateSmacnaBadge(double wMm, double hMm, bool isRound)
+        public void EnsureOwnedAndVisible()
         {
-            var cfg = MepFlowSettings.Current;
-            var sm = SmacnaGaugeCalculator.Calculate(
-                wMm, hMm, isRound ? MepDuctShape.Round : MepDuctShape.Rectangular,
-                cfg.DuctPressureClass, cfg.DuctMaterial);
-            _lblSmacna.Text = $"GA{sm.GaugeNumber} ({sm.ThicknessMm:0.00}mm)";
+            if (_userHidden) return;
+            try
+            {
+                IntPtr mainHwnd = AcadApp.MainWindow.Handle;
+                if (mainHwnd == IntPtr.Zero || NativeAcadBarWin32.IsIconic(mainHwnd) || !NativeAcadBarWin32.IsWindowVisible(mainHwnd))
+                {
+                    if (IsVisible) Hide();
+                    return;
+                }
+
+                var helper = new WindowInteropHelper(this);
+                if (helper.Owner != mainHwnd)
+                    helper.Owner = mainHwnd;
+
+                if (!IsVisible)
+                    Show();
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// يثبّت الشريط الرفيع مباشرة تحت أدوات الرسم (الريبون) وعلى يسار لوحة الرسم بدون تغطية الـ Side Panel!
+        /// </summary>
+        public void SnapUnderDrawingTools(bool force)
+        {
+            if (_userHidden || !IsVisible) return;
+            try
+            {
+                IntPtr mainHwnd = AcadApp.MainWindow.Handle;
+                if (mainHwnd == IntPtr.Zero || NativeAcadBarWin32.IsIconic(mainHwnd) || !NativeAcadBarWin32.IsWindowVisible(mainHwnd))
+                {
+                    if (IsVisible) Hide();
+                    return;
+                }
+
+                if (_userDragged && !force) return;
+
+                double scaleX = 1.0, scaleY = 1.0;
+                var src = PresentationSource.FromVisual(this);
+                if (src?.CompositionTarget != null)
+                {
+                    scaleX = src.CompositionTarget.TransformFromDevice.M11;
+                    scaleY = src.CompositionTarget.TransformFromDevice.M22;
+                }
+
+                double targetX = double.NaN;
+                double targetY = double.NaN;
+
+                // 1. أدق موقع ممكن: أعلى يسار نافذة الرسم النشطة (مباشرة أسفل أدوات الرسم وبجانب القائمة الجانبية)
+                Document doc = AcadApp.DocumentManager.MdiActiveDocument;
+                if (doc != null && doc.Window != null)
+                {
+                    IntPtr dwgHwnd = doc.Window.Handle;
+                    if (dwgHwnd != IntPtr.Zero && NativeAcadBarWin32.GetWindowRect(dwgHwnd, out NativeAcadBarWin32.RECT dwgRc))
+                    {
+                        if ((dwgRc.Right - dwgRc.Left) > 200 && (dwgRc.Bottom - dwgRc.Top) > 120)
+                        {
+                            targetX = dwgRc.Left * scaleX + 6.0;
+                            targetY = dwgRc.Top * scaleY + 2.0;
+                        }
+                    }
+                }
+
+                // 2. مسار احتياطي: أسفل الـ Ribbon مباشرة
+                if (double.IsNaN(targetX) || double.IsNaN(targetY))
+                {
+                    var rib = ComponentManager.Ribbon;
+                    if (rib != null && rib.ActualHeight > 20)
+                    {
+                        System.Windows.Point pt = rib.PointToScreen(new System.Windows.Point(0, rib.ActualHeight));
+                        targetX = pt.X * scaleX + 10.0;
+                        targetY = pt.Y * scaleY + 2.0;
+                    }
+                    else if (NativeAcadBarWin32.GetWindowRect(mainHwnd, out NativeAcadBarWin32.RECT mainRc))
+                    {
+                        targetX = mainRc.Left * scaleX + 12.0;
+                        targetY = mainRc.Top * scaleY + 145.0;
+                    }
+                }
+
+                if (!double.IsNaN(targetX) && !double.IsNaN(targetY))
+                {
+                    if (force || double.IsNaN(_lastAnchorX) || Math.Abs(targetX - _lastAnchorX) > 1.5 || Math.Abs(targetY - _lastAnchorY) > 1.5)
+                    {
+                        Left = targetX;
+                        Top = targetY;
+                        _lastAnchorX = targetX;
+                        _lastAnchorY = targetY;
+                    }
+                }
+            }
+            catch { }
         }
 
         private void OnDuctCommitTriggered()
@@ -527,13 +559,11 @@ namespace HvacDuctPlugin
             double h = _cmbH.IsEnabled ? ParsePos(_cmbH.Text, 300.0, 100.0) : w;
             double bod = ParseAny(_txtBod.Text, _origBodMm);
             bool bodChanged = Math.Abs(bod - _origBodMm) > 0.5;
-            var pAlign = (ReducerPlanAlign)Math.Max(0, _cmbAutoPlanAlign.SelectedIndex);
-            var sAlign = (ReducerSectionAlign)Math.Max(0, _cmbAutoSecAlign.SelectedIndex);
+            var pAlign = (ReducerPlanAlign)Math.Max(0, _cmbDrawAlign.SelectedIndex);
 
-            UpdateSmacnaBadge(w, h, !_cmbH.IsEnabled);
-            DuctValuesCommitted?.Invoke(w, h, bod, bodChanged, pAlign, sAlign);
+            DuctValuesCommitted?.Invoke(w, h, bod, bodChanged, pAlign, ReducerSectionAlign.StraightBottom);
             _origBodMm = bod;
-            NativeAcadFocusHelper.ReturnFocusToAutoCad();
+            NativeAcadBarWin32.ReturnFocusToAutoCad();
         }
 
         private void OnPipeCommitTriggered()
@@ -548,52 +578,50 @@ namespace HvacDuctPlugin
             PipeValuesCommitted?.Invoke(dn, elev, elevChanged, slope, slopeChanged);
             _origPipeElevMm = elev;
             _origPipeSlopePct = slope;
-            NativeAcadFocusHelper.ReturnFocusToAutoCad();
+            NativeAcadBarWin32.ReturnFocusToAutoCad();
         }
 
         private void OnReducerCommitTriggered()
         {
             if (_updating) return;
-            double oldW = ParsePos(_cmbRedOldW.Text, 500.0, 100.0);
-            double oldH = ParsePos(_cmbRedOldH.Text, 300.0, 100.0);
             double newW = ParsePos(_cmbRedNewW.Text, 400.0, 100.0);
             double newH = ParsePos(_cmbRedNewH.Text, 300.0, 100.0);
-            var pAlign = (ReducerPlanAlign)Math.Max(0, _cmbRedPlan.SelectedIndex);
-            var sAlign = (ReducerSectionAlign)Math.Max(0, _cmbRedSec.SelectedIndex);
+            var pAlign = (ReducerPlanAlign)Math.Max(0, _cmbRedAlign.SelectedIndex);
+            var sAlign = (ReducerSectionAlign)Math.Max(0, Math.Min(2, _redSecAlign));
 
-            ReducerValuesCommitted?.Invoke(oldW, oldH, newW, newH, pAlign, sAlign);
-            NativeAcadFocusHelper.ReturnFocusToAutoCad();
+            ReducerValuesCommitted?.Invoke(_redOldW, _redOldH, newW, newH, pAlign, sAlign);
+            NativeAcadBarWin32.ReturnFocusToAutoCad();
         }
 
-        private static Border MakeDivider() => new Border
+        private static Border MakeSep() => new Border
         {
             Width = 1,
-            Height = 20,
-            Background = new WpfSolidColorBrush(WpfColor.FromRgb(65, 76, 94)),
-            Margin = new Thickness(7, 0, 8, 0),
+            Height = 16,
+            Background = new WpfSolidColorBrush(WpfColor.FromRgb(68, 79, 96)),
+            Margin = new Thickness(4, 0, 5, 0),
             VerticalAlignment = VerticalAlignment.Center
         };
 
-        private static Button MakeSwitchBtn(string label, bool active, Action onClick)
+        private static Button MakeMiniTab(string text, bool active, Action onClick)
         {
             var b = new Button
             {
-                Content = label,
-                Height = 23,
-                Padding = new Thickness(9, 0, 9, 0),
-                Margin = new Thickness(0, 0, 3, 0),
-                Background = new WpfSolidColorBrush(active ? WpfColor.FromRgb(30, 117, 184) : WpfColor.FromRgb(38, 45, 57)),
-                BorderBrush = new WpfSolidColorBrush(WpfColor.FromRgb(68, 82, 102)),
-                BorderThickness = new Thickness(1),
+                Content = text,
+                Height = 20,
+                Padding = new Thickness(6, 0, 6, 0),
+                Margin = new Thickness(0, 0, 2, 0),
+                Background = new WpfSolidColorBrush(active ? WpfColor.FromRgb(30, 117, 184) : WpfColor.FromRgb(44, 51, 62)),
+                BorderBrush = new WpfSolidColorBrush(WpfColor.FromRgb(68, 82, 100)),
+                BorderThickness = new Thickness(0.8),
                 Foreground = WpfBrushes.White,
-                FontSize = 11.0,
-                FontWeight = FontWeights.Bold,
+                FontSize = 10.4,
+                FontWeight = FontWeights.SemiBold,
                 Cursor = Cursors.Hand
             };
             b.Click += (s, e) =>
             {
                 onClick();
-                NativeAcadFocusHelper.ReturnFocusToAutoCad();
+                NativeAcadBarWin32.ReturnFocusToAutoCad();
             };
             return b;
         }
@@ -601,20 +629,21 @@ namespace HvacDuctPlugin
         private static TextBlock MakeLbl(string text) => new TextBlock
         {
             Text = text,
-            FontSize = 11.1,
+            FontSize = 10.6,
             Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(185, 200, 218)),
             VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(5, 0, 3, 0)
+            Margin = new Thickness(4, 0, 3, 0)
         };
 
-        private ComboBox MakeEditableCombo(string[] items, string initial, double w, Action onCommit)
+        private ComboBox MakeCompactCombo(string[] items, string initial, double w, Action onCommit)
         {
             var cb = new ComboBox
             {
                 Width = w,
-                Height = 23,
-                FontSize = 11.2,
+                Height = 20,
+                FontSize = 10.8,
                 IsEditable = true,
+                Padding = new Thickness(3, 0, 0, 0),
                 VerticalContentAlignment = VerticalAlignment.Center
             };
             foreach (var s in items) cb.Items.Add(s);
@@ -630,33 +659,25 @@ namespace HvacDuctPlugin
                 else if (e.Key == Key.Escape)
                 {
                     e.Handled = true;
-                    NativeAcadFocusHelper.ReturnFocusToAutoCad();
+                    NativeAcadBarWin32.ReturnFocusToAutoCad();
                 }
             };
             return cb;
         }
 
-        private static ComboBox MakeFixedCombo(string[] items, int sel, double w)
-        {
-            var cb = new ComboBox { Width = w, Height = 23, FontSize = 10.9, Margin = new Thickness(0, 0, 4, 0) };
-            foreach (var it in items) cb.Items.Add(it);
-            cb.SelectedIndex = sel;
-            return cb;
-        }
-
-        private TextBox MakeNumBox(string initial, double w, Action onCommit)
+        private TextBox MakeCompactBox(string initial, double w, Action onCommit)
         {
             var tb = new TextBox
             {
                 Text = initial,
                 Width = w,
-                Height = 23,
-                FontSize = 11.2,
+                Height = 20,
+                FontSize = 10.8,
                 VerticalContentAlignment = VerticalAlignment.Center,
-                Padding = new Thickness(4, 0, 4, 0),
-                Background = new WpfSolidColorBrush(WpfColor.FromRgb(36, 44, 56)),
+                Padding = new Thickness(3, 0, 3, 0),
+                Background = new WpfSolidColorBrush(WpfColor.FromRgb(45, 52, 64)),
                 Foreground = WpfBrushes.White,
-                BorderBrush = new WpfSolidColorBrush(WpfColor.FromRgb(75, 88, 108))
+                BorderBrush = new WpfSolidColorBrush(WpfColor.FromRgb(78, 92, 112))
             };
             tb.PreviewKeyDown += (s, e) =>
             {
@@ -668,26 +689,27 @@ namespace HvacDuctPlugin
                 else if (e.Key == Key.Escape)
                 {
                     e.Handled = true;
-                    NativeAcadFocusHelper.ReturnFocusToAutoCad();
+                    NativeAcadBarWin32.ReturnFocusToAutoCad();
                 }
             };
             return tb;
         }
 
-        private static Button MakeActionBtn(string caption, Action onClick)
+        private static Button MakeCheckBtn(Action onClick)
         {
             var b = new Button
             {
-                Content = caption,
-                Height = 23,
-                Padding = new Thickness(10, 0, 10, 0),
-                Margin = new Thickness(6, 0, 0, 0),
+                Content = "✓",
+                Width = 22,
+                Height = 20,
+                Margin = new Thickness(5, 0, 1, 0),
                 Background = new WpfSolidColorBrush(WpfColor.FromRgb(30, 117, 184)),
                 Foreground = WpfBrushes.White,
-                FontSize = 11.1,
+                FontSize = 11.0,
                 FontWeight = FontWeights.Bold,
                 BorderThickness = new Thickness(0),
-                Cursor = Cursors.Hand
+                Cursor = Cursors.Hand,
+                ToolTip = "Apply (Enter)"
             };
             b.Click += (s, e) => onClick();
             return b;
@@ -700,13 +722,12 @@ namespace HvacDuctPlugin
     }
 
     /// <summary>
-    /// المدير المركزي للشريط العلوي الملتصق (Top-Docked PaletteSet):
-    /// يفتح ويلتصق تلقائياً أعلى أوتوكاد عند التشغيل، ويبقى ظاهراً دائماً لعرض وتعديل الصاج والمواسير والمساليب!
+    /// المدير المركزي لشريط الخيارات الرفيع بأسلوب الريفت (28px تحت أدوات الرسم)
     /// </summary>
     public static class MepTopDuctBarManager
     {
-        private static AcadPaletteSet _topPalette;
-        private static MepTopBarControl _barCtrl;
+        private static MepSlimRevitBarWindow _barWin;
+        private static DispatcherTimer _anchorTimer;
         private static readonly HashSet<Document> _hookedDocs = new HashSet<Document>();
         private static bool _registered;
 
@@ -731,8 +752,16 @@ namespace HvacDuctPlugin
                 AcadApp.DocumentManager.DocumentActivated += OnDocActivated;
                 _registered = true;
 
-                // فتح الشريط العلوي وإلصاقه تلقائياً أعلى مساحة الرسم عند فتح أوتوكاد
                 ShowDockedBar(ensureReadyView: true);
+
+                _anchorTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(220) };
+                _anchorTimer.Tick += (s, e) =>
+                {
+                    if (_barWin == null || _barWin.IsUserHidden) return;
+                    _barWin.EnsureOwnedAndVisible();
+                    _barWin.SnapUnderDrawingTools(force: false);
+                };
+                _anchorTimer.Start();
             }
             catch { }
         }
@@ -742,6 +771,11 @@ namespace HvacDuctPlugin
             if (!_registered) return;
             try
             {
+                if (_anchorTimer != null)
+                {
+                    _anchorTimer.Stop();
+                    _anchorTimer = null;
+                }
                 AcadApp.DocumentManager.DocumentCreated -= OnDocCreated;
                 AcadApp.DocumentManager.DocumentActivated -= OnDocActivated;
                 foreach (var d in _hookedDocs.ToList())
@@ -749,12 +783,11 @@ namespace HvacDuctPlugin
                     try { d.ImpliedSelectionChanged -= OnImpliedSelectionChanged; } catch { }
                 }
                 _hookedDocs.Clear();
-                if (_topPalette != null)
+                if (_barWin != null)
                 {
-                    try { _topPalette.Visible = false; } catch { }
-                    try { _topPalette.Dispose(); } catch { }
-                    _topPalette = null;
-                    _barCtrl = null;
+                    _barWin.AllowClose = true;
+                    _barWin.Close();
+                    _barWin = null;
                 }
                 _registered = false;
             }
@@ -763,52 +796,20 @@ namespace HvacDuctPlugin
 
         public static void ShowDockedBar(bool ensureReadyView = false)
         {
-            EnsureTopPalette();
-            if (_topPalette != null)
-            {
-                _topPalette.Visible = true;
-                _topPalette.KeepFocus = false;
-            }
+            EnsureBarWindow();
+            _barWin.ForceShowUnderTools();
             if (ensureReadyView && !_isDrawingDuct && !_isDrawingPipe)
                 ShowStandbyView();
         }
 
-        private static void EnsureTopPalette()
+        private static void EnsureBarWindow()
         {
-            if (_topPalette != null && _barCtrl != null) return;
-
-            _topPalette = new AcadPaletteSet("MEP FLOW — Live Bar", new Guid("9B4E2F10-6C8A-4D72-A5E3-31F9C84B20E7"))
-            {
-                Style = AcadPaletteSetStyles.ShowCloseButton | AcadPaletteSetStyles.Snappable,
-                DockEnabled = AcadDockSides.Top | AcadDockSides.Bottom,
-                TitleBarLocation = AcadTitleBarLoc.Left,
-                KeepFocus = false
-            };
-
-            // ضبط ارتفاع رفيع للشريط العلوي عن طريق Reflection للتوافق الكامل مع AutoCAD 2020-2027
-            try
-            {
-                var sizeProp = typeof(AcadPaletteSet).GetProperty("Size");
-                var minProp = typeof(AcadPaletteSet).GetProperty("MinimumSize");
-                if (sizeProp != null)
-                {
-                    var sizeType = sizeProp.PropertyType;
-                    minProp?.SetValue(_topPalette, Activator.CreateInstance(sizeType, new object[] { 460, 38 }));
-                    sizeProp.SetValue(_topPalette, Activator.CreateInstance(sizeType, new object[] { 1080, 44 }));
-                }
-            }
-            catch { }
-
-            _barCtrl = new MepTopBarControl();
-            _barCtrl.ManualModeSwitched += OnManualModeSwitched;
-            _barCtrl.DuctValuesCommitted += OnDuctValuesCommitted;
-            _barCtrl.PipeValuesCommitted += OnPipeValuesCommitted;
-            _barCtrl.ReducerValuesCommitted += OnReducerValuesCommitted;
-
-            _topPalette.AddVisual("MEP Live Bar", _barCtrl);
-            _topPalette.Dock = AcadDockSides.Top;
-            _topPalette.Visible = true;
-            _topPalette.KeepFocus = false;
+            if (_barWin != null) return;
+            _barWin = new MepSlimRevitBarWindow();
+            _barWin.ManualModeSwitched += OnManualModeSwitched;
+            _barWin.DuctValuesCommitted += OnDuctValuesCommitted;
+            _barWin.PipeValuesCommitted += OnPipeValuesCommitted;
+            _barWin.ReducerValuesCommitted += OnReducerValuesCommitted;
         }
 
         private static void OnManualModeSwitched(bool toDuct)
@@ -823,7 +824,7 @@ namespace HvacDuctPlugin
 
         private static void ShowStandbyView()
         {
-            EnsureTopPalette();
+            EnsureBarWindow();
             var cfg = MepFlowSettings.Current;
             if (_lastStandbyWasPipe)
             {
@@ -832,7 +833,7 @@ namespace HvacDuctPlugin
                 double elev = cfg.SlopeWhileDrawing ? cfg.StartInvertLevelMm : cfg.PipeElevationMm;
                 PipeElevRef eRef = cfg.SlopeWhileDrawing ? PipeElevRef.IL : cfg.PipeElevRef;
                 double slope = cfg.SlopeWhileDrawing ? cfg.DrainageSlopePct : 0.0;
-                _barCtrl.DisplayPipe(TopBarMode.ReadyPipe, sys.Prefix, cfg.PipeMaterialName, cfg.PipeNominalMm, od, elev, eRef, slope);
+                _barWin.DisplayPipe(TopBarMode.ReadyPipe, sys.Prefix, cfg.PipeMaterialName, cfg.PipeNominalMm, od, elev, eRef, slope);
             }
             else
             {
@@ -840,7 +841,7 @@ namespace HvacDuctPlugin
                 double w = cfg.DuctShape == MepDuctShape.Round ? cfg.DuctDiaMm : cfg.DuctWidthMm;
                 double h = cfg.DuctShape == MepDuctShape.Round ? cfg.DuctDiaMm : cfg.DuctHeightMm;
                 double bod = cfg.ComputeDuctBottomZMm();
-                _barCtrl.DisplayDuct(TopBarMode.ReadyDuct, sys.Prefix, w, h, bod, cfg.DuctShape == MepDuctShape.Round);
+                _barWin.DisplayDuct(TopBarMode.ReadyDuct, sys.Prefix, w, h, bod, cfg.DuctShape == MepDuctShape.Round);
             }
         }
 
@@ -850,6 +851,7 @@ namespace HvacDuctPlugin
             AttachToDoc(e?.Document);
             if (!_isDrawingDuct && !_isDrawingPipe)
                 RefreshFromSelection(e?.Document);
+            _barWin?.SnapUnderDrawingTools(force: true);
         }
 
         private static void AttachToDoc(Document doc)
@@ -882,7 +884,6 @@ namespace HvacDuctPlugin
                     _selectedDuctIds.Clear();
                     _selectedPipeIds.Clear();
                     _selectedReducerId = ObjectId.Null;
-                    // يظل الشريط ظاهراً وملتصقاً فوق في وضع Ready (لا يختفي أبداً!)
                     ShowStandbyView();
                     return;
                 }
@@ -921,8 +922,8 @@ namespace HvacDuctPlugin
                     _selectedPipeIds.Clear();
                     _selectedReducerId = ObjectId.Null;
                     _lastStandbyWasPipe = false;
-                    ShowDockedBar();
-                    _barCtrl.DisplayDuct(
+                    EnsureBarWindow();
+                    _barWin.DisplayDuct(
                         TopBarMode.SelectedDuct,
                         firstDuct.Prefix, firstDuct.WidthMm, firstDuct.HeightMm, firstDuct.StartZBottomMm,
                         firstDuct.Shape == "ROUND",
@@ -937,10 +938,10 @@ namespace HvacDuctPlugin
                     _selectedDuctIds.Clear();
                     _selectedReducerId = ObjectId.Null;
                     _lastStandbyWasPipe = true;
-                    ShowDockedBar();
+                    EnsureBarWindow();
                     firstPipe.TryParsePipeExtra(out double dnMm, out _, out double startDispElev, out _, out int eRefInt);
                     PipeElevRef eRef = (PipeElevRef)Math.Max(0, Math.Min(3, eRefInt));
-                    _barCtrl.DisplayPipe(
+                    _barWin.DisplayPipe(
                         TopBarMode.SelectedPipe,
                         firstPipe.Prefix, firstPipe.Material, dnMm, firstPipe.WidthMm,
                         startDispElev, eRef, firstPipe.SlopePct,
@@ -951,7 +952,7 @@ namespace HvacDuctPlugin
 
                 _selectedDuctIds.Clear();
                 _selectedPipeIds.Clear();
-                if (_barCtrl != null && _barCtrl.CurrentMode != TopBarMode.EditReducer)
+                if (_barWin != null && _barWin.CurrentMode != TopBarMode.EditReducer)
                     ShowStandbyView();
             }
             catch { }
@@ -966,22 +967,21 @@ namespace HvacDuctPlugin
             _isDrawingPipe = false;
             _lastStandbyWasPipe = false;
             _pendingDuctDrawUpdate = null;
-            ShowDockedBar();
-            _barCtrl.DisplayDuct(TopBarMode.DrawingDuct, prefix, wMm, hMm, bodMm, shape == MepDuctShape.Round);
+            EnsureBarWindow();
+            _barWin.DisplayDuct(TopBarMode.DrawingDuct, prefix, wMm, hMm, bodMm, shape == MepDuctShape.Round);
         }
 
         public static void UpdateDrawingBarValues(string prefix, double wMm, double hMm, double bodMm, MepDuctShape shape)
         {
             if (!_isDrawingDuct) return;
-            EnsureTopPalette();
-            _barCtrl.DisplayDuct(TopBarMode.DrawingDuct, prefix, wMm, hMm, bodMm, shape == MepDuctShape.Round);
+            EnsureBarWindow();
+            _barWin.DisplayDuct(TopBarMode.DrawingDuct, prefix, wMm, hMm, bodMm, shape == MepDuctShape.Round);
         }
 
         public static void EndDrawingMode()
         {
             _isDrawingDuct = false;
             _pendingDuctDrawUpdate = null;
-            // يبقى الشريط ملتصقاً فوق ويعرض معلومات الصاج الذي تم رسمه!
             ShowStandbyView();
         }
 
@@ -1001,22 +1001,21 @@ namespace HvacDuctPlugin
             _isDrawingDuct = false;
             _lastStandbyWasPipe = true;
             _pendingPipeDrawUpdate = null;
-            ShowDockedBar();
-            _barCtrl.DisplayPipe(TopBarMode.DrawingPipe, prefix, material, dnMm, odMm, elevMm, eRef, slopePct);
+            EnsureBarWindow();
+            _barWin.DisplayPipe(TopBarMode.DrawingPipe, prefix, material, dnMm, odMm, elevMm, eRef, slopePct);
         }
 
         public static void UpdatePipeDrawingBarValues(string prefix, string material, double dnMm, double odMm, double elevMm, PipeElevRef eRef, double slopePct)
         {
             if (!_isDrawingPipe) return;
-            EnsureTopPalette();
-            _barCtrl.DisplayPipe(TopBarMode.DrawingPipe, prefix, material, dnMm, odMm, elevMm, eRef, slopePct);
+            EnsureBarWindow();
+            _barWin.DisplayPipe(TopBarMode.DrawingPipe, prefix, material, dnMm, odMm, elevMm, eRef, slopePct);
         }
 
         public static void EndPipeDrawingMode()
         {
             _isDrawingPipe = false;
             _pendingPipeDrawUpdate = null;
-            // يبقى الشريط ملتصقاً فوق ويعرض معلومات المواسير التي تم رسمها!
             ShowStandbyView();
         }
 
@@ -1047,15 +1046,15 @@ namespace HvacDuctPlugin
                     _selectedDuctIds.Clear();
                     _selectedPipeIds.Clear();
                     _selectedReducerId = reducerId;
-                    ShowDockedBar();
-                    _barCtrl.DisplayReducer(oldW, oldH, newW, newH, planAlign, secAlign);
+                    EnsureBarWindow();
+                    _barWin.DisplayReducer(oldW, oldH, newW, newH, planAlign, secAlign);
                 }
                 tr.Commit();
             }
         }
 
         // =====================================================================
-        // معالجة التعديل القادم من الشريط العلوي (Duct / Pipe / Reducer)
+        // معالجة التعديل القادم من الشريط الرفيع (Duct / Pipe / Reducer)
         // =====================================================================
         private static void OnDuctValuesCommitted(
             double newW, double newH, double newBod, bool bodChanged, ReducerPlanAlign planAlign, ReducerSectionAlign secAlign)
@@ -1080,7 +1079,6 @@ namespace HvacDuctPlugin
 
             if (_selectedDuctIds.Count == 0 || doc == null)
             {
-                // وضع Standby -> تحديث إعدادات الصاج النشطة مباشرة للرسم القادم
                 cfg.DuctWidthMm = newW;
                 cfg.DuctHeightMm = newH;
                 if (cfg.DuctShape == MepDuctShape.Round) cfg.DuctDiaMm = newW;
@@ -1161,7 +1159,6 @@ namespace HvacDuctPlugin
 
             if (_selectedPipeIds.Count == 0 || doc == null)
             {
-                // وضع Standby -> تحديث إعدادات المواسير النشطة مباشرة للرسم القادم
                 cfg.PipeNominalMm = newDn;
                 if (newSlope > 0.01)
                 {
@@ -1416,7 +1413,7 @@ namespace HvacDuctPlugin
     }
 
     /// <summary>
-    /// أوامر الشريط العلوي الملتصق وتعديل المسلوب
+    /// أوامر الشريط العلوي الرفيع وتعديل المسلوب
     /// </summary>
     public class MepFlowTopBarCommands
     {
