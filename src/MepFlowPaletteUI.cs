@@ -404,6 +404,10 @@ namespace HvacDuctPlugin
             actStack.Children.Add(PrimaryBtn("▶  Draw Duct (2D & 3D Fittings)", "MEPFLOW_DRAW_DUCT"));
             actStack.Children.Add(flexRow);
             actStack.Children.Add(NeutralBtn("Draw Flexible Connection", "MEPFLOW_DRAW_FLEX"));
+            actStack.Children.Add(PrimaryBtn("↔  Revit Drag & Move (سحب الصاج والاكسسوارات)", "MEPFLOW_REVIT_DRAG"));
+            actStack.Children.Add(NeutralBtn("Stretch / Lengthen Duct (تطويل وتقصير الصاج)", "MEPFLOW_STRETCH_DUCT"));
+            actStack.Children.Add(NeutralBtn("Resize Duct Width Live (تعديل المقاس بالسحب)", "MEPFLOW_RESIZE_DUCT"));
+            actStack.Children.Add(NeutralBtn("Toggle Auto Revit Grips (تفعيل/إيقاف المقابض)", "MEPFLOW_TOGGLE_GRIPS"));
             actStack.Children.Add(NeutralBtn("Select Network (تحديد الشبكة كاملة)", "MEPFLOW_SELECT_NETWORK"));
             actStack.Children.Add(NeutralBtn("Select Similar Ducts", "MEPFLOW_SELECT_SIMILAR"));
             root.Children.Add(WrapCard("Draw & Network Tools", actStack));
@@ -513,6 +517,7 @@ namespace HvacDuctPlugin
             actStack.Children.Add(NeutralBtn("Water Acc. (Meter / Heater / Pump / Tank)", "INSERT_WATER_ACC"));
             actStack.Children.Add(NeutralBtn("Pipe Riser (Up / Down)", "INSERT_PIPE_RISER"));
             actStack.Children.Add(NeutralBtn("Place Sprinkler on Pipe (Armover/Drop)", "MEPFLOW_PLACE_SPK_ARMOVER"));
+            actStack.Children.Add(PrimaryBtn("↔  Revit Drag / Stretch Pipe (سحب وتطويل)", "MEPFLOW_REVIT_DRAG"));
             actStack.Children.Add(NeutralBtn("Select Pipe Network (تحديد الشبكة)", "MEPFLOW_SELECT_NETWORK"));
             root.Children.Add(WrapCard("Water, Drainage & Valve Tools", actStack));
 
