@@ -16,7 +16,7 @@ namespace HvacDuctPlugin
 {
     public class MepFlowDuctPipeCommands
     {
-        private class PrevDuctSegRef
+        internal class PrevDuctSegRef
         {
             public Point3d StartPt;
             public Point3d EndPt;
@@ -75,7 +75,7 @@ namespace HvacDuctPlugin
             }
 
             Point3d startPt;
-            var p0Opts = new PromptPointOptions($"\n[MEP FLOW Duct: {sys.Name} {curW:0}×{curH:0} {cfg.DuctElevRef} +{cfg.DuctElevationMm:0}] Pick start point or [Takeoff]: ");
+            var p0Opts = new PromptPointOptions($"\n[MEP FLOW Duct: {sys.Name} {curW:0}×{curH:0} {cfg.DuctElevRef} +{cfg.DuctElevationMm:0}] Pick start point (or click existing duct) [Takeoff]: ");
             p0Opts.Keywords.Add("Takeoff");
             PromptPointResult p0Res = ed.GetPoint(p0Opts);
 
@@ -88,16 +88,58 @@ namespace HvacDuctPlugin
             else if (p0Res.Status == PromptStatus.OK)
             {
                 startPt = new Point3d(p0Res.Value.X, p0Res.Value.Y, 0.0);
+
+                // اكتشاف تلقائي: إذا نقر المهندس على صاج قائم -> فتح خيارات (إكمال نفس المقاس / سلب / صاج تاني)!
+                if (MepFlowDuctContinueCommands.TryFindDuctNearPoint(db, startPt, out ObjectId hitDuctId))
+                {
+                    if (MepFlowDuctContinueCommands.HandleClickedDuctInteractive(
+                        doc, db, ed, hitDuctId, startPt, allowFreeDrawChoice: true, forcedMode: null, out bool userChoseFreeDraw))
+                    {
+                        return;
+                    }
+                    if (!userChoseFreeDraw) return;
+                }
             }
             else
             {
                 return;
             }
 
+            RunMepFlowDuctRoutingLoop(
+                doc, db, ed,
+                startPt, Vector3d.XAxis, hasInitialPrev: false, initialPrevRef: null,
+                curW, curH, curBottomZ, insulOn, sys, cfg.DuctShape);
+        }
+
+        internal static void RunMepFlowDuctRoutingLoop(
+            Document doc,
+            Database db,
+            Editor ed,
+            Point3d startPt,
+            Vector3d initialDir,
+            bool hasInitialPrev,
+            PrevDuctSegRef initialPrevRef,
+            double curW,
+            double curH,
+            double curBottomZ,
+            bool insulOn,
+            MepSystemDef sys,
+            MepDuctShape activeShape)
+        {
+            var cfg = MepFlowSettings.Current;
+            double sc = cfg.MmToDrawing;
+
+            using (Transaction tr = db.TransactionManager.StartTransaction())
+            {
+                MepFlowXDataHelper.EnsureLayer(tr, db, sys.LayerName, sys.ColorIndex);
+                MepFlowXDataHelper.EnsureLayer(tr, db, DuctGeometryBuilder.TagLayer, 7);
+                tr.Commit();
+            }
+
             Point3d curPt = startPt;
-            Vector3d prevDir = Vector3d.XAxis;
-            bool hasPrev = false;
-            PrevDuctSegRef prevRef = null;
+            Vector3d prevDir = initialDir.Length > 1e-4 ? initialDir.GetNormal() : Vector3d.XAxis;
+            bool hasPrev = hasInitialPrev;
+            PrevDuctSegRef prevRef = initialPrevRef;
             var undoStack = new Stack<(List<ObjectId> Ids, Point3d PrevPt, double PrevW, double PrevH, double PrevZ, Vector3d PrevDir, bool HadPrev, PrevDuctSegRef PrevRef, Point3d? RestoredEndPt)>();
 
             while (true)
@@ -124,7 +166,7 @@ namespace HvacDuctPlugin
                     string kw = ppr.StringResult;
                     if (kw == "Size")
                     {
-                        var rdlg = new VisualDuctReducerDialog(curW, curH, cfg.DuctShape);
+                        var rdlg = new VisualDuctReducerDialog(curW, curH, activeShape);
                         if (AcadApp.ShowModalWindow(rdlg) == true)
                         {
                             double oldW = curW, oldH = curH, oldZ = curBottomZ;
@@ -143,12 +185,12 @@ namespace HvacDuctPlugin
                                     rdlg.PlanAlign, sys, sc, out Point3d newEndPt);
                                 undoStack.Push((redIds, curPt, oldW, oldH, oldZ, prevDir, true, prevRef, null));
                                 curPt = newEndPt;
-                                prevRef = null; // لا نقص جسم المسلوب عند الكوع التالي
+                                prevRef = null;
                             }
 
                             cfg.DuctWidthMm = curW;
                             cfg.DuctHeightMm = curH;
-                            if (cfg.DuctShape == MepDuctShape.Round) cfg.DuctDiaMm = curW;
+                            if (activeShape == MepDuctShape.Round) cfg.DuctDiaMm = curW;
                         }
                         continue;
                     }
@@ -215,7 +257,7 @@ namespace HvacDuctPlugin
                     double halfW = wDrw * 0.5;
                     Vector3d perp = DuctGeometryBuilder.Perp2D(dir);
 
-                    // 1. رسم كوع دائري حقيقي (True Curved Radius Elbow) + قص دقيق للقطعة السابقة عند نقطة التماس t1
+                    // 1. رسم كوع دائري حقيقي (True Curved Radius Elbow) + قص دقيق للقطعة السابقة عند t1
                     Point3d segStart = curPt;
                     bool builtElbow = false;
 
@@ -240,11 +282,9 @@ namespace HvacDuctPlugin
                                 Point3d t1 = curPt - prevDir * tanDist;
                                 Point3d t2 = curPt + dir * tanDist;
 
-                                // قص القطعة السابقة بدقة عند t1 وحذف خط الفلانشة القديم عند الزاوية
                                 restoredEndForUndo = prevRef.EndPt;
                                 TrimPreviousDuctSegment(tr, prevRef, t1);
 
-                                // بناء أقواس الكوع الحقيقية + إرفاق بيانات الـ BIM على قوس المحور ليظهر الكوع في 3D View
                                 var elbEnts = new List<Entity>();
                                 BuildCurvedDuctElbow(
                                     elbEnts, prevDir, dir, t1, t2, wDrw, rc, sys.LayerName, sys.ColorIndex,
@@ -258,8 +298,8 @@ namespace HvacDuctPlugin
                                 }
                                 if (elbowCenterArc != null)
                                 {
-                                    var smE = SmacnaGaugeCalculator.Calculate(curW, curH, cfg.DuctShape, cfg.DuctPressureClass, cfg.DuctMaterial);
-                                    string scode = cfg.DuctShape == MepDuctShape.Round ? "ROUND" : (cfg.DuctShape == MepDuctShape.Oval ? "OVAL" : "RECT");
+                                    var smE = SmacnaGaugeCalculator.Calculate(curW, curH, activeShape, cfg.DuctPressureClass, cfg.DuctMaterial);
+                                    string scode = activeShape == MepDuctShape.Round ? "ROUND" : (activeShape == MepDuctShape.Oval ? "OVAL" : "RECT");
                                     MepFlowXDataHelper.AttachBimData(
                                         tr, db, elbowCenterArc, "DUCT_ELBOW", sys.Name, scode, cfg.DuctMaterial, $"GA{smE.GaugeNumber}",
                                         curW, curH, curBottomZ, curBottomZ,
@@ -273,11 +313,10 @@ namespace HvacDuctPlugin
                         }
                     }
 
-                    // 2. رسم القطعة المستقيمة الجديدة من segStart (بعد الكوع t2) إلى nextPt بدون أي تداخل
+                    // 2. رسم القطعة المستقيمة الجديدة من segStart إلى nextPt
                     var lLine = new AcadLine(segStart + perp * halfW, nextPt + perp * halfW) { Layer = sys.LayerName, ColorIndex = sys.ColorIndex };
                     var rLine = new AcadLine(segStart - perp * halfW, nextPt - perp * halfW) { Layer = sys.LayerName, ColorIndex = sys.ColorIndex };
                     var cLine = new AcadLine(segStart, nextPt) { Layer = DuctGeometryBuilder.CenterLayer, ColorIndex = 8 };
-
                     var j2 = new AcadLine(nextPt + perp * halfW, nextPt - perp * halfW) { Layer = sys.LayerName, ColorIndex = sys.ColorIndex };
 
                     var segEnts = new List<Entity> { lLine, rLine, cLine, j2 };
@@ -294,10 +333,9 @@ namespace HvacDuctPlugin
                         created.Add(e.ObjectId);
                     }
 
-                    // إرفاق XData القياسي + بيانات MEP FLOW BIM الكاملة (SMACNA + المنسوب + العزل)
                     DuctXDataHelper.AttachDuctData(tr, db, cLine, lLine, rLine, curW, curH, curBottomZ, dir);
-                    var sm = SmacnaGaugeCalculator.Calculate(curW, curH, cfg.DuctShape, cfg.DuctPressureClass, cfg.DuctMaterial);
-                    string shapeCode = cfg.DuctShape == MepDuctShape.Round ? "ROUND" : (cfg.DuctShape == MepDuctShape.Oval ? "OVAL" : "RECT");
+                    var sm = SmacnaGaugeCalculator.Calculate(curW, curH, activeShape, cfg.DuctPressureClass, cfg.DuctMaterial);
+                    string shapeCode = activeShape == MepDuctShape.Round ? "ROUND" : (activeShape == MepDuctShape.Oval ? "OVAL" : "RECT");
                     string insPosCode = insulOn ? (cfg.DuctInsulPosition == DuctInsulPos.Outside ? "OUTSIDE" : "INSIDE") : "NONE";
 
                     MepFlowXDataHelper.AttachBimData(
@@ -318,7 +356,7 @@ namespace HvacDuctPlugin
                     if (cfg.ShowDuctTag && segStart.DistanceTo(nextPt) >= 400.0 * sc)
                     {
                         cfg.DuctElevationMm = curBottomZ + (cfg.DuctElevRef == DuctElevRef.COD ? curH * 0.5 : (cfg.DuctElevRef == DuctElevRef.TOD ? curH : 0.0));
-                        string tagStr = cfg.FormatDuctTag(curW, curH, cfg.DuctShape);
+                        string tagStr = cfg.FormatDuctTag(curW, curH, activeShape);
                         var mt = CreateAlignedTag(segStart, nextPt, halfW + 130.0 * sc, 95.0 * sc, tagStr, DuctGeometryBuilder.TagLayer, sys.ColorIndex);
                         space.AppendEntity(mt);
                         tr.AddNewlyCreatedDBObject(mt, true);
@@ -1631,7 +1669,7 @@ namespace HvacDuctPlugin
             return true;
         }
 
-        private static List<ObjectId> DrawVisualReducerFitting(
+        internal static List<ObjectId> DrawVisualReducerFitting(
             Database db, Point3d startPt, Vector3d dir,
             double oldW, double oldH, double newW, double newH, double oldZ, double newZ,
             ReducerPlanAlign align, MepSystemDef sys, double sc, out Point3d endPt)

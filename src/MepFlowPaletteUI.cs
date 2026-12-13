@@ -402,6 +402,7 @@ namespace HvacDuctPlugin
             AddPair(flexRow, 0, "Flex Ø (mm):", _txtFlexDia);
             var actStack = new StackPanel();
             actStack.Children.Add(PrimaryBtn("▶  Draw Duct (2D & 3D Fittings)", "MEPFLOW_DRAW_DUCT"));
+            actStack.Children.Add(PrimaryBtn("↪  Continue / Reducer / Branch (إكمال / سلب / صاج تاني)", "MEPFLOW_CONTINUE_DUCT"));
             actStack.Children.Add(flexRow);
             actStack.Children.Add(NeutralBtn("Draw Flexible Connection", "MEPFLOW_DRAW_FLEX"));
             actStack.Children.Add(PrimaryBtn("↔  Revit Drag & Move (سحب الصاج والاكسسوارات)", "MEPFLOW_REVIT_DRAG"));

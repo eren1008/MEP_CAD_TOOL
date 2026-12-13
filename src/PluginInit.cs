@@ -18,6 +18,7 @@ using AcadApp = Autodesk.AutoCAD.ApplicationServices.Application;
 [assembly: CommandClass(typeof(HvacDuctPlugin.MepFlowDuctPipeCommands))]
 [assembly: CommandClass(typeof(HvacDuctPlugin.MepFlow3DClashAndTakeoffCommands))]
 [assembly: CommandClass(typeof(HvacDuctPlugin.MepFlowRevitDragCommands))]
+[assembly: CommandClass(typeof(HvacDuctPlugin.MepFlowDuctContinueCommands))]
 [assembly: CommandClass(typeof(HvacDuctPlugin.DuctRoutingCommand))]
 [assembly: CommandClass(typeof(HvacDuctPlugin.DuctBranchCommand))]
 [assembly: CommandClass(typeof(HvacDuctPlugin.DuctAccessoriesCommands))]
@@ -71,6 +72,7 @@ namespace HvacDuctPlugin
                 AcadApp.Idle -= OnAutoCadIdle;
                 EnsureAllRibbonTabs();
                 MepFlowGripOverruleManager.Register();
+                MepFlowDuctContextMenuManager.Register();
                 StartTabAndStartupAuthWatcher();
                 OnlineUpdateService.CheckQuietlyOnStartupAsync();
             }
@@ -160,6 +162,7 @@ namespace HvacDuctPlugin
             flowPanel.Items.Add(CreateRibbonButton("MEP FLOW\nSide Panel", "MEP_FLOW_PANEL "));
             flowPanel.Items.Add(CreateRibbonButton("3D BIM\nView", "MEPFLOW_3D_VIEW "));
             flowPanel.Items.Add(CreateRibbonButton("3D Clash\nCheck", "MEPFLOW_CLASH_CHECK "));
+            flowPanel.Items.Add(CreateRibbonButton("Continue /\nBranch Duct", "MEPFLOW_CONTINUE_DUCT "));
             flowPanel.Items.Add(CreateRibbonButton("Revit Drag\n& Stretch", "MEPFLOW_REVIT_DRAG "));
             flowPanel.Items.Add(CreateRibbonButton("Select\nNetwork", "MEPFLOW_SELECT_NETWORK "));
             flowPanel.Items.Add(CreateRibbonButton("SMACNA\nTakeoff", "MEPFLOW_TAKEOFF "));
@@ -198,6 +201,7 @@ namespace HvacDuctPlugin
         public void Terminate()
         {
             MepFlowGripOverruleManager.Unregister();
+            MepFlowDuctContextMenuManager.Unregister();
             if (_tabWatcher != null)
             {
                 _tabWatcher.Stop();
