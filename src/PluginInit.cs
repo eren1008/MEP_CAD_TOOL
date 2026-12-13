@@ -164,20 +164,11 @@ namespace HvacDuctPlugin
             flowPanel.Items.Add(CreateRibbonButton("MEP FLOW\nSide Panel", "MEP_FLOW_PANEL "));
             flowPanel.Items.Add(CreateRibbonButton("Top Live\nBar", "MEPFLOW_TOP_BAR "));
             flowPanel.Items.Add(CreateRibbonButton("AI Rebuild Arch\n& Auto-Design", "AI_REBUILD_AND_AUTODESIGN "));
-            flowPanel.Items.Add(CreateRibbonButton("3D BIM\nView", "MEPFLOW_3D_VIEW "));
-            flowPanel.Items.Add(CreateRibbonButton("3D Clash\nCheck", "MEPFLOW_CLASH_CHECK "));
-            flowPanel.Items.Add(CreateRibbonButton("Select\nNetwork", "MEPFLOW_SELECT_NETWORK "));
-            flowPanel.Items.Add(CreateRibbonButton("SMACNA\nTakeoff", "MEPFLOW_TAKEOFF "));
 
             var ductPanel = new RibbonPanelSource { Title = "Duct Routing" };
             tab.Panels.Add(new RibbonPanel { Source = ductPanel });
             ductPanel.Items.Add(CreateRibbonButton("Auto HVAC\nFrom Arch DXF", "AUTO_HVAC_FROM_ARCH "));
-
             ductPanel.Items.Add(CreateRibbonButton("Auto Duct\nDesign", "AUTO_DUCT_DESIGN "));
-            ductPanel.Items.Add(CreateRibbonButton("Draw\nDuct", "DRAW_DUCT_CONT "));
-            ductPanel.Items.Add(CreateRibbonButton("Duct CFM\n& Velocity", "TAG_DUCT_CFM "));
-            ductPanel.Items.Add(CreateRibbonButton("Duct\nInsulation", "ADD_DUCT_INSULATION "));
-            ductPanel.Items.Add(CreateRibbonButton("Branch\n(Shoe/Tap)", "DRAW_DUCT_BRANCH "));
 
             var aboutPanel = new RibbonPanelSource { Title = "About & License" };
             tab.Panels.Add(new RibbonPanel { Source = aboutPanel });
