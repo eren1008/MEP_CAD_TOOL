@@ -1678,5 +1678,117 @@ namespace HvacDuctPlugin
                 ed.UpdateScreen();
             }
         }
+        /// <summary>
+        /// أمر اختبار ومعاينة المرحلة 2 (DCEL Planar Graph + فلتر تجاويف الحوائط + Polylabel + ربط الأبواب + الفهرس المكاني)
+        /// </summary>
+        [CommandMethod("PREVIEW_ROOM_FACES")]
+        public void PreviewRoomFacesCommand()
+        {
+            if (!LicenseGuard.EnsureAuthorized()) return;
+            Document doc = AcadApp.DocumentManager.MdiActiveDocument;
+            Database db = doc.Database;
+            Editor ed = doc.Editor;
+
+            var pso = new PromptSelectionOptions
+            {
+                MessageForAdding = "\n[Phase 2 DCEL Test] Select floor plan entities (or Enter for entire drawing): ",
+                AllowDuplicates = false
+            };
+            PromptSelectionResult psr = ed.GetSelection(pso);
+            IEnumerable<ObjectId> ids = (psr.Status == PromptStatus.OK && psr.Value != null && psr.Value.Count > 0)
+                ? psr.Value.GetObjectIds()
+                : null;
+
+            var swPre = System.Diagnostics.Stopwatch.StartNew();
+            PreprocessedPlanData preData = GeometryPreprocessor.Preprocess(db, ids, RevitRoomSettings.Current);
+            swPre.Stop();
+
+            PlanarRoomExtractionResult res = RevitPlanarGraphEngine.ExtractRooms(preData, RevitRoomSettings.Current);
+
+            // قياس سرعة الفهرس المكاني (1000 اختبار HitTest متتالي للتحقق أن الزمن < 2 ms!)
+            double avgHitMs = 0.0;
+            if (res.Rooms.Count > 0 && res.SpatialIndex != null)
+            {
+                var swHit = System.Diagnostics.Stopwatch.StartNew();
+                for (int k = 0; k < 1000; k++)
+                    res.SpatialIndex.HitTest(res.Rooms[k % res.Rooms.Count].VisualCentroid);
+                swHit.Stop();
+                avgHitMs = swHit.Elapsed.TotalMilliseconds / 1000.0;
+            }
+
+            ed.WriteMessage(
+                $"\n[Phase 2 DCEL Planar Graph — Preprocess: {swPre.ElapsedMilliseconds} ms | DCEL + Polylabel: {res.ElapsedMs} ms | Spatial HitTest: {avgHitMs:0.000} ms/call]\n" +
+                $"  • Units            : {res.Units.UnitLabel}\n" +
+                $"  • Graph Noding     : {res.RawSegmentCount} segs -> {res.NodedVertexCount} vertices (Pruned {res.PrunedDanglingNodes} dead-ends)\n" +
+                $"  • Faces Found      : {res.TotalClosedFacesFound} total -> {res.Rooms.Count} VALID ROOMS\n" +
+                $"  • Filtered Out     : {res.RejectedWallCavityCount} Wall Cavities (InscribedR < {RevitRoomSettings.Current.MinInscribedRadiusM:0.00}m), {res.RejectedByMinAreaCount} Small (< {RevitRoomSettings.Current.MinRoomAreaM2:0.0} m²), {res.RejectedOuterShellCount} Outer Shells\n" +
+                $"  • Door-to-Room     : {res.LinkedDoorReferences} Door links across {res.Rooms.Count} rooms");
+
+            if (res.Rooms.Count == 0) return;
+
+            var transients = new List<Entity>();
+            var vp = new IntegerCollection();
+            try
+            {
+                double lineW = res.Units.MmToDrw(35.0);
+                double txtH = res.Units.MmToDrw(150.0);
+                double doorR = res.Units.MmToDrw(200.0);
+
+                foreach (var rm in res.Rooms)
+                {
+                    if (rm.Polygon.Count < 3) continue;
+                    var pl = new DbPolyline(rm.Polygon.Count);
+                    for (int i = 0; i < rm.Polygon.Count; i++)
+                        pl.AddVertexAt(i, rm.Polygon[i], 0.0, lineW, lineW);
+                    pl.Closed = true;
+                    pl.ColorIndex = 4; // Cyan room boundary
+                    TransientManager.CurrentTransientManager.AddTransient(pl, TransientDrawingMode.DirectTopmost, 128, vp);
+                    transients.Add(pl);
+
+                    // المركز البصري (Pole of Inaccessibility) + رقم الغرفة والمساحة وعدد الأبواب
+                    var lbl = new MText
+                    {
+                        Location = new Point3d(rm.VisualCentroid.X, rm.VisualCentroid.Y, 0.0),
+                        Attachment = AttachmentPoint.MiddleCenter,
+                        TextHeight = txtH,
+                        ColorIndex = 2,
+                        Contents = $"{rm.RoomNumber} {rm.Name}\\P{rm.AreaM2:0.00} m² | Doors: {rm.DoorsCount}"
+                    };
+                    TransientManager.CurrentTransientManager.AddTransient(lbl, TransientDrawingMode.DirectTopmost, 128, vp);
+                    transients.Add(lbl);
+
+                    foreach (var d in rm.ConnectedDoors)
+                    {
+                        var linkLn = new AcadLine(
+                            new Point3d(rm.VisualCentroid.X, rm.VisualCentroid.Y, 0.0),
+                            new Point3d(d.MidPoint.X, d.MidPoint.Y, 0.0))
+                        { ColorIndex = 3 };
+                        TransientManager.CurrentTransientManager.AddTransient(linkLn, TransientDrawingMode.DirectTopmost, 128, vp);
+                        transients.Add(linkLn);
+
+                        var dCir = new Circle(new Point3d(d.MidPoint.X, d.MidPoint.Y, 0.0), Vector3d.ZAxis, doorR) { ColorIndex = 3 };
+                        TransientManager.CurrentTransientManager.AddTransient(dCir, TransientDrawingMode.DirectTopmost, 128, vp);
+                        transients.Add(dCir);
+                    }
+                }
+
+                ed.UpdateScreen();
+                var pko = new PromptKeywordOptions("\n[Phase 2 Preview] Cyan = Valid Rooms (Cavities Rejected), Yellow = Pole Centroid Tags, Green = Door Links. Press Enter/ESC to clear: ")
+                {
+                    AllowNone = true
+                };
+                pko.Keywords.Add("Done");
+                ed.GetKeywords(pko);
+            }
+            finally
+            {
+                foreach (var ent in transients)
+                {
+                    try { TransientManager.CurrentTransientManager.EraseTransient(ent, vp); } catch { }
+                    try { ent.Dispose(); } catch { }
+                }
+                ed.UpdateScreen();
+            }
+        }
     }
 }
