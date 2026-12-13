@@ -13,7 +13,6 @@ using AcadApp = Autodesk.AutoCAD.ApplicationServices.Application;
 using AcadContextMenu = Autodesk.AutoCAD.Windows.ContextMenuExtension;
 using AcadLine = Autodesk.AutoCAD.DatabaseServices.Line;
 using AcadMenuItem = Autodesk.AutoCAD.Windows.MenuItem;
-using DbPolyline = Autodesk.AutoCAD.DatabaseServices.Polyline;
 using WpfBrushes = System.Windows.Media.Brushes;
 using WpfColor = System.Windows.Media.Color;
 using WpfSolidColorBrush = System.Windows.Media.SolidColorBrush;
@@ -38,8 +37,7 @@ namespace HvacDuctPlugin
     }
 
     // =========================================================================
-    // 1. نافذة الخيارات السريعة عند الضغط على أي صاج:
-    //    (إكمال نفس المقاس / عمل سلب وتغيير المقاس / بناء صاج تاني أو تفريعة)
+    // 1. نافذة الخيارات السريعة عند الضغط على علامة (+) الخضراء أو الصاج الذكي
     // =========================================================================
     public class DuctClickActionDialog : WpfWindow
     {
@@ -47,7 +45,7 @@ namespace HvacDuctPlugin
 
         public DuctClickActionDialog(string sysName, double wMm, double hMm, double bopMm, MepDuctShape shape, bool allowFreeDraw)
         {
-            Title = "MEP FLOW — Duct Quick Action (اختر الإجراء على الصاج)";
+            Title = "MEP FLOW Smart Duct — اختر الإجراء";
             Width = 420;
             SizeToContent = SizeToContent.Height;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
@@ -60,7 +58,7 @@ namespace HvacDuctPlugin
             string sizeTxt = shape == MepDuctShape.Round ? $"Ø{wMm:0} mm" : $"{wMm:0}×{hMm:0} mm";
             root.Children.Add(new TextBlock
             {
-                Text = $"Selected Duct: {sysName}  |  {sizeTxt}  |  BOD {(bopMm >= 0 ? "+" : "")}{bopMm:0}",
+                Text = $"Smart Duct: {sysName}  |  {sizeTxt}  |  BOD {(bopMm >= 0 ? "+" : "")}{bopMm:0}",
                 FontSize = 12.5,
                 FontWeight = FontWeights.Bold,
                 Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(175, 220, 255)),
@@ -70,13 +68,13 @@ namespace HvacDuctPlugin
 
             root.Children.Add(BuildActionButton(
                 $"1. Continue Same Size — إكمال بنفس المقاس ({sizeTxt})",
-                "يمتد مباشرة من أقرب طرف للصاج بنفس المقاس والمنسوب والنظام مع كيعان مقوسة 2D و 3D",
+                "يمتد مباشرة من طرف الصاج ككائن ذكي متصل بنفس المقاس والمنسوب والنظام",
                 isPrimary: true,
                 () => { Choice = DuctClickActionChoice.ContinueSameSize; DialogResult = true; Close(); }));
 
             root.Children.Add(BuildActionButton(
                 "2. Add Reducer & Continue — عمل سلب وإكمال الصاج",
-                "يفتح نافذة المسلوب المرئية (Plan & Section) ثم يرسم السلب ويكمل بالمقاس الجديد",
+                "يفتح نافذة المسلوب المرئية ثم يرسم السلب الذكي ويكمل بالمقاس الجديد",
                 isPrimary: false,
                 () => { Choice = DuctClickActionChoice.AddReducerAndContinue; DialogResult = true; Close(); }));
 
@@ -90,7 +88,7 @@ namespace HvacDuctPlugin
             {
                 root.Children.Add(BuildActionButton(
                     "4. Start Free Duct Here — بدء صاج حر من هذه النقطة",
-                    "يتجاهل الصاج الموجود ويبدأ رسماً حراً بالإعدادات الحالية في اللوحة الجانبية",
+                    "يتجاهل الصاج القائم ويبدأ رسماً حراً بالإعدادات الحالية",
                     isPrimary: false,
                     () => { Choice = DuctClickActionChoice.FreeDrawHere; DialogResult = true; Close(); }));
             }
@@ -150,7 +148,7 @@ namespace HvacDuctPlugin
     }
 
     // =========================================================================
-    // 2. نافذة إعداد الصاج الثاني / التفريعة (Branch / New Duct Dialog)
+    // 2. نافذة إعداد التفريعة / الصاج الثاني
     // =========================================================================
     public class BranchDuctOptionsDialog : WpfWindow
     {
@@ -286,8 +284,7 @@ namespace HvacDuctPlugin
     }
 
     // =========================================================================
-    // 3. قائمة الكليك يمين الذكية على الصاج داخل أوتوكاد (AutoCAD Right-Click Context Menu)
-    //    تظهر تلقائياً فقط عند تحديد صاج، وتختفي تماماً عند تحديد الخطوط المعمارية العادية!
+    // 3. قائمة الكليك يمين الذكية على الصاج الذكي (Smart BlockReference Context Menu)
     // =========================================================================
     public static class MepFlowDuctContextMenuManager
     {
@@ -300,9 +297,8 @@ namespace HvacDuctPlugin
             if (_registered) return;
             try
             {
-                _cme = new AcadContextMenu { Title = "MEP FLOW Duct" };
-
-                _rootMenu = new AcadMenuItem("MEP FLOW Duct (إكمال / سلب / تفريعة)");
+                _cme = new AcadContextMenu { Title = "MEP FLOW Smart Duct" };
+                _rootMenu = new AcadMenuItem("MEP FLOW Smart Duct (إكمال / سلب / تفريعة)");
 
                 var mSame = new AcadMenuItem("Continue Same Size (إكمال بنفس المقاس)");
                 mSame.Click += (s, e) => SendCmd("MEPFLOW_CONTINUE_SAME");
@@ -313,22 +309,18 @@ namespace HvacDuctPlugin
                 var mBranch = new AcadMenuItem("Build Branch / New Duct (بناء صاج تاني / تفريعة)");
                 mBranch.Click += (s, e) => SendCmd("MEPFLOW_CONTINUE_BRANCH");
 
-                var mDrag = new AcadMenuItem("Revit Drag / Resize (سحب وتعديل المقاس)");
-                mDrag.Click += (s, e) => SendCmd("MEPFLOW_REVIT_DRAG");
-
                 var mNet = new AcadMenuItem("Select Connected Network (تحديد الشبكة كاملة)");
                 mNet.Click += (s, e) => SendCmd("MEPFLOW_SELECT_NETWORK");
 
                 _rootMenu.MenuItems.Add(mSame);
                 _rootMenu.MenuItems.Add(mRed);
                 _rootMenu.MenuItems.Add(mBranch);
-                _rootMenu.MenuItems.Add(mDrag);
                 _rootMenu.MenuItems.Add(mNet);
 
                 _cme.MenuItems.Add(_rootMenu);
                 _cme.Popup += OnContextMenuPopup;
 
-                AcadApp.AddObjectContextMenuExtension(RXObject.GetClass(typeof(AcadLine)), _cme);
+                AcadApp.AddObjectContextMenuExtension(RXObject.GetClass(typeof(BlockReference)), _cme);
                 _registered = true;
             }
             catch { }
@@ -342,7 +334,7 @@ namespace HvacDuctPlugin
                 if (_cme != null)
                 {
                     _cme.Popup -= OnContextMenuPopup;
-                    AcadApp.RemoveObjectContextMenuExtension(RXObject.GetClass(typeof(AcadLine)), _cme);
+                    AcadApp.RemoveObjectContextMenuExtension(RXObject.GetClass(typeof(BlockReference)), _cme);
                     _cme = null;
                 }
                 _registered = false;
@@ -353,7 +345,7 @@ namespace HvacDuctPlugin
         private static void OnContextMenuPopup(object sender, EventArgs e)
         {
             if (_rootMenu == null) return;
-            bool isDuctSelected = false;
+            bool isSmartDuctSelected = false;
             try
             {
                 Document doc = AcadApp.DocumentManager.MdiActiveDocument;
@@ -366,9 +358,10 @@ namespace HvacDuctPlugin
                         {
                             foreach (ObjectId oid in sel.Value.GetObjectIds())
                             {
-                                if (DuctXDataHelper.TryReadDuctData(tr, doc.Database, oid, out _))
+                                if (tr.GetObject(oid, OpenMode.ForRead) is BlockReference br
+                                    && SmartMepDef.TryRead(br, out SmartMepDef sd) && sd.IsStraightDuct)
                                 {
-                                    isDuctSelected = true;
+                                    isSmartDuctSelected = true;
                                     break;
                                 }
                             }
@@ -378,7 +371,7 @@ namespace HvacDuctPlugin
                 }
             }
             catch { }
-            _rootMenu.Visible = isDuctSelected;
+            _rootMenu.Visible = isSmartDuctSelected;
         }
 
         private static void SendCmd(string cmd)
@@ -390,48 +383,45 @@ namespace HvacDuctPlugin
     }
 
     // =========================================================================
-    // 4. أوامر إكمال الصاج وعمل السلب وبناء صاج ثاني (مع دعم PickFirst الكامل!)
+    // 4. أوامر التكملة المباشرة عند النقر على علامة (+) الخضراء أو الكليك يمين على الصاج
     // =========================================================================
     public class MepFlowDuctContinueCommands
     {
-        [CommandMethod("MEPFLOW_CONTINUE_DUCT", CommandFlags.UsePickSet)]
-        public void ContinueOrBranchFromDuct()
+        [CommandMethod("MEPFLOW_SMART_CONNECTOR")]
+        public void RunSmartConnectorFromPlusGrip()
         {
-            RunContinueCommand(forcedMode: null);
+            if (!LicenseGuard.EnsureAuthorized()) return;
+            var pending = MepSmartOverruleAndHoverHost.PendingConnectorClick;
+            MepSmartOverruleAndHoverHost.PendingConnectorClick = null;
+            if (!pending.HasValue || pending.Value.DuctId.IsNull) return;
+
+            Document doc = AcadApp.DocumentManager.MdiActiveDocument;
+            HandleClickedSmartDuct(
+                doc, doc.Database, doc.Editor,
+                pending.Value.DuctId, clickPt: null,
+                forcedEndIsEnd: pending.Value.IsEnd,
+                allowFreeDrawChoice: false, forcedMode: null, out _);
         }
 
         [CommandMethod("MEPFLOW_CONTINUE_SAME", CommandFlags.UsePickSet)]
-        public void ContinueDuctSameSize()
-        {
-            RunContinueCommand(forcedMode: DuctClickActionChoice.ContinueSameSize);
-        }
+        public void ContinueDuctSameSize() => RunFromContextMenu(DuctClickActionChoice.ContinueSameSize);
 
         [CommandMethod("MEPFLOW_CONTINUE_REDUCER", CommandFlags.UsePickSet)]
-        public void ContinueDuctWithReducer()
-        {
-            RunContinueCommand(forcedMode: DuctClickActionChoice.AddReducerAndContinue);
-        }
+        public void ContinueDuctWithReducer() => RunFromContextMenu(DuctClickActionChoice.AddReducerAndContinue);
 
         [CommandMethod("MEPFLOW_CONTINUE_BRANCH", CommandFlags.UsePickSet)]
-        public void BuildBranchOrNewDuctFromClicked()
-        {
-            RunContinueCommand(forcedMode: DuctClickActionChoice.BuildBranchOrNewDuct);
-        }
+        public void BuildBranchOrNewDuctFromClicked() => RunFromContextMenu(DuctClickActionChoice.BuildBranchOrNewDuct);
 
-        private void RunContinueCommand(DuctClickActionChoice? forcedMode)
+        private void RunFromContextMenu(DuctClickActionChoice forcedMode)
         {
             if (!LicenseGuard.EnsureAuthorized()) return;
             Document doc = AcadApp.DocumentManager.MdiActiveDocument;
             Database db = doc.Database;
             Editor ed = doc.Editor;
 
-            DuctRoutingCommand.EnsureDuctLayersExist(db);
-            DuctExtraXDataHelper.EnsureInsulationLayer(db);
-
-            ObjectId ductEntityId = ObjectId.Null;
+            ObjectId targetId = ObjectId.Null;
             Point3d? pickPt = null;
 
-            // 1. فحص هل المهندس حدد الصاج بالفعل قبل الضغط (PickFirst / Right-Click Context Menu)
             PromptSelectionResult implied = ed.SelectImplied();
             if (implied.Status == PromptStatus.OK && implied.Value != null && implied.Value.Count > 0)
             {
@@ -439,9 +429,9 @@ namespace HvacDuctPlugin
                 {
                     foreach (ObjectId oid in implied.Value.GetObjectIds())
                     {
-                        if (DuctXDataHelper.TryReadDuctData(tr, db, oid, out _))
+                        if (tr.GetObject(oid, OpenMode.ForRead) is BlockReference br && SmartMepDef.TryRead(br, out SmartMepDef sd) && sd.IsStraightDuct)
                         {
-                            ductEntityId = oid;
+                            targetId = oid;
                             break;
                         }
                     }
@@ -450,31 +440,24 @@ namespace HvacDuctPlugin
                 ed.SetImpliedSelection(Array.Empty<ObjectId>());
             }
 
-            // 2. إذا لم يكن هناك صاج محدد مسبقاً -> يطلب اختيار الصاج بنقرة واحدة
-            if (ductEntityId.IsNull)
+            if (targetId.IsNull)
             {
-                var peo = new PromptEntityOptions("\nClick on any Duct (اضغط على الصاج للإكمال أو عمل سلب أو بناء صاج تاني): ");
-                peo.SetRejectMessage("\nPlease select a Duct line.");
-                peo.AddAllowedClass(typeof(AcadLine), true);
+                var peo = new PromptEntityOptions("\nClick on Smart Duct: ");
+                peo.AddAllowedClass(typeof(BlockReference), true);
                 PromptEntityResult per = ed.GetEntity(peo);
                 if (per.Status != PromptStatus.OK) return;
-
-                ductEntityId = per.ObjectId;
+                targetId = per.ObjectId;
                 pickPt = new Point3d(per.PickedPoint.X, per.PickedPoint.Y, 0.0);
             }
 
-            HandleClickedDuctInteractive(doc, db, ed, ductEntityId, pickPt, allowFreeDrawChoice: false, forcedMode: forcedMode, out _);
+            HandleClickedSmartDuct(doc, db, ed, targetId, pickPt, forcedEndIsEnd: null, allowFreeDrawChoice: false, forcedMode: forcedMode, out _);
         }
 
-        /// <summary>
-        /// يكشف تلقائياً إذا نقر المستخدم على أو داخل أي صاج قائم أثناء أمر Draw Duct
-        /// </summary>
-        internal static bool TryFindDuctNearPoint(Database db, Point3d pt, out ObjectId ductCenterId)
+        internal static bool TryFindSmartDuctNearPoint(Database db, Point3d pt, out ObjectId smartDuctId)
         {
-            ductCenterId = ObjectId.Null;
+            smartDuctId = ObjectId.Null;
             double sc = MepFlowSettings.Current.MmToDrawing;
             double bestScore = double.MaxValue;
-            var checkedCenters = new HashSet<ObjectId>();
 
             using (Transaction tr = db.TransactionManager.StartTransaction())
             {
@@ -482,49 +465,39 @@ namespace HvacDuctPlugin
                 foreach (ObjectId oid in space)
                 {
                     if (oid.IsNull || oid.IsErased) continue;
-                    Entity ent = tr.GetObject(oid, OpenMode.ForRead) as Entity;
-                    if (!(ent is AcadLine)) continue;
+                    if (!(tr.GetObject(oid, OpenMode.ForRead) is BlockReference br)) continue;
+                    if (!SmartMepDef.TryRead(br, out SmartMepDef sd) || !sd.IsStraightDuct) continue;
 
-                    if (!DuctXDataHelper.TryReadDuctData(tr, db, oid, out MainDuctMetadata dm)) continue;
-                    if (!checkedCenters.Add(dm.CenterLineId)) continue;
-
-                    Point3d a = dm.AxisStart, b = dm.AxisEnd;
+                    Point3d a = sd.GetWorldStart(br);
+                    Point3d b = sd.GetWorldEnd(br);
                     double len = a.DistanceTo(b);
                     if (len < 10.0 * sc) continue;
 
                     Vector3d dir = (b - a).GetNormal();
-                    Vector3d perp = DuctGeometryBuilder.Perp2D(dir);
+                    Vector3d perp = new Vector3d(-dir.Y, dir.X, 0.0);
                     double along = (pt - a).DotProduct(dir);
                     double lat = Math.Abs((pt - a).DotProduct(perp));
-                    double halfW = (dm.Width * 0.5) * sc;
-                    double tolEdge = Math.Max(90.0 * sc, halfW * 0.25);
+                    double hw = (sd.WidthMm * 0.5) * sc;
+                    double tol = Math.Max(90.0 * sc, hw * 0.25);
 
-                    if (along >= -tolEdge && along <= len + tolEdge && lat <= halfW + tolEdge)
+                    if (along >= -tol && along <= len + tol && lat <= hw + tol && lat < bestScore)
                     {
-                        double score = lat;
-                        if (score < bestScore)
-                        {
-                            bestScore = score;
-                            ductCenterId = dm.CenterLineId;
-                        }
+                        bestScore = lat;
+                        smartDuctId = oid;
                     }
                 }
                 tr.Commit();
             }
-
-            return !ductCenterId.IsNull;
+            return !smartDuctId.IsNull;
         }
 
-        /// <summary>
-        /// المحرك الموحد لمعالجة الضغط على أي صاج:
-        /// (1) إكمال بنفس المقاس، (2) عمل سلب وإكمال، (3) بناء صاج تاني / تفريعة
-        /// </summary>
-        internal static bool HandleClickedDuctInteractive(
+        internal static bool HandleClickedSmartDuct(
             Document doc,
             Database db,
             Editor ed,
-            ObjectId clickedEntityId,
+            ObjectId smartDuctId,
             Point3d? clickPt,
+            bool? forcedEndIsEnd,
             bool allowFreeDrawChoice,
             DuctClickActionChoice? forcedMode,
             out bool userChoseFreeDraw)
@@ -533,33 +506,27 @@ namespace HvacDuctPlugin
             var cfg = MepFlowSettings.Current;
             double sc = cfg.MmToDrawing;
 
-            MainDuctMetadata dm;
-            MepBimElementData bim = null;
-            bool hasBim;
-            ObjectId endJointStartId = ObjectId.Null, endJointEndId = ObjectId.Null;
+            SmartMepDef sd = null;
+            Point3d sPt = Point3d.Origin, ePt = Point3d.Origin;
+            double origRot = 0.0;
 
             using (Transaction tr = db.TransactionManager.StartTransaction())
             {
-                if (!DuctXDataHelper.TryReadDuctData(tr, db, clickedEntityId, out dm))
+                if (!(tr.GetObject(smartDuctId, OpenMode.ForRead) is BlockReference br) || !SmartMepDef.TryRead(br, out sd) || !sd.IsStraightDuct)
                 {
-                    ed.WriteMessage("\n[MEP FLOW] Selected line does not contain duct metadata.");
                     tr.Commit();
                     return false;
                 }
-
-                hasBim = MepFlowXDataHelper.TryReadBimData(tr, db, dm.CenterLineId, out bim);
-                FindDuctEndFlanges(tr, db, dm, sc, out endJointStartId, out endJointEndId);
+                sPt = sd.GetWorldStart(br);
+                ePt = sd.GetWorldEnd(br);
+                origRot = br.Rotation;
                 tr.Commit();
             }
 
-            // استعادة بيانات النظام والشكل والعزل من الصاج المضغوط عليه
-            string sysName = hasBim && !string.IsNullOrWhiteSpace(bim.SystemName)
-                ? bim.SystemName : cfg.GetActiveDuctSystem().Name;
-            MepSystemDef sys = cfg.DuctSystems.FirstOrDefault(s => string.Equals(s.Name, sysName, StringComparison.OrdinalIgnoreCase))
+            MepSystemDef sys = cfg.DuctSystems.FirstOrDefault(s => string.Equals(s.Name, sd.SystemName, StringComparison.OrdinalIgnoreCase))
                 ?? cfg.GetActiveDuctSystem();
-            MepDuctShape shape = (hasBim && bim.Shape == "ROUND") ? MepDuctShape.Round
-                : ((hasBim && bim.Shape == "OVAL") ? MepDuctShape.Oval : MepDuctShape.Rectangular);
-            bool insulOn = hasBim && bim.InsulThickMm > 1.0;
+            MepDuctShape shape = sd.Shape == "ROUND" ? MepDuctShape.Round : (sd.Shape == "OVAL" ? MepDuctShape.Oval : MepDuctShape.Rectangular);
+            bool insulOn = sd.InsulThickMm > 0.5 && sd.InsulPos != "NONE";
 
             DuctClickActionChoice choice;
             if (forcedMode.HasValue)
@@ -568,7 +535,7 @@ namespace HvacDuctPlugin
             }
             else
             {
-                var dlg = new DuctClickActionDialog(sys.Name, dm.Width, dm.Height, dm.Bop, shape, allowFreeDrawChoice);
+                var dlg = new DuctClickActionDialog(sys.Name, sd.WidthMm, sd.HeightMm, sd.StartZBottomMm, shape, allowFreeDrawChoice);
                 if (AcadApp.ShowModalWindow(dlg) != true || dlg.Choice == DuctClickActionChoice.Cancel)
                     return false;
                 choice = dlg.Choice;
@@ -580,31 +547,51 @@ namespace HvacDuctPlugin
                 return false;
             }
 
-            // مزامنة اللوحة الجانبية مع مقاس ونظام الصاج المختار
             cfg.DuctSystemName = sys.Name;
-            cfg.DuctWidthMm = dm.Width;
-            cfg.DuctHeightMm = dm.Height;
-            if (shape == MepDuctShape.Round) cfg.DuctDiaMm = dm.Width;
+            cfg.DuctWidthMm = sd.WidthMm;
+            cfg.DuctHeightMm = sd.HeightMm;
+            if (shape == MepDuctShape.Round) cfg.DuctDiaMm = sd.WidthMm;
 
-            // =================================================================
-            // الخيار 1 أو 2: إكمال بنفس المقاس OR عمل سلب وإكمال
-            // =================================================================
+            // (1) إكمال بنفس المقاس أو (2) عمل سلب وإكمال
             if (choice == DuctClickActionChoice.ContinueSameSize || choice == DuctClickActionChoice.AddReducerAndContinue)
             {
-                bool useEnd = ResolveContinuationEnd(db, ed, dm, clickPt, sc);
-                Point3d contStart = useEnd ? dm.AxisEnd : dm.AxisStart;
-                Point3d otherEnd = useEnd ? dm.AxisStart : dm.AxisEnd;
+                bool useEnd = forcedEndIsEnd.HasValue
+                    ? forcedEndIsEnd.Value
+                    : (clickPt.HasValue ? (clickPt.Value.DistanceTo(ePt) <= clickPt.Value.DistanceTo(sPt)) : true);
+
+                Point3d contStart = useEnd ? ePt : sPt;
+                Point3d otherEnd = useEnd ? sPt : ePt;
                 Vector3d outDir = (contStart - otherEnd).GetNormal();
-                ObjectId activeEndFlangeId = useEnd ? endJointEndId : endJointStartId;
 
-                // تجهيز PrevDuctSegRef للصاج القائم ليعمل القص وبناء الكوع المقوس 2D+3D بسلاسة لو لف 90°!
-                var existingPrevRef = BuildPrevRefForExistingDuct(db, dm, otherEnd, contStart, outDir, activeEndFlangeId, sc);
+                // إذا كمل من البداية نقلب اتجاه البلوك الذكي ليصبح EndPoint عند الطرف النشط فيعمل الكوع المقوس بسلاسة!
+                if (!useEnd)
+                {
+                    using (Transaction tr = db.TransactionManager.StartTransaction())
+                    {
+                        if (tr.GetObject(smartDuctId, OpenMode.ForWrite) is BlockReference br)
+                        {
+                            bool tmpF = sd.HasStartFlange;
+                            sd.HasStartFlange = sd.HasEndFlange;
+                            sd.HasEndFlange = tmpF;
+                            SmartMepBlockFactory.RebuildSmartBlock(tr, db, br, sd, otherEnd, Math.Atan2(outDir.Y, outDir.X), sc);
+                        }
+                        tr.Commit();
+                    }
+                }
 
-                double activeW = dm.Width;
-                double activeH = dm.Height;
-                double activeZ = dm.Bop;
+                var existingPrevRef = new MepFlowDuctPipeCommands.PrevSmartSegRef
+                {
+                    BlockRefId = smartDuctId,
+                    StartPt = otherEnd,
+                    EndPt = contStart,
+                    Dir = outDir,
+                    WidthDrw = sd.WidthMm * sc,
+                    Def = sd
+                };
+
+                double activeW = sd.WidthMm, activeH = sd.HeightMm, activeZ = sd.StartZBottomMm;
                 Point3d loopStart = contStart;
-                MepFlowDuctPipeCommands.PrevDuctSegRef loopPrevRef = existingPrevRef;
+                MepFlowDuctPipeCommands.PrevSmartSegRef loopPrevRef = existingPrevRef;
 
                 if (choice == DuctClickActionChoice.AddReducerAndContinue)
                 {
@@ -614,72 +601,64 @@ namespace HvacDuctPlugin
                     double oldW = activeW, oldH = activeH, oldZ = activeZ;
                     activeW = rdlg.NewWidthMm;
                     activeH = rdlg.NewHeightMm;
-
                     if (rdlg.SectionAlign == ReducerSectionAlign.StraightTop)
                         activeZ = oldZ + (oldH - activeH);
                     else if (rdlg.SectionAlign == ReducerSectionAlign.Concentric)
                         activeZ = oldZ + (oldH - activeH) * 0.5;
 
-                    MepFlowDuctPipeCommands.DrawVisualReducerFitting(
+                    MepFlowDuctPipeCommands.DrawSmartDuctReducer(
                         db, contStart, outDir, oldW, oldH, activeW, activeH, oldZ, activeZ,
-                        rdlg.PlanAlign, sys, sc, out Point3d redOutPt);
+                        rdlg.PlanAlign, sys, shape, sc, out Point3d redOutPt);
 
                     loopStart = redOutPt;
-                    loopPrevRef = null; // لا نقص جسم المسلوب إذا انعطف المستخدم مباشرة بعده
+                    loopPrevRef = null;
                     cfg.DuctWidthMm = activeW;
                     cfg.DuctHeightMm = activeH;
                     if (shape == MepDuctShape.Round) cfg.DuctDiaMm = activeW;
                 }
 
-                MepFlowDuctPipeCommands.RunMepFlowDuctRoutingLoop(
+                MepFlowDuctPipeCommands.RunSmartDuctRoutingLoop(
                     doc, db, ed,
                     loopStart, outDir, hasInitialPrev: true, initialPrevRef: loopPrevRef,
                     activeW, activeH, activeZ, insulOn, sys, shape);
                 return true;
             }
 
-            // =================================================================
-            // الخيار 3: بناء صاج تاني / تفريعة (Shoe 45° / Tap 90° / صاج جديد مستقل)
-            // =================================================================
+            // (3) بناء صاج تاني / تفريعة (Shoe 45° / Tap 90° / صاج مستقل)
             if (choice == DuctClickActionChoice.BuildBranchOrNewDuct)
             {
-                var bdlg = new BranchDuctOptionsDialog(dm.Width, dm.Height, dm.Bop, sys.Name);
+                var bdlg = new BranchDuctOptionsDialog(sd.WidthMm, sd.HeightMm, sd.StartZBottomMm, sys.Name);
                 if (AcadApp.ShowModalWindow(bdlg) != true) return true;
 
-                MepSystemDef brSys = cfg.DuctSystems.FirstOrDefault(s => string.Equals(s.Name, bdlg.SelectedSystemName, StringComparison.OrdinalIgnoreCase))
-                    ?? sys;
-                double brW = bdlg.BranchWidthMm;
-                double brH = bdlg.BranchHeightMm;
-                double brZ = bdlg.BranchBopMm;
+                MepSystemDef brSys = cfg.DuctSystems.FirstOrDefault(s => string.Equals(s.Name, bdlg.SelectedSystemName, StringComparison.OrdinalIgnoreCase)) ?? sys;
+                double brW = bdlg.BranchWidthMm, brH = bdlg.BranchHeightMm, brZ = bdlg.BranchBopMm;
 
                 Point3d branchAnchor = clickPt.HasValue
-                    ? ProjectPointOnSeg(clickPt.Value, dm.AxisStart, dm.AxisEnd)
-                    : (dm.AxisStart + (dm.AxisEnd - dm.AxisStart) * 0.5);
+                    ? ProjectPointOnSeg(clickPt.Value, sPt, ePt)
+                    : (sPt + (ePt - sPt) * 0.5);
 
                 if (bdlg.BranchKind == DuctBranchKindChoice.NewIndependentDuct)
                 {
                     Point3d newStart = clickPt ?? branchAnchor;
                     if (!clickPt.HasValue)
                     {
-                        PromptPointResult pNew = ed.GetPoint($"\nPick start point for new duct ({brW:0}×{brH:0}): ");
+                        PromptPointResult pNew = ed.GetPoint($"\nPick start point for new smart duct ({brW:0}×{brH:0}): ");
                         if (pNew.Status != PromptStatus.OK) return true;
                         newStart = new Point3d(pNew.Value.X, pNew.Value.Y, 0.0);
                     }
 
-                    MepFlowDuctPipeCommands.RunMepFlowDuctRoutingLoop(
+                    MepFlowDuctPipeCommands.RunSmartDuctRoutingLoop(
                         doc, db, ed,
                         newStart, Vector3d.XAxis, hasInitialPrev: false, initialPrevRef: null,
                         brW, brH, brZ, insulOn, brSys, MepDuctShape.Rectangular);
                     return true;
                 }
 
-                // تفريعة Shoe 45° أو Tap 90° مباشرة من جدار الصاج الرئيسي!
                 if (!clickPt.HasValue)
                 {
-                    var pTapOpts = new PromptPointOptions("\nClick takeoff point along the main duct: ");
-                    PromptPointResult pTap = ed.GetPoint(pTapOpts);
+                    PromptPointResult pTap = ed.GetPoint("\nClick takeoff point along the main duct: ");
                     if (pTap.Status != PromptStatus.OK) return true;
-                    branchAnchor = ProjectPointOnSeg(new Point3d(pTap.Value.X, pTap.Value.Y, 0.0), dm.AxisStart, dm.AxisEnd);
+                    branchAnchor = ProjectPointOnSeg(new Point3d(pTap.Value.X, pTap.Value.Y, 0.0), sPt, ePt);
                 }
 
                 var pSideOpts = new PromptPointOptions($"\nPick side / first point for branch duct ({brW:0}×{brH:0}): ")
@@ -691,32 +670,66 @@ namespace HvacDuctPlugin
                 if (pSide.Status != PromptStatus.OK) return true;
                 Point3d sidePt = new Point3d(pSide.Value.X, pSide.Value.Y, 0.0);
 
-                Vector3d mainDir = (dm.AxisEnd - dm.AxisStart).GetNormal();
-                Vector3d mainPerp = DuctGeometryBuilder.Perp2D(mainDir);
+                Vector3d mainDir = (ePt - sPt).GetNormal();
+                Vector3d mainPerp = new Vector3d(-mainDir.Y, mainDir.X, 0.0);
                 double sideSign = (sidePt - branchAnchor).DotProduct(mainPerp) >= 0.0 ? 1.0 : -1.0;
                 Vector3d branchDir = mainPerp * sideSign;
 
-                // رسم وصلة التفريعة (Shoe 45° أو Tap 90°) على جدار الصاج + إرفاق XData للـ 3D View!
-                Point3d collarExitPt = DrawBranchTakeoffCollar(
-                    db, branchAnchor, mainDir, branchDir, dm.Width, brW, brH, brZ,
+                Point3d collarExit = DrawSmartBranchCollar(
+                    db, branchAnchor, mainDir, branchDir, sd.WidthMm, brW, brH, brZ,
                     bdlg.BranchKind == DuctBranchKindChoice.Shoe45Takeoff, brSys, sc);
 
-                // إذا اختار المستخدم نقطة بعيدة على اتجاه الفرع نرسم أول قطعة فوراً ثم نكمل المسار!
-                double distFromCollar = (sidePt - collarExitPt).DotProduct(branchDir);
-                Point3d loopStartPt = collarExitPt;
-                MepFlowDuctPipeCommands.PrevDuctSegRef initRef = null;
-                bool hasInit = true;
+                double distFromCollar = (sidePt - collarExit).DotProduct(branchDir);
+                Point3d loopStartPt = collarExit;
+                MepFlowDuctPipeCommands.PrevSmartSegRef initRef = null;
 
                 if (distFromCollar >= 120.0 * sc)
                 {
-                    Point3d firstEnd = collarExitPt + branchDir * distFromCollar;
-                    initRef = DrawFirstBranchSegment(db, collarExitPt, firstEnd, branchDir, brW, brH, brZ, insulOn, brSys, sc);
+                    Point3d firstEnd = collarExit + branchDir * distFromCollar;
+                    var sm = SmacnaGaugeCalculator.Calculate(brW, brH, MepDuctShape.Rectangular, cfg.DuctPressureClass, cfg.DuctMaterial);
+                    var firstDef = new SmartMepDef
+                    {
+                        Kind = "DUCT",
+                        SystemName = brSys.Name,
+                        Prefix = brSys.Prefix,
+                        Shape = "RECT",
+                        Material = cfg.DuctMaterial,
+                        Spec = $"GA{sm.GaugeNumber}",
+                        WidthMm = brW,
+                        HeightMm = brH,
+                        LengthDrw = collarExit.DistanceTo(firstEnd),
+                        StartZBottomMm = brZ,
+                        EndZBottomMm = brZ,
+                        InsulThickMm = insulOn ? cfg.DuctInsulThickMm : 0.0,
+                        InsulPos = insulOn ? (cfg.DuctInsulPosition == DuctInsulPos.Outside ? "OUTSIDE" : "INSIDE") : "NONE",
+                        ColorIndex = brSys.ColorIndex,
+                        LayerName = brSys.LayerName,
+                        HasStartFlange = false,
+                        HasEndFlange = true,
+                        ShowTag = cfg.ShowDuctTag,
+                        ShowElev = cfg.ShowDuctElevOnTag
+                    };
+                    using (Transaction tr = db.TransactionManager.StartTransaction())
+                    {
+                        BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
+                        var fbr = SmartMepBlockFactory.CreateSmartBlock(tr, db, space, firstDef, collarExit, Math.Atan2(branchDir.Y, branchDir.X), sc);
+                        initRef = new MepFlowDuctPipeCommands.PrevSmartSegRef
+                        {
+                            BlockRefId = fbr.ObjectId,
+                            StartPt = collarExit,
+                            EndPt = firstEnd,
+                            Dir = branchDir,
+                            WidthDrw = brW * sc,
+                            Def = firstDef
+                        };
+                        tr.Commit();
+                    }
                     loopStartPt = firstEnd;
                 }
 
-                MepFlowDuctPipeCommands.RunMepFlowDuctRoutingLoop(
+                MepFlowDuctPipeCommands.RunSmartDuctRoutingLoop(
                     doc, db, ed,
-                    loopStartPt, branchDir, hasInitialPrev: hasInit, initialPrevRef: initRef,
+                    loopStartPt, branchDir, hasInitialPrev: true, initialPrevRef: initRef,
                     brW, brH, brZ, insulOn, brSys, MepDuctShape.Rectangular);
                 return true;
             }
@@ -724,134 +737,7 @@ namespace HvacDuctPlugin
             return false;
         }
 
-        private static bool ResolveContinuationEnd(Database db, Editor ed, MainDuctMetadata dm, Point3d? clickPt, double sc)
-        {
-            if (clickPt.HasValue)
-                return clickPt.Value.DistanceTo(dm.AxisEnd) <= clickPt.Value.DistanceTo(dm.AxisStart);
-
-            // عند التشغيل من قائمة الكليك يمين (بدون clickPt): نكتشف تلقائياً الطرف المفتوح!
-            bool startConnected = IsDuctEndConnected(db, dm.CenterLineId, dm.AxisStart, sc);
-            bool endConnected = IsDuctEndConnected(db, dm.CenterLineId, dm.AxisEnd, sc);
-
-            if (startConnected && !endConnected) return true;
-            if (endConnected && !startConnected) return false;
-
-            // إذا كان الطرفان مفتوحين -> نسأل المستخدم بنقرة سريعة أو Enter للافتراضي (End)
-            var pko = new PromptKeywordOptions("\nContinue from which duct end? [End/Start] <End>: ");
-            pko.Keywords.Add("End");
-            pko.Keywords.Add("Start");
-            pko.Keywords.Default = "End";
-            pko.AllowNone = true;
-            PromptResult pkr = ed.GetKeywords(pko);
-            if (pkr.Status == PromptStatus.OK && pkr.StringResult == "Start")
-                return false;
-            return true;
-        }
-
-        private static bool IsDuctEndConnected(Database db, ObjectId selfCenterId, Point3d endPt, double sc)
-        {
-            double tol = 65.0 * sc;
-            using (Transaction tr = db.TransactionManager.StartTransaction())
-            {
-                BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForRead);
-                foreach (ObjectId oid in space)
-                {
-                    if (oid.IsNull || oid.IsErased || oid == selfCenterId) continue;
-                    Entity e = tr.GetObject(oid, OpenMode.ForRead) as Entity;
-                    if (e is Arc arc && string.Equals(arc.Layer, DuctGeometryBuilder.CenterLayer, StringComparison.OrdinalIgnoreCase))
-                    {
-                        if (arc.StartPoint.DistanceTo(endPt) <= tol || arc.EndPoint.DistanceTo(endPt) <= tol)
-                        { tr.Commit(); return true; }
-                    }
-                    else if (e is AcadLine ln && string.Equals(ln.Layer, DuctGeometryBuilder.CenterLayer, StringComparison.OrdinalIgnoreCase))
-                    {
-                        if (ln.StartPoint.DistanceTo(endPt) <= tol || ln.EndPoint.DistanceTo(endPt) <= tol)
-                        { tr.Commit(); return true; }
-                    }
-                }
-                tr.Commit();
-            }
-            return false;
-        }
-
-        private static void FindDuctEndFlanges(
-            Transaction tr, Database db, MainDuctMetadata dm, double sc,
-            out ObjectId startFlangeId, out ObjectId endFlangeId)
-        {
-            startFlangeId = ObjectId.Null;
-            endFlangeId = ObjectId.Null;
-            double expectedLen = dm.Width * sc;
-            double tol = Math.Max(45.0 * sc, expectedLen * 0.25);
-
-            BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForRead);
-            foreach (ObjectId oid in space)
-            {
-                if (oid.IsNull || oid.IsErased || oid == dm.CenterLineId || oid == dm.LeftLineId || oid == dm.RightLineId) continue;
-                if (tr.GetObject(oid, OpenMode.ForRead) is AcadLine ln)
-                {
-                    if (Math.Abs(ln.Length - expectedLen) > Math.Max(30.0 * sc, expectedLen * 0.15)) continue;
-                    Point3d mid = ln.StartPoint + (ln.EndPoint - ln.StartPoint) * 0.5;
-                    if (mid.DistanceTo(dm.AxisStart) <= tol) startFlangeId = oid;
-                    else if (mid.DistanceTo(dm.AxisEnd) <= tol) endFlangeId = oid;
-                }
-            }
-        }
-
-        private static MepFlowDuctPipeCommands.PrevDuctSegRef BuildPrevRefForExistingDuct(
-            Database db, MainDuctMetadata dm, Point3d otherEnd, Point3d activeEnd, Vector3d outDir, ObjectId endFlangeId, double sc)
-        {
-            // نعيد اتجاه خطي الجدار والمحور ليكون EndPoint عند الطرف الذي سنكمل منه حتى يعمل القص (Trim) بدقة 100%!
-            if (activeEnd.DistanceTo(dm.AxisStart) < activeEnd.DistanceTo(dm.AxisEnd))
-            {
-                using (Transaction tr = db.TransactionManager.StartTransaction())
-                {
-                    void SwapEnds(ObjectId oid)
-                    {
-                        if (!oid.IsNull && !oid.IsErased && tr.GetObject(oid, OpenMode.ForWrite) is AcadLine ln)
-                        {
-                            Point3d tmp = ln.StartPoint;
-                            ln.StartPoint = ln.EndPoint;
-                            ln.EndPoint = tmp;
-                        }
-                    }
-                    SwapEnds(dm.CenterLineId);
-                    SwapEnds(dm.LeftLineId);
-                    SwapEnds(dm.RightLineId);
-                    tr.Commit();
-                }
-
-                // عند قلب الاتجاه يتبادل الجدار الأيسر والأيمن بالنسبة للاتجاه الجديد outDir
-                return new MepFlowDuctPipeCommands.PrevDuctSegRef
-                {
-                    StartPt = otherEnd,
-                    EndPt = activeEnd,
-                    Dir = outDir,
-                    WidthDrw = dm.Width * sc,
-                    LeftLineId = dm.RightLineId,
-                    RightLineId = dm.LeftLineId,
-                    CenterLineId = dm.CenterLineId,
-                    EndJointId = endFlangeId,
-                    InsulLeftId = ObjectId.Null,
-                    InsulRightId = ObjectId.Null
-                };
-            }
-
-            return new MepFlowDuctPipeCommands.PrevDuctSegRef
-            {
-                StartPt = otherEnd,
-                EndPt = activeEnd,
-                Dir = outDir,
-                WidthDrw = dm.Width * sc,
-                LeftLineId = dm.LeftLineId,
-                RightLineId = dm.RightLineId,
-                CenterLineId = dm.CenterLineId,
-                EndJointId = endFlangeId,
-                InsulLeftId = ObjectId.Null,
-                InsulRightId = ObjectId.Null
-            };
-        }
-
-        private static Point3d DrawBranchTakeoffCollar(
+        private static Point3d DrawSmartBranchCollar(
             Database db, Point3d mainAxisPt, Vector3d mainDir, Vector3d branchDir,
             double mainWMm, double brWMm, double brHMm, double brBopMm,
             bool isShoe45, MepSystemDef sys, double sc)
@@ -864,13 +750,10 @@ namespace HvacDuctPlugin
             Point3d wallCenter = mainAxisPt + branchDir * mainHalf;
             Point3d collarEnd = wallCenter + branchDir * collarLen;
 
-            Vector3d upStream = -mainDir;
-            Vector3d downStream = mainDir;
-
-            Point3d wUp = wallCenter + upStream * (brHalf + shoeFlare);
-            Point3d wDn = wallCenter + downStream * brHalf;
-            Point3d eUp = collarEnd + upStream * brHalf;
-            Point3d eDn = collarEnd + downStream * brHalf;
+            Point3d wUp = wallCenter - mainDir * (brHalf + shoeFlare);
+            Point3d wDn = wallCenter + mainDir * brHalf;
+            Point3d eUp = collarEnd - mainDir * brHalf;
+            Point3d eDn = collarEnd + mainDir * brHalf;
 
             using (Transaction tr = db.TransactionManager.StartTransaction())
             {
@@ -889,84 +772,13 @@ namespace HvacDuctPlugin
                     tr.AddNewlyCreatedDBObject(e, true);
                 }
 
-                // إرفاق XData ليظهر الكولر/التفريعة متصلاً مع الصاج الرئيسي في العرض ثلاثي الأبعاد 3D View!
                 var sm = SmacnaGaugeCalculator.Calculate(brWMm, brHMm, MepDuctShape.Rectangular, MepFlowSettings.Current.DuctPressureClass, MepFlowSettings.Current.DuctMaterial);
                 MepFlowXDataHelper.AttachBimData(
                     tr, db, lCl, "DUCT", sys.Name, "RECT", MepFlowSettings.Current.DuctMaterial, $"GA{sm.GaugeNumber}",
                     brWMm, brHMm, brBopMm, brBopMm, 0.0, "NONE", 0.0, sys.ColorIndex);
-
                 tr.Commit();
             }
-
             return collarEnd;
-        }
-
-        private static MepFlowDuctPipeCommands.PrevDuctSegRef DrawFirstBranchSegment(
-            Database db, Point3d startPt, Point3d endPt, Vector3d dir,
-            double wMm, double hMm, double bopMm, bool insulOn, MepSystemDef sys, double sc)
-        {
-            double wDrw = wMm * sc;
-            double hw = wDrw * 0.5;
-            Vector3d perp = DuctGeometryBuilder.Perp2D(dir);
-            var cfg = MepFlowSettings.Current;
-
-            using (Transaction tr = db.TransactionManager.StartTransaction())
-            {
-                BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
-
-                var lLine = new AcadLine(startPt + perp * hw, endPt + perp * hw) { Layer = sys.LayerName, ColorIndex = sys.ColorIndex };
-                var rLine = new AcadLine(startPt - perp * hw, endPt - perp * hw) { Layer = sys.LayerName, ColorIndex = sys.ColorIndex };
-                var cLine = new AcadLine(startPt, endPt) { Layer = DuctGeometryBuilder.CenterLayer, ColorIndex = 8 };
-                var jEnd = new AcadLine(endPt + perp * hw, endPt - perp * hw) { Layer = sys.LayerName, ColorIndex = sys.ColorIndex };
-
-                foreach (Entity e in new Entity[] { lLine, rLine, cLine, jEnd })
-                {
-                    space.AppendEntity(e);
-                    tr.AddNewlyCreatedDBObject(e, true);
-                }
-
-                DuctXDataHelper.AttachDuctData(tr, db, cLine, lLine, rLine, wMm, hMm, bopMm, dir);
-                var sm = SmacnaGaugeCalculator.Calculate(wMm, hMm, MepDuctShape.Rectangular, cfg.DuctPressureClass, cfg.DuctMaterial);
-                MepFlowXDataHelper.AttachBimData(
-                    tr, db, cLine, "DUCT", sys.Name, "RECT", cfg.DuctMaterial, $"GA{sm.GaugeNumber}",
-                    wMm, hMm, bopMm, bopMm, insulOn ? cfg.DuctInsulThickMm : 0.0,
-                    insulOn ? (cfg.DuctInsulPosition == DuctInsulPos.Outside ? "OUTSIDE" : "INSIDE") : "NONE",
-                    0.0, sys.ColorIndex);
-
-                if (cfg.ShowDuctTag && startPt.DistanceTo(endPt) >= 400.0 * sc)
-                {
-                    double ang = Math.Atan2(dir.Y, dir.X);
-                    Vector3d tPerp = perp;
-                    if (ang > Math.PI * 0.5 || ang <= -Math.PI * 0.5) { ang += Math.PI; tPerp = -tPerp; }
-                    var mt = new MText
-                    {
-                        Layer = DuctGeometryBuilder.TagLayer,
-                        Location = startPt + (endPt - startPt) * 0.5 + tPerp * (hw + 130.0 * sc),
-                        Rotation = ang,
-                        TextHeight = 95.0 * sc,
-                        Attachment = AttachmentPoint.BottomCenter,
-                        ColorIndex = sys.ColorIndex,
-                        Contents = $"{sys.Prefix} {wMm:0}×{hMm:0} · BOD {(bopMm >= 0 ? "+" : "")}{bopMm:0}"
-                    };
-                    space.AppendEntity(mt); tr.AddNewlyCreatedDBObject(mt, true);
-                }
-
-                tr.Commit();
-
-                return new MepFlowDuctPipeCommands.PrevDuctSegRef
-                {
-                    StartPt = startPt,
-                    EndPt = endPt,
-                    Dir = dir,
-                    WidthDrw = wDrw,
-                    LeftLineId = lLine.ObjectId,
-                    RightLineId = rLine.ObjectId,
-                    CenterLineId = cLine.ObjectId,
-                    EndJointId = jEnd.ObjectId,
-                    InsulLeftId = ObjectId.Null,
-                    InsulRightId = ObjectId.Null
-                };
-            }
         }
 
         private static Point3d ProjectPointOnSeg(Point3d p, Point3d a, Point3d b)

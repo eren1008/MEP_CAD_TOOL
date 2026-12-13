@@ -309,6 +309,204 @@ namespace HvacDuctPlugin
         public double MaxZMm => Math.Max(StartZBottomMm, EndZBottomMm) + HeightMm;
     }
 
+
+    /// <summary>
+    /// تعريف الكائن الذكي الموحد (Smart Parametric MEP Object Definition) المحفوظ داخل كل BlockReference
+    /// </summary>
+    public class SmartMepDef
+    {
+        public const string SmartAppName = "MEP_SMART_DEF";
+
+        public string Kind { get; set; }           // "DUCT", "DUCT_ELBOW", "DUCT_REDUCER", "PIPE", "PIPE_ELBOW", "PIPE_REDUCER", "FLEX", "RISER"
+        public string SystemName { get; set; }
+        public string Prefix { get; set; }
+        public string Shape { get; set; }          // "RECT", "ROUND", "OVAL", "PIPE"
+        public string Material { get; set; }
+        public string Spec { get; set; }
+        public double WidthMm { get; set; }
+        public double HeightMm { get; set; }
+        public double LengthDrw { get; set; }      // Straight length in drawing units (or ArcRadius for Elbows)
+        public double StartZBottomMm { get; set; }
+        public double EndZBottomMm { get; set; }
+        public double InsulThickMm { get; set; }
+        public string InsulPos { get; set; }       // "NONE", "OUTSIDE", "INSIDE"
+        public double SlopePct { get; set; }
+        public short ColorIndex { get; set; }
+        public string LayerName { get; set; }
+        public int Flags { get; set; }             // bit0=StartFlange, bit1=EndFlange, bit2=ShowTag, bit3=ShowElev, bit4=PipeDoubleLine, bit5=IsSloped
+        public string ExtraData { get; set; }      // Elbow: "RC:SWEEP_RAD:IS_CCW" | Reducer: "oldW:oldH:newW:newH:align" | Pipe: "DN:IL_STEP:START_DISP:END_DISP:EREF"
+
+        public bool HasStartFlange { get => (Flags & 1) != 0; set => Flags = value ? (Flags | 1) : (Flags & ~1); }
+        public bool HasEndFlange { get => (Flags & 2) != 0; set => Flags = value ? (Flags | 2) : (Flags & ~2); }
+        public bool ShowTag { get => (Flags & 4) != 0; set => Flags = value ? (Flags | 4) : (Flags & ~4); }
+        public bool ShowElev { get => (Flags & 8) != 0; set => Flags = value ? (Flags | 8) : (Flags & ~8); }
+        public bool PipeDoubleLine { get => (Flags & 16) != 0; set => Flags = value ? (Flags | 16) : (Flags & ~16); }
+        public bool IsSloped { get => (Flags & 32) != 0; set => Flags = value ? (Flags | 32) : (Flags & ~32); }
+
+        public bool IsStraightDuct => Kind == "DUCT";
+        public bool IsStraightPipe => Kind == "PIPE";
+        public bool IsFlex => Kind == "FLEX";
+        public bool IsElbow => Kind == "DUCT_ELBOW" || Kind == "PIPE_ELBOW";
+        public bool IsReducer => Kind == "DUCT_REDUCER" || Kind == "PIPE_REDUCER";
+
+        public static void EnsureRegApp(Transaction tr, Database db)
+        {
+            RegAppTable rat = (RegAppTable)tr.GetObject(db.RegAppTableId, OpenMode.ForRead);
+            if (!rat.Has(SmartAppName))
+            {
+                rat.UpgradeOpen();
+                var rec = new RegAppTableRecord { Name = SmartAppName };
+                rat.Add(rec);
+                tr.AddNewlyCreatedDBObject(rec, true);
+            }
+        }
+
+        public void AttachTo(Transaction tr, Database db, Entity ent)
+        {
+            EnsureRegApp(tr, db);
+            using (var rb = new ResultBuffer(
+                new TypedValue((int)DxfCode.ExtendedDataRegAppName, SmartAppName),
+                new TypedValue((int)DxfCode.ExtendedDataAsciiString, Kind ?? "DUCT"),
+                new TypedValue((int)DxfCode.ExtendedDataAsciiString, SystemName ?? "Supply Air"),
+                new TypedValue((int)DxfCode.ExtendedDataAsciiString, Prefix ?? "SA"),
+                new TypedValue((int)DxfCode.ExtendedDataAsciiString, Shape ?? "RECT"),
+                new TypedValue((int)DxfCode.ExtendedDataAsciiString, Material ?? "Galvanized Steel"),
+                new TypedValue((int)DxfCode.ExtendedDataAsciiString, Spec ?? "GA24"),
+                new TypedValue((int)DxfCode.ExtendedDataReal, WidthMm),
+                new TypedValue((int)DxfCode.ExtendedDataReal, HeightMm),
+                new TypedValue((int)DxfCode.ExtendedDataReal, LengthDrw),
+                new TypedValue((int)DxfCode.ExtendedDataReal, StartZBottomMm),
+                new TypedValue((int)DxfCode.ExtendedDataReal, EndZBottomMm),
+                new TypedValue((int)DxfCode.ExtendedDataReal, InsulThickMm),
+                new TypedValue((int)DxfCode.ExtendedDataAsciiString, InsulPos ?? "NONE"),
+                new TypedValue((int)DxfCode.ExtendedDataReal, SlopePct),
+                new TypedValue((int)DxfCode.ExtendedDataInteger16, ColorIndex),
+                new TypedValue((int)DxfCode.ExtendedDataAsciiString, LayerName ?? "M-DUCT-SUP"),
+                new TypedValue((int)DxfCode.ExtendedDataInteger32, Flags),
+                new TypedValue((int)DxfCode.ExtendedDataAsciiString, ExtraData ?? "")))
+            {
+                ent.XData = rb;
+            }
+        }
+
+        public static bool TryRead(Entity ent, out SmartMepDef def)
+        {
+            def = null;
+            if (ent == null) return false;
+            try
+            {
+                using (ResultBuffer rb = ent.GetXDataForApplication(SmartAppName))
+                {
+                    if (rb == null) return false;
+                    TypedValue[] v = rb.AsArray();
+                    if (v.Length < 19) return false;
+                    def = new SmartMepDef
+                    {
+                        Kind = v[1].Value?.ToString() ?? "DUCT",
+                        SystemName = v[2].Value?.ToString() ?? "Supply Air",
+                        Prefix = v[3].Value?.ToString() ?? "SA",
+                        Shape = v[4].Value?.ToString() ?? "RECT",
+                        Material = v[5].Value?.ToString() ?? "",
+                        Spec = v[6].Value?.ToString() ?? "",
+                        WidthMm = Convert.ToDouble(v[7].Value),
+                        HeightMm = Convert.ToDouble(v[8].Value),
+                        LengthDrw = Convert.ToDouble(v[9].Value),
+                        StartZBottomMm = Convert.ToDouble(v[10].Value),
+                        EndZBottomMm = Convert.ToDouble(v[11].Value),
+                        InsulThickMm = Convert.ToDouble(v[12].Value),
+                        InsulPos = v[13].Value?.ToString() ?? "NONE",
+                        SlopePct = Convert.ToDouble(v[14].Value),
+                        ColorIndex = Convert.ToInt16(v[15].Value),
+                        LayerName = v[16].Value?.ToString() ?? ent.Layer ?? "0",
+                        Flags = Convert.ToInt32(v[17].Value),
+                        ExtraData = v[18].Value?.ToString() ?? ""
+                    };
+                    return true;
+                }
+            }
+            catch { return false; }
+        }
+
+        public Point3d GetWorldStart(BlockReference br) => new Point3d(br.Position.X, br.Position.Y, 0.0);
+
+        public Vector3d GetWorldDir(BlockReference br) => new Vector3d(Math.Cos(br.Rotation), Math.Sin(br.Rotation), 0.0);
+
+        public Point3d GetWorldEnd(BlockReference br)
+        {
+            Point3d s = GetWorldStart(br);
+            if (IsElbow && TryParseElbowParams(out double rc, out double sweepRad, out bool isCcw))
+            {
+                Vector3d d1 = GetWorldDir(br);
+                Vector3d inw = isCcw ? new Vector3d(-d1.Y, d1.X, 0.0) : new Vector3d(d1.Y, -d1.X, 0.0);
+                Point3d ctr = s + inw * rc;
+                Vector3d v1 = s - ctr;
+                double a1 = Math.Atan2(v1.Y, v1.X);
+                double a2 = isCcw ? (a1 + sweepRad) : (a1 - sweepRad);
+                return new Point3d(ctr.X + rc * Math.Cos(a2), ctr.Y + rc * Math.Sin(a2), 0.0);
+            }
+            if (IsReducer && Kind == "DUCT_REDUCER" && TryParseDuctReducerParams(out double oW, out _, out double nW, out _, out int alignInt))
+            {
+                double sc = MepFlowSettings.Current.MmToDrawing;
+                Vector3d d = GetWorldDir(br);
+                Vector3d perp = new Vector3d(-d.Y, d.X, 0.0);
+                double shift = 0.0;
+                if (alignInt == 1) shift = (oW - nW) * 0.5 * sc;
+                else if (alignInt == 2) shift = -(oW - nW) * 0.5 * sc;
+                return s + d * LengthDrw + perp * shift;
+            }
+            return s + GetWorldDir(br) * LengthDrw;
+        }
+
+        public bool TryParseElbowParams(out double rc, out double sweepRad, out bool isCcw)
+        {
+            rc = LengthDrw; sweepRad = Math.PI * 0.5; isCcw = true;
+            if (string.IsNullOrEmpty(ExtraData)) return false;
+            var p = ExtraData.Split(':');
+            if (p.Length < 3) return false;
+            if (!double.TryParse(p[0], NumberStyles.Float, CultureInfo.InvariantCulture, out rc)) return false;
+            if (!double.TryParse(p[1], NumberStyles.Float, CultureInfo.InvariantCulture, out sweepRad)) return false;
+            isCcw = p[2] == "1";
+            return rc > 1e-3 && sweepRad > 1e-3;
+        }
+
+        public bool TryParseDuctReducerParams(out double oldW, out double oldH, out double newW, out double newH, out int alignInt)
+        {
+            oldW = WidthMm; oldH = HeightMm; newW = WidthMm; newH = HeightMm; alignInt = 0;
+            if (string.IsNullOrEmpty(ExtraData)) return false;
+            var p = ExtraData.Split(':');
+            if (p.Length < 5) return false;
+            bool ok = double.TryParse(p[0], NumberStyles.Float, CultureInfo.InvariantCulture, out oldW)
+                   && double.TryParse(p[1], NumberStyles.Float, CultureInfo.InvariantCulture, out oldH)
+                   && double.TryParse(p[2], NumberStyles.Float, CultureInfo.InvariantCulture, out newW)
+                   && double.TryParse(p[3], NumberStyles.Float, CultureInfo.InvariantCulture, out newH)
+                   && int.TryParse(p[4], NumberStyles.Integer, CultureInfo.InvariantCulture, out alignInt);
+            return ok;
+        }
+
+        public bool TryParsePipeReducerParams(out double oldOd, out double newOd)
+        {
+            oldOd = WidthMm; newOd = WidthMm;
+            if (string.IsNullOrEmpty(ExtraData)) return false;
+            var p = ExtraData.Split(':');
+            if (p.Length < 2) return false;
+            return double.TryParse(p[0], NumberStyles.Float, CultureInfo.InvariantCulture, out oldOd)
+                && double.TryParse(p[1], NumberStyles.Float, CultureInfo.InvariantCulture, out newOd);
+        }
+
+        public bool TryParsePipeExtra(out double dnMm, out double ilStepM, out double startDispElev, out double endDispElev, out int eRefInt)
+        {
+            dnMm = WidthMm; ilStepM = 5.0; startDispElev = StartZBottomMm; endDispElev = EndZBottomMm; eRefInt = 0;
+            if (string.IsNullOrEmpty(ExtraData)) return false;
+            var p = ExtraData.Split(':');
+            if (p.Length < 5) return false;
+            return double.TryParse(p[0], NumberStyles.Float, CultureInfo.InvariantCulture, out dnMm)
+                && double.TryParse(p[1], NumberStyles.Float, CultureInfo.InvariantCulture, out ilStepM)
+                && double.TryParse(p[2], NumberStyles.Float, CultureInfo.InvariantCulture, out startDispElev)
+                && double.TryParse(p[3], NumberStyles.Float, CultureInfo.InvariantCulture, out endDispElev)
+                && int.TryParse(p[4], NumberStyles.Integer, CultureInfo.InvariantCulture, out eRefInt);
+        }
+    }
+
     /// <summary>
     /// محرك حفظ وقراءة بيانات الـ BIM الكاملة (`MEP_FLOW_BIM`) مع دعم قراءة البيانات القديمة (`HVAC_DUCT_APP`, `HVAC_PIPE_APP`)
     /// </summary>
@@ -381,6 +579,64 @@ namespace HvacDuctPlugin
             if (oid.IsNull || oid.IsErased) return false;
             Entity ent = tr.GetObject(oid, OpenMode.ForRead) as Entity;
             if (ent == null) return false;
+
+            // 0. قراءة الكائنات الذكية الجديدة (Smart Parametric BlockReference — v14.0+)
+            if (ent is BlockReference smartBr && SmartMepDef.TryRead(smartBr, out SmartMepDef sd))
+            {
+                Point3d ws = sd.GetWorldStart(smartBr);
+                Point3d we = sd.GetWorldEnd(smartBr);
+                bool isArc = false;
+                Point3d arcCtr = Point3d.Origin;
+                double arcRad = 0.0, arcSa = 0.0, arcEa = 0.0;
+
+                if (sd.IsElbow && sd.TryParseElbowParams(out double rc, out double sweepRad, out bool isCcw))
+                {
+                    isArc = true;
+                    arcRad = rc;
+                    Vector3d d1 = sd.GetWorldDir(smartBr);
+                    Vector3d inw = isCcw ? new Vector3d(-d1.Y, d1.X, 0.0) : new Vector3d(d1.Y, -d1.X, 0.0);
+                    arcCtr = ws + inw * rc;
+                    Vector3d v1 = ws - arcCtr;
+                    Vector3d v2 = we - arcCtr;
+                    double phi1 = Math.Atan2(v1.Y, v1.X); if (phi1 < 0) phi1 += Math.PI * 2.0;
+                    double phi2 = Math.Atan2(v2.Y, v2.X); if (phi2 < 0) phi2 += Math.PI * 2.0;
+                    arcSa = isCcw ? phi1 : phi2;
+                    arcEa = isCcw ? phi2 : phi1;
+                }
+
+                string specVal = sd.Spec;
+                if (sd.Kind == "DUCT_REDUCER" && !string.IsNullOrEmpty(sd.ExtraData))
+                    specVal = "REDUCER:" + sd.ExtraData;
+                else if (sd.Kind == "PIPE_REDUCER" && !string.IsNullOrEmpty(sd.ExtraData))
+                    specVal = "REDUCER:" + sd.ExtraData;
+
+                data = new MepBimElementData
+                {
+                    EntityId = oid,
+                    Kind = sd.Kind,
+                    SystemName = sd.SystemName,
+                    Shape = sd.Shape,
+                    Material = sd.Material,
+                    Spec = specVal,
+                    WidthMm = sd.WidthMm,
+                    HeightMm = sd.HeightMm,
+                    StartZBottomMm = sd.StartZBottomMm,
+                    EndZBottomMm = sd.EndZBottomMm,
+                    InsulThickMm = sd.InsulThickMm,
+                    InsulPos = sd.InsulPos,
+                    SlopePct = sd.SlopePct,
+                    ColorIndex = sd.ColorIndex,
+                    StartPt = ws,
+                    EndPt = we,
+                    IsArc = isArc,
+                    ArcCenter = arcCtr,
+                    ArcRadius = arcRad,
+                    ArcStartAngle = arcSa,
+                    ArcEndAngle = arcEa,
+                    LayerName = sd.LayerName
+                };
+                return true;
+            }
 
             // 1. محاولة القراءة من طبقة بيانات MEP FLOW الجديدة
             using (ResultBuffer rb = ent.GetXDataForApplication(BimAppName))

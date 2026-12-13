@@ -16,35 +16,18 @@ namespace HvacDuctPlugin
 {
     public class MepFlowDuctPipeCommands
     {
-        internal class PrevDuctSegRef
+        internal class PrevSmartSegRef
         {
+            public ObjectId BlockRefId;
             public Point3d StartPt;
             public Point3d EndPt;
             public Vector3d Dir;
             public double WidthDrw;
-            public ObjectId LeftLineId;
-            public ObjectId RightLineId;
-            public ObjectId CenterLineId;
-            public ObjectId EndJointId;
-            public ObjectId InsulLeftId;
-            public ObjectId InsulRightId;
-            public double InsulOffsetDrw;
-        }
-
-        private class PrevPipeSegRef
-        {
-            public Point3d StartPt;
-            public Point3d EndPt;
-            public Vector3d Dir;
-            public double OdDrw;
-            public ObjectId CenterLineId;
-            public ObjectId LeftLineId;
-            public ObjectId RightLineId;
-            public bool IsDoubleLine;
+            public SmartMepDef Def;
         }
 
         // =====================================================================
-        // 1. رسم الصاج التفاعلي (MEPFLOW_DRAW_DUCT) بكيعان مقوسة حقيقية وقص دقيق للقطعة السابقة
+        // 1. رسم الصاج الذكي (MEPFLOW_DRAW_DUCT) — كل قطعة صاج أو كوع أو مسلوب كائن واحد ذكي!
         //    [Size (Visual Reducer) / Takeoff / GoUp / GoDown / EndCap / Insulation / Undo]
         // =====================================================================
         [CommandMethod("MEPFLOW_DRAW_DUCT")]
@@ -60,22 +43,14 @@ namespace HvacDuctPlugin
 
             var cfg = MepFlowSettings.Current;
             var sys = cfg.GetActiveDuctSystem();
-            double sc = cfg.MmToDrawing;
 
             double curW = cfg.DuctShape == MepDuctShape.Round ? cfg.DuctDiaMm : cfg.DuctWidthMm;
             double curH = cfg.DuctShape == MepDuctShape.Round ? cfg.DuctDiaMm : cfg.DuctHeightMm;
             double curBottomZ = cfg.ComputeDuctBottomZMm();
             bool insulOn = cfg.DuctInsulEnabled;
 
-            using (Transaction tr = db.TransactionManager.StartTransaction())
-            {
-                MepFlowXDataHelper.EnsureLayer(tr, db, sys.LayerName, sys.ColorIndex);
-                MepFlowXDataHelper.EnsureLayer(tr, db, DuctGeometryBuilder.TagLayer, 7);
-                tr.Commit();
-            }
-
             Point3d startPt;
-            var p0Opts = new PromptPointOptions($"\n[MEP FLOW Duct: {sys.Name} {curW:0}×{curH:0} {cfg.DuctElevRef} +{cfg.DuctElevationMm:0}] Pick start point (or click existing duct) [Takeoff]: ");
+            var p0Opts = new PromptPointOptions($"\n[MEP FLOW Smart Duct: {sys.Name} {curW:0}×{curH:0} {cfg.DuctElevRef} +{cfg.DuctElevationMm:0}] Pick start point (or click existing duct) [Takeoff]: ");
             p0Opts.Keywords.Add("Takeoff");
             PromptPointResult p0Res = ed.GetPoint(p0Opts);
 
@@ -89,11 +64,11 @@ namespace HvacDuctPlugin
             {
                 startPt = new Point3d(p0Res.Value.X, p0Res.Value.Y, 0.0);
 
-                // اكتشاف تلقائي: إذا نقر المهندس على صاج قائم -> فتح خيارات (إكمال نفس المقاس / سلب / صاج تاني)!
-                if (MepFlowDuctContinueCommands.TryFindDuctNearPoint(db, startPt, out ObjectId hitDuctId))
+                // اكتشاف تلقائي: إذا نقر المهندس على صاج ذكي قائم -> فتح خيارات (إكمال نفس المقاس / سلب / صاج تاني)!
+                if (MepFlowDuctContinueCommands.TryFindSmartDuctNearPoint(db, startPt, out ObjectId hitDuctId))
                 {
-                    if (MepFlowDuctContinueCommands.HandleClickedDuctInteractive(
-                        doc, db, ed, hitDuctId, startPt, allowFreeDrawChoice: true, forcedMode: null, out bool userChoseFreeDraw))
+                    if (MepFlowDuctContinueCommands.HandleClickedSmartDuct(
+                        doc, db, ed, hitDuctId, startPt, forcedEndIsEnd: null, allowFreeDrawChoice: true, forcedMode: null, out bool userChoseFreeDraw))
                     {
                         return;
                     }
@@ -105,20 +80,20 @@ namespace HvacDuctPlugin
                 return;
             }
 
-            RunMepFlowDuctRoutingLoop(
+            RunSmartDuctRoutingLoop(
                 doc, db, ed,
                 startPt, Vector3d.XAxis, hasInitialPrev: false, initialPrevRef: null,
                 curW, curH, curBottomZ, insulOn, sys, cfg.DuctShape);
         }
 
-        internal static void RunMepFlowDuctRoutingLoop(
+        internal static void RunSmartDuctRoutingLoop(
             Document doc,
             Database db,
             Editor ed,
             Point3d startPt,
             Vector3d initialDir,
             bool hasInitialPrev,
-            PrevDuctSegRef initialPrevRef,
+            PrevSmartSegRef initialPrevRef,
             double curW,
             double curH,
             double curBottomZ,
@@ -129,18 +104,11 @@ namespace HvacDuctPlugin
             var cfg = MepFlowSettings.Current;
             double sc = cfg.MmToDrawing;
 
-            using (Transaction tr = db.TransactionManager.StartTransaction())
-            {
-                MepFlowXDataHelper.EnsureLayer(tr, db, sys.LayerName, sys.ColorIndex);
-                MepFlowXDataHelper.EnsureLayer(tr, db, DuctGeometryBuilder.TagLayer, 7);
-                tr.Commit();
-            }
-
             Point3d curPt = startPt;
             Vector3d prevDir = initialDir.Length > 1e-4 ? initialDir.GetNormal() : Vector3d.XAxis;
             bool hasPrev = hasInitialPrev;
-            PrevDuctSegRef prevRef = initialPrevRef;
-            var undoStack = new Stack<(List<ObjectId> Ids, Point3d PrevPt, double PrevW, double PrevH, double PrevZ, Vector3d PrevDir, bool HadPrev, PrevDuctSegRef PrevRef, Point3d? RestoredEndPt)>();
+            PrevSmartSegRef prevRef = initialPrevRef;
+            var undoStack = new Stack<(List<ObjectId> Ids, Point3d PrevPt, double PrevW, double PrevH, double PrevZ, Vector3d PrevDir, bool HadPrev, PrevSmartSegRef PrevRef, double? PrevOrigLenDrw, bool PrevOrigEndFlange)>();
 
             while (true)
             {
@@ -180,10 +148,10 @@ namespace HvacDuctPlugin
 
                             if (hasPrev)
                             {
-                                var redIds = DrawVisualReducerFitting(
+                                var redIds = DrawSmartDuctReducer(
                                     db, curPt, prevDir, oldW, oldH, curW, curH, oldZ, curBottomZ,
-                                    rdlg.PlanAlign, sys, sc, out Point3d newEndPt);
-                                undoStack.Push((redIds, curPt, oldW, oldH, oldZ, prevDir, true, prevRef, null));
+                                    rdlg.PlanAlign, sys, activeShape, sc, out Point3d newEndPt);
+                                undoStack.Push((redIds, curPt, oldW, oldH, oldZ, prevDir, true, prevRef, null, true));
                                 curPt = newEndPt;
                                 prevRef = null;
                             }
@@ -201,8 +169,8 @@ namespace HvacDuctPlugin
                             ed, up ? "\nRise height ΔZ (mm)" : "\nDrop height ΔZ (mm)", 500.0, true);
                         double oldZ = curBottomZ;
                         curBottomZ = up ? (curBottomZ + deltaMm) : (curBottomZ - deltaMm);
-                        var riseIds = DrawDuctRiserSymbol(db, curPt, hasPrev ? prevDir : Vector3d.XAxis, curW, curH, oldZ, curBottomZ, up, sys, sc);
-                        undoStack.Push((riseIds, curPt, curW, curH, oldZ, prevDir, hasPrev, prevRef, null));
+                        var riseIds = DrawSmartRiser(db, curPt, hasPrev ? prevDir : Vector3d.XAxis, curW, curH, oldZ, curBottomZ, up, isPipe: false, sys, sc);
+                        undoStack.Push((riseIds, curPt, curW, curH, oldZ, prevDir, hasPrev, prevRef, null, true));
                         prevRef = null;
                         ed.WriteMessage($"\n  -> Duct {(up ? "Rose UP" : "Dropped DOWN")} to BOD {(curBottomZ >= 0 ? "+" : "")}{curBottomZ:0} mm.");
                         continue;
@@ -226,8 +194,8 @@ namespace HvacDuctPlugin
                         {
                             var last = undoStack.Pop();
                             EraseIds(db, last.Ids);
-                            if (last.RestoredEndPt.HasValue && last.PrevRef != null)
-                                RestoreTrimmedDuctSegment(db, last.PrevRef, last.RestoredEndPt.Value);
+                            if (last.PrevOrigLenDrw.HasValue && last.PrevRef != null)
+                                RestoreTrimmedSmartBlock(db, last.PrevRef, last.PrevOrigLenDrw.Value, last.PrevOrigEndFlange, sc);
                             curPt = last.PrevPt;
                             curW = last.PrevW;
                             curH = last.PrevH;
@@ -247,21 +215,23 @@ namespace HvacDuctPlugin
 
                 Vector3d dir = (nextPt - curPt).GetNormal();
                 var created = new List<ObjectId>();
-                Point3d? restoredEndForUndo = null;
-                PrevDuctSegRef nextPrevRef = null;
+                double? origPrevLenForUndo = null;
+                bool origPrevEndFlange = true;
+                PrevSmartSegRef nextPrevRef = null;
 
                 using (Transaction tr = db.TransactionManager.StartTransaction())
                 {
                     BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
                     double wDrw = curW * sc;
-                    double halfW = wDrw * 0.5;
-                    Vector3d perp = DuctGeometryBuilder.Perp2D(dir);
+                    var sm = SmacnaGaugeCalculator.Calculate(curW, curH, activeShape, cfg.DuctPressureClass, cfg.DuctMaterial);
+                    string shapeCode = activeShape == MepDuctShape.Round ? "ROUND" : (activeShape == MepDuctShape.Oval ? "OVAL" : "RECT");
+                    string insPosCode = insulOn ? (cfg.DuctInsulPosition == DuctInsulPos.Outside ? "OUTSIDE" : "INSIDE") : "NONE";
 
-                    // 1. رسم كوع دائري حقيقي (True Curved Radius Elbow) + قص دقيق للقطعة السابقة عند t1
+                    // 1. بناء كوع مقوّس ذكي (Smart Elbow BlockReference) + قص دقيق للقطعة السابقة عند t1
                     Point3d segStart = curPt;
                     bool builtElbow = false;
 
-                    if (hasPrev && prevRef != null && Math.Abs(prevRef.WidthDrw - wDrw) < 2.0 * sc)
+                    if (hasPrev && prevRef != null && !prevRef.BlockRefId.IsNull && Math.Abs(prevRef.WidthDrw - wDrw) < 2.0 * sc)
                     {
                         double dot = Math.Max(-1.0, Math.Min(1.0, prevDir.DotProduct(dir)));
                         double turnAngle = Math.Acos(dot);
@@ -281,31 +251,43 @@ namespace HvacDuctPlugin
                                 double tanDist = rc * halfTan;
                                 Point3d t1 = curPt - prevDir * tanDist;
                                 Point3d t2 = curPt + dir * tanDist;
+                                double trimmedLen = prevRef.StartPt.DistanceTo(t1);
 
-                                restoredEndForUndo = prevRef.EndPt;
-                                TrimPreviousDuctSegment(tr, prevRef, t1);
+                                origPrevLenForUndo = prevRef.Def.LengthDrw;
+                                origPrevEndFlange = prevRef.Def.HasEndFlange;
 
-                                var elbEnts = new List<Entity>();
-                                BuildCurvedDuctElbow(
-                                    elbEnts, prevDir, dir, t1, t2, wDrw, rc, sys.LayerName, sys.ColorIndex,
-                                    insulOn ? cfg.DuctInsulThickMm * sc : 0.0, cfg.DuctInsulPosition, out Arc elbowCenterArc);
-
-                                foreach (var e in elbEnts)
+                                // قص البلوك الذكي السابق بدقة عند t1
+                                if (tr.GetObject(prevRef.BlockRefId, OpenMode.ForWrite) is BlockReference prevBr)
                                 {
-                                    space.AppendEntity(e);
-                                    tr.AddNewlyCreatedDBObject(e, true);
-                                    created.Add(e.ObjectId);
+                                    prevRef.Def.LengthDrw = trimmedLen;
+                                    prevRef.Def.HasEndFlange = false;
+                                    SmartMepBlockFactory.RebuildSmartBlock(tr, db, prevBr, prevRef.Def, prevRef.StartPt, Math.Atan2(prevDir.Y, prevDir.X), sc);
+                                    prevRef.EndPt = t1;
                                 }
-                                if (elbowCenterArc != null)
+
+                                // إنشاء كوع الدكت الذكي كـ BlockReference واحد!
+                                bool isCcw = ((prevDir.X * dir.Y) - (prevDir.Y * dir.X)) > 0.0;
+                                var elbDef = new SmartMepDef
                                 {
-                                    var smE = SmacnaGaugeCalculator.Calculate(curW, curH, activeShape, cfg.DuctPressureClass, cfg.DuctMaterial);
-                                    string scode = activeShape == MepDuctShape.Round ? "ROUND" : (activeShape == MepDuctShape.Oval ? "OVAL" : "RECT");
-                                    MepFlowXDataHelper.AttachBimData(
-                                        tr, db, elbowCenterArc, "DUCT_ELBOW", sys.Name, scode, cfg.DuctMaterial, $"GA{smE.GaugeNumber}",
-                                        curW, curH, curBottomZ, curBottomZ,
-                                        insulOn ? cfg.DuctInsulThickMm : 0.0, insulOn ? (cfg.DuctInsulPosition == DuctInsulPos.Outside ? "OUTSIDE" : "INSIDE") : "NONE",
-                                        0.0, sys.ColorIndex);
-                                }
+                                    Kind = "DUCT_ELBOW",
+                                    SystemName = sys.Name,
+                                    Prefix = sys.Prefix,
+                                    Shape = shapeCode,
+                                    Material = cfg.DuctMaterial,
+                                    Spec = $"GA{sm.GaugeNumber}",
+                                    WidthMm = curW,
+                                    HeightMm = curH,
+                                    LengthDrw = rc,
+                                    StartZBottomMm = curBottomZ,
+                                    EndZBottomMm = curBottomZ,
+                                    InsulThickMm = insulOn ? cfg.DuctInsulThickMm : 0.0,
+                                    InsulPos = insPosCode,
+                                    ColorIndex = sys.ColorIndex,
+                                    LayerName = sys.LayerName,
+                                    ExtraData = string.Format(CultureInfo.InvariantCulture, "{0:0.####}:{1:0.######}:{2}", rc, turnAngle, isCcw ? 1 : 0)
+                                };
+                                var elbBr = SmartMepBlockFactory.CreateSmartBlock(tr, db, space, elbDef, t1, Math.Atan2(prevDir.Y, prevDir.X), sc);
+                                created.Add(elbBr.ObjectId);
 
                                 segStart = t2;
                                 builtElbow = true;
@@ -313,75 +295,48 @@ namespace HvacDuctPlugin
                         }
                     }
 
-                    // 2. رسم القطعة المستقيمة الجديدة من segStart إلى nextPt
-                    var lLine = new AcadLine(segStart + perp * halfW, nextPt + perp * halfW) { Layer = sys.LayerName, ColorIndex = sys.ColorIndex };
-                    var rLine = new AcadLine(segStart - perp * halfW, nextPt - perp * halfW) { Layer = sys.LayerName, ColorIndex = sys.ColorIndex };
-                    var cLine = new AcadLine(segStart, nextPt) { Layer = DuctGeometryBuilder.CenterLayer, ColorIndex = 8 };
-                    var j2 = new AcadLine(nextPt + perp * halfW, nextPt - perp * halfW) { Layer = sys.LayerName, ColorIndex = sys.ColorIndex };
-
-                    var segEnts = new List<Entity> { lLine, rLine, cLine, j2 };
-                    if (!builtElbow)
+                    // 2. إنشاء قطعة الصاج الذكية الجديدة كـ BlockReference واحد (جدران + محور + فلانشات + عزل + تاج)!
+                    double actualLen = segStart.DistanceTo(nextPt);
+                    var segDef = new SmartMepDef
                     {
-                        var j1 = new AcadLine(segStart + perp * halfW, segStart - perp * halfW) { Layer = sys.LayerName, ColorIndex = sys.ColorIndex };
-                        segEnts.Add(j1);
-                    }
+                        Kind = "DUCT",
+                        SystemName = sys.Name,
+                        Prefix = sys.Prefix,
+                        Shape = shapeCode,
+                        Material = cfg.DuctMaterial,
+                        Spec = $"GA{sm.GaugeNumber}",
+                        WidthMm = curW,
+                        HeightMm = curH,
+                        LengthDrw = actualLen,
+                        StartZBottomMm = curBottomZ,
+                        EndZBottomMm = curBottomZ,
+                        InsulThickMm = insulOn ? cfg.DuctInsulThickMm : 0.0,
+                        InsulPos = insPosCode,
+                        ColorIndex = sys.ColorIndex,
+                        LayerName = sys.LayerName,
+                        HasStartFlange = !builtElbow,
+                        HasEndFlange = true,
+                        ShowTag = cfg.ShowDuctTag,
+                        ShowElev = cfg.ShowDuctElevOnTag
+                    };
 
-                    foreach (Entity e in segEnts)
+                    var segBr = SmartMepBlockFactory.CreateSmartBlock(tr, db, space, segDef, segStart, Math.Atan2(dir.Y, dir.X), sc);
+                    created.Add(segBr.ObjectId);
+
+                    nextPrevRef = new PrevSmartSegRef
                     {
-                        space.AppendEntity(e);
-                        tr.AddNewlyCreatedDBObject(e, true);
-                        created.Add(e.ObjectId);
-                    }
-
-                    DuctXDataHelper.AttachDuctData(tr, db, cLine, lLine, rLine, curW, curH, curBottomZ, dir);
-                    var sm = SmacnaGaugeCalculator.Calculate(curW, curH, activeShape, cfg.DuctPressureClass, cfg.DuctMaterial);
-                    string shapeCode = activeShape == MepDuctShape.Round ? "ROUND" : (activeShape == MepDuctShape.Oval ? "OVAL" : "RECT");
-                    string insPosCode = insulOn ? (cfg.DuctInsulPosition == DuctInsulPos.Outside ? "OUTSIDE" : "INSIDE") : "NONE";
-
-                    MepFlowXDataHelper.AttachBimData(
-                        tr, db, cLine, "DUCT", sys.Name, shapeCode, cfg.DuctMaterial, $"GA{sm.GaugeNumber}",
-                        curW, curH, curBottomZ, curBottomZ,
-                        insulOn ? cfg.DuctInsulThickMm : 0.0, insPosCode, 0.0, sys.ColorIndex);
-
-                    ObjectId insLId = ObjectId.Null, insRId = ObjectId.Null;
-                    double insOffDrw = 0.0;
-                    if (insulOn && cfg.DuctInsulThickMm > 1.0)
-                    {
-                        var insIds = DrawDuctInsulationOverlay(
-                            tr, space, segStart, nextPt, dir, wDrw, cfg.DuctInsulThickMm * sc, cfg.DuctInsulPosition,
-                            out insLId, out insRId, out insOffDrw);
-                        created.AddRange(insIds);
-                    }
-
-                    if (cfg.ShowDuctTag && segStart.DistanceTo(nextPt) >= 400.0 * sc)
-                    {
-                        cfg.DuctElevationMm = curBottomZ + (cfg.DuctElevRef == DuctElevRef.COD ? curH * 0.5 : (cfg.DuctElevRef == DuctElevRef.TOD ? curH : 0.0));
-                        string tagStr = cfg.FormatDuctTag(curW, curH, activeShape);
-                        var mt = CreateAlignedTag(segStart, nextPt, halfW + 130.0 * sc, 95.0 * sc, tagStr, DuctGeometryBuilder.TagLayer, sys.ColorIndex);
-                        space.AppendEntity(mt);
-                        tr.AddNewlyCreatedDBObject(mt, true);
-                        created.Add(mt.ObjectId);
-                    }
-
-                    nextPrevRef = new PrevDuctSegRef
-                    {
+                        BlockRefId = segBr.ObjectId,
                         StartPt = segStart,
                         EndPt = nextPt,
                         Dir = dir,
                         WidthDrw = wDrw,
-                        LeftLineId = lLine.ObjectId,
-                        RightLineId = rLine.ObjectId,
-                        CenterLineId = cLine.ObjectId,
-                        EndJointId = j2.ObjectId,
-                        InsulLeftId = insLId,
-                        InsulRightId = insRId,
-                        InsulOffsetDrw = insOffDrw
+                        Def = segDef
                     };
 
                     tr.Commit();
                 }
 
-                undoStack.Push((created, curPt, curW, curH, curBottomZ, prevDir, hasPrev, prevRef, restoredEndForUndo));
+                undoStack.Push((created, curPt, curW, curH, curBottomZ, prevDir, hasPrev, prevRef, origPrevLenForUndo, origPrevEndFlange));
                 curPt = nextPt;
                 prevDir = dir;
                 hasPrev = true;
@@ -390,7 +345,7 @@ namespace HvacDuctPlugin
         }
 
         // =====================================================================
-        // 2. رسم الوصلة المرنة (MEPFLOW_DRAW_FLEX — Flexible Duct Connection)
+        // 2. رسم الوصلة المرنة الذكية (MEPFLOW_DRAW_FLEX — Single Smart BlockReference)
         // =====================================================================
         [CommandMethod("MEPFLOW_DRAW_FLEX")]
         public void DrawFlexibleDuctConnection()
@@ -404,7 +359,7 @@ namespace HvacDuctPlugin
             double sc = cfg.MmToDrawing;
             double diaMm = cfg.FlexDiaMm;
 
-            PromptPointResult p1 = ed.GetPoint($"\n[Flexible Duct Ø{diaMm:0}] Pick branch / collar start point: ");
+            PromptPointResult p1 = ed.GetPoint($"\n[Smart Flexible Duct Ø{diaMm:0}] Pick branch / collar start point: ");
             if (p1.Status != PromptStatus.OK) return;
             var p2Opts = new PromptPointOptions("\nPick diffuser / end connection point: ")
             {
@@ -417,57 +372,39 @@ namespace HvacDuctPlugin
             Point3d a = new Point3d(p1.Value.X, p1.Value.Y, 0.0);
             Point3d b = new Point3d(p2.Value.X, p2.Value.Y, 0.0);
             double len = a.DistanceTo(b);
-            if (len < 100.0 * sc) return;
+            if (len < 60.0 * sc) return;
 
-            Vector3d dir = (b - a).GetNormal();
-            Vector3d perp = DuctGeometryBuilder.Perp2D(dir);
-            double r = (diaMm * 0.5) * sc;
-            double pitch = Math.Max(45.0 * sc, r * 0.55);
-            int rings = Math.Max(4, (int)Math.Round(len / pitch));
+            double botZ = cfg.ComputeDuctBottomZMm();
+            var flexDef = new SmartMepDef
+            {
+                Kind = "FLEX",
+                SystemName = cfg.GetActiveDuctSystem().Name,
+                Prefix = "FLX",
+                Shape = "ROUND",
+                Material = "Insulated Flex",
+                Spec = $"Ø{diaMm:0}",
+                WidthMm = diaMm,
+                HeightMm = diaMm,
+                LengthDrw = len,
+                StartZBottomMm = botZ,
+                EndZBottomMm = botZ,
+                InsulThickMm = 25.0,
+                InsulPos = "OUTSIDE",
+                ColorIndex = 4,
+                LayerName = MepFlowXDataHelper.LayerFlexDuct
+            };
 
             using (Transaction tr = db.TransactionManager.StartTransaction())
             {
-                MepFlowXDataHelper.EnsureLayer(tr, db, MepFlowXDataHelper.LayerFlexDuct, 4);
                 BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
-
-                var cl = new AcadLine(a, b) { Layer = MepFlowXDataHelper.LayerFlexDuct, ColorIndex = 8 };
-                space.AppendEntity(cl); tr.AddNewlyCreatedDBObject(cl, true);
-
-                var plTop = new DbPolyline(rings + 1);
-                var plBot = new DbPolyline(rings + 1);
-                for (int i = 0; i <= rings; i++)
-                {
-                    double t = (double)i / rings;
-                    Point3d baseP = a + dir * (len * t);
-                    double wave = (i % 2 == 0) ? r * 1.08 : r * 0.86;
-                    Point3d ptTop = baseP + perp * wave;
-                    Point3d ptBot = baseP - perp * wave;
-                    plTop.AddVertexAt(i, new Point2d(ptTop.X, ptTop.Y), 0, 0, 0);
-                    plBot.AddVertexAt(i, new Point2d(ptBot.X, ptBot.Y), 0, 0, 0);
-
-                    if (i > 0 && i < rings)
-                    {
-                        var rib = new AcadLine(ptTop, ptBot) { Layer = MepFlowXDataHelper.LayerFlexDuct, ColorIndex = 4 };
-                        space.AppendEntity(rib); tr.AddNewlyCreatedDBObject(rib, true);
-                    }
-                }
-                plTop.Layer = MepFlowXDataHelper.LayerFlexDuct; plTop.ColorIndex = 4;
-                plBot.Layer = MepFlowXDataHelper.LayerFlexDuct; plBot.ColorIndex = 4;
-                space.AppendEntity(plTop); tr.AddNewlyCreatedDBObject(plTop, true);
-                space.AppendEntity(plBot); tr.AddNewlyCreatedDBObject(plBot, true);
-
-                double botZ = cfg.ComputeDuctBottomZMm();
-                MepFlowXDataHelper.AttachBimData(
-                    tr, db, cl, "FLEX", cfg.GetActiveDuctSystem().Name, "ROUND", "Insulated Flex", $"Ø{diaMm:0}",
-                    diaMm, diaMm, botZ, botZ, 25.0, "OUTSIDE", 0.0, 4);
-
+                SmartMepBlockFactory.CreateSmartBlock(tr, db, space, flexDef, a, Math.Atan2(b.Y - a.Y, b.X - a.X), sc);
                 tr.Commit();
             }
-            ed.WriteMessage($"\n[Flexible Duct] Drawn Ø{diaMm:0} mm flex connection ({len * cfg.DrawingToMm / 1000.0:0.00} m).");
+            ed.WriteMessage($"\n[Smart Flex Duct] Drawn Ø{diaMm:0} mm ({len * cfg.DrawingToMm / 1000.0:0.00} m) — auto-stretches when you drag the diffuser!");
         }
 
         // =====================================================================
-        // 3. إضافة العزل للصاج المرسوم مسبقاً (MEPFLOW_ADD_DUCT_INSUL)
+        // 3. إضافة العزل للصاج الذكي المرسوم مسبقاً (MEPFLOW_ADD_DUCT_INSUL)
         // =====================================================================
         [CommandMethod("MEPFLOW_ADD_DUCT_INSUL")]
         public void AddInsulationToSelectedDucts()
@@ -484,39 +421,28 @@ namespace HvacDuctPlugin
 
             DuctExtraXDataHelper.EnsureInsulationLayer(db);
             int count = 0;
-            var processedCenters = new HashSet<ObjectId>();
 
             using (Transaction tr = db.TransactionManager.StartTransaction())
             {
-                BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
                 foreach (ObjectId oid in psr.Value.GetObjectIds())
                 {
-                    if (!MepFlowXDataHelper.TryReadBimData(tr, db, oid, out MepBimElementData d) || d.Kind != "DUCT")
-                        continue;
-                    if (!processedCenters.Add(d.EntityId)) continue;
-                    if (d.LengthMm < 20.0 * sc) continue;
-
-                    Vector3d dir = (d.EndPt - d.StartPt).GetNormal();
-                    DrawDuctInsulationOverlay(tr, space, d.StartPt, d.EndPt, dir, d.WidthMm * sc, cfg.DuctInsulThickMm * sc, cfg.DuctInsulPosition, out _, out _, out _);
-
-                    Entity ent = tr.GetObject(d.EntityId, OpenMode.ForWrite) as Entity;
-                    if (ent != null)
+                    if (oid.IsNull || oid.IsErased) continue;
+                    if (tr.GetObject(oid, OpenMode.ForWrite) is BlockReference br && SmartMepDef.TryRead(br, out SmartMepDef def)
+                        && (def.Kind == "DUCT" || def.Kind == "DUCT_ELBOW"))
                     {
-                        MepFlowXDataHelper.AttachBimData(
-                            tr, db, ent, d.Kind, d.SystemName, d.Shape, d.Material, d.Spec,
-                            d.WidthMm, d.HeightMm, d.StartZBottomMm, d.EndZBottomMm,
-                            cfg.DuctInsulThickMm, cfg.DuctInsulPosition == DuctInsulPos.Outside ? "OUTSIDE" : "INSIDE",
-                            d.SlopePct, d.ColorIndex);
+                        def.InsulThickMm = cfg.DuctInsulThickMm;
+                        def.InsulPos = cfg.DuctInsulPosition == DuctInsulPos.Outside ? "OUTSIDE" : "INSIDE";
+                        SmartMepBlockFactory.RebuildSmartBlock(tr, db, br, def, br.Position, br.Rotation, sc);
+                        count++;
                     }
-                    count++;
                 }
                 tr.Commit();
             }
-            ed.WriteMessage($"\n[MEP FLOW Insulation] Applied {cfg.DuctInsulThickMm:0}mm ({cfg.DuctInsulPosition}) insulation to {count} duct segment(s).");
+            ed.WriteMessage($"\n[MEP FLOW Insulation] Applied {cfg.DuctInsulThickMm:0}mm ({cfg.DuctInsulPosition}) insulation to {count} smart duct(s).");
         }
 
         // =====================================================================
-        // 4. رسم المواسير والسباكة بكيعان مقوسة حقيقية ومسالبي أقطار ومحرك الميول الحي (MEPFLOW_DRAW_PIPE)
+        // 4. رسم المواسير الذكية بكيعان مقوسة ومسالبي أقطار وميول حية (MEPFLOW_DRAW_PIPE)
         // =====================================================================
         [CommandMethod("MEPFLOW_DRAW_PIPE")]
         public void DrawMepFlowPipe()
@@ -537,15 +463,8 @@ namespace HvacDuctPlugin
             double curElevMm = isSloped ? cfg.StartInvertLevelMm : cfg.PipeElevationMm;
             PipeElevRef activeRef = isSloped ? PipeElevRef.IL : cfg.PipeElevRef;
 
-            using (Transaction tr = db.TransactionManager.StartTransaction())
-            {
-                MepFlowXDataHelper.EnsureLayer(tr, db, sys.LayerName, sys.ColorIndex);
-                MepFlowXDataHelper.EnsureLayer(tr, db, PipeCatalog.PipeTagLayer, 7);
-                tr.Commit();
-            }
-
             string slopeInfo = isSloped ? $"SLOPE {cfg.DrainageSlopePct:0.##}% | Start IL={curElevMm / 1000.0:0.00}m" : $"{activeRef} {(curElevMm >= 0 ? "+" : "")}{curElevMm:0}";
-            var p0Opts = new PromptPointOptions($"\n[MEP FLOW Pipe: {sys.Name} Ø{curDn:0} | {slopeInfo}] Pick start point or [Takeoff]: ");
+            var p0Opts = new PromptPointOptions($"\n[MEP FLOW Smart Pipe: {sys.Name} Ø{curDn:0} | {slopeInfo}] Pick start point or [Takeoff]: ");
             p0Opts.Keywords.Add("Takeoff");
             PromptPointResult p0 = ed.GetPoint(p0Opts);
 
@@ -567,8 +486,8 @@ namespace HvacDuctPlugin
 
             Vector3d prevDir = Vector3d.XAxis;
             bool hasPrev = false;
-            PrevPipeSegRef prevPipe = null;
-            var undoStack = new Stack<(List<ObjectId> Ids, Point3d PrevPt, double PrevDn, double PrevElev, Vector3d PrevDir, bool HadPrev, PrevPipeSegRef PrevPipe, Point3d? RestoredEndPt)>();
+            PrevSmartSegRef prevPipe = null;
+            var undoStack = new Stack<(List<ObjectId> Ids, Point3d PrevPt, double PrevDn, double PrevElev, Vector3d PrevDir, bool HadPrev, PrevSmartSegRef PrevPipe, double? PrevOrigLen)>();
 
             while (true)
             {
@@ -591,17 +510,14 @@ namespace HvacDuctPlugin
                     string kw = ppr.StringResult;
                     if (kw == "Size")
                     {
-                        double oldDn = curDn;
-                        double oldOd = curOd;
+                        double oldDn = curDn, oldOd = curOd;
                         curDn = DuctRoutingCommand.PromptDoubleValue(ed, "\nEnter new pipe nominal diameter DN (mm)", curDn, true);
                         cfg.PipeNominalMm = curDn;
                         curOd = cfg.GetActivePipeOuterDiaMm();
 
                         if (hasPrev && Math.Abs(oldOd - curOd) > 1.0)
                         {
-                            var redIds = DrawScaledPipeReducer(
-                                db, curPt, prevDir, oldOd, curOd, ToPipeBottomZ(curElevMm, activeRef, curOd),
-                                sys, cfg.PipeDoubleLine, sc, out Point3d redEndPt);
+                            var redIds = DrawSmartPipeReducer(db, curPt, prevDir, oldOd, curOd, ToPipeBottomZ(curElevMm, activeRef, curOd), sys, cfg.PipeDoubleLine, sc, out Point3d redEndPt);
                             undoStack.Push((redIds, curPt, oldDn, curElevMm, prevDir, true, prevPipe, null));
                             curPt = redEndPt;
                             prevPipe = null;
@@ -614,15 +530,14 @@ namespace HvacDuctPlugin
                         double dz = DuctRoutingCommand.PromptDoubleValue(ed, up ? "\nRise height ΔZ (mm)" : "\nDrop height ΔZ (mm)", 600.0, true);
                         double oldEl = curElevMm;
                         curElevMm = up ? (curElevMm + dz) : (curElevMm - dz);
-                        var rIds = DrawPipeRiserNode(db, curPt, curOd, oldEl, curElevMm, up, sys, sc);
+                        var rIds = DrawSmartRiser(db, curPt, hasPrev ? prevDir : Vector3d.XAxis, curOd, curOd, oldEl, curElevMm, up, isPipe: true, sys, sc);
                         undoStack.Push((rIds, curPt, curDn, oldEl, prevDir, hasPrev, prevPipe, null));
                         prevPipe = null;
                         continue;
                     }
                     if (kw == "EndCap")
                     {
-                        if (hasPrev)
-                            DrawPipeEndCap(db, curPt, prevDir, curOd * sc, sys, cfg.PipeDoubleLine, sc);
+                        if (hasPrev) DrawPipeEndCap(db, curPt, prevDir, curOd * sc, sys, cfg.PipeDoubleLine, sc);
                         break;
                     }
                     if (kw == "Undo")
@@ -631,8 +546,8 @@ namespace HvacDuctPlugin
                         {
                             var last = undoStack.Pop();
                             EraseIds(db, last.Ids);
-                            if (last.RestoredEndPt.HasValue && last.PrevPipe != null)
-                                RestoreTrimmedPipeSegment(db, last.PrevPipe, last.RestoredEndPt.Value);
+                            if (last.PrevOrigLen.HasValue && last.PrevPipe != null)
+                                RestoreTrimmedSmartBlock(db, last.PrevPipe, last.PrevOrigLen.Value, false, sc);
                             curPt = last.PrevPt;
                             curDn = last.PrevDn;
                             curOd = PipeCatalog.GetOuterDiameter(cfg.ResolvePipeMaterialEnum(), curDn);
@@ -654,27 +569,123 @@ namespace HvacDuctPlugin
                 double lenM = (lenDrw * cfg.DrawingToMm) / 1000.0;
                 double deltaZMm = isSloped ? (lenM * cfg.DrainageSlopePct * 10.0) * (cfg.StartAtHighEnd ? -1.0 : 1.0) : 0.0;
                 double endElevMm = curElevMm + deltaZMm;
+                double startBotZ = ToPipeBottomZ(curElevMm, activeRef, curOd);
+                double endBotZ = ToPipeBottomZ(endElevMm, activeRef, curOd);
 
-                double startBottomZ = ToPipeBottomZ(curElevMm, activeRef, curOd);
-                double endBottomZ = ToPipeBottomZ(endElevMm, activeRef, curOd);
+                var created = new List<ObjectId>();
+                double? origPrevLen = null;
+                PrevSmartSegRef nextPrevPipe = null;
 
-                var segIds = DrawMepFlowPipeStepWithElbow(
-                    db, curPt, nextPt, prevDir, hasPrev, prevPipe,
-                    curDn, curOd, startBottomZ, endBottomZ,
-                    curElevMm, endElevMm, activeRef, isSloped, sys, cfg, sc,
-                    out PrevPipeSegRef newPrevPipe, out Point3d? restoredPipeEnd);
+                using (Transaction tr = db.TransactionManager.StartTransaction())
+                {
+                    BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
+                    double odDrw = curOd * sc;
+                    Point3d segStart = curPt;
 
-                undoStack.Push((segIds, curPt, curDn, curElevMm, prevDir, hasPrev, prevPipe, restoredPipeEnd));
+                    if (hasPrev && prevPipe != null && !prevPipe.BlockRefId.IsNull && Math.Abs(prevPipe.WidthDrw - odDrw) < 2.0 * sc)
+                    {
+                        double dot = Math.Max(-1.0, Math.Min(1.0, prevDir.DotProduct(dir)));
+                        double turnAngle = Math.Acos(dot);
+                        if (turnAngle > (2.0 * Math.PI / 180.0) && turnAngle < (165.0 * Math.PI / 180.0))
+                        {
+                            double halfTan = Math.Tan(turnAngle * 0.5);
+                            double prevAvail = prevPipe.StartPt.DistanceTo(curPt);
+                            double maxTan = Math.Min(prevAvail, lenDrw) - (5.0 * sc);
+                            double factor = cfg.PipeCategory == "Drainage" ? 2.0 : 1.5;
+                            double rc = Math.Max(odDrw * factor, 40.0 * sc);
+                            if (halfTan > 1e-5 && rc * halfTan > maxTan) rc = maxTan / halfTan;
+
+                            if (rc >= Math.Max(odDrw * 0.72, 18.0 * sc) && maxTan > 5.0 * sc)
+                            {
+                                double tanDist = rc * halfTan;
+                                Point3d t1 = curPt - prevDir * tanDist;
+                                Point3d t2 = curPt + dir * tanDist;
+                                origPrevLen = prevPipe.Def.LengthDrw;
+
+                                if (tr.GetObject(prevPipe.BlockRefId, OpenMode.ForWrite) is BlockReference pBr)
+                                {
+                                    prevPipe.Def.LengthDrw = prevPipe.StartPt.DistanceTo(t1);
+                                    SmartMepBlockFactory.RebuildSmartBlock(tr, db, pBr, prevPipe.Def, prevPipe.StartPt, Math.Atan2(prevDir.Y, prevDir.X), sc);
+                                    prevPipe.EndPt = t1;
+                                }
+
+                                bool isCcw = ((prevDir.X * dir.Y) - (prevDir.Y * dir.X)) > 0.0;
+                                var pElbDef = new SmartMepDef
+                                {
+                                    Kind = "PIPE_ELBOW",
+                                    SystemName = sys.Name,
+                                    Prefix = sys.Prefix,
+                                    Shape = "PIPE",
+                                    Material = cfg.PipeMaterialName,
+                                    Spec = $"DN{curDn:0} {cfg.PipeSchedule}",
+                                    WidthMm = curOd,
+                                    HeightMm = curOd,
+                                    LengthDrw = rc,
+                                    StartZBottomMm = startBotZ,
+                                    EndZBottomMm = startBotZ,
+                                    SlopePct = isSloped ? cfg.DrainageSlopePct : 0.0,
+                                    ColorIndex = sys.ColorIndex,
+                                    LayerName = sys.LayerName,
+                                    PipeDoubleLine = cfg.PipeDoubleLine,
+                                    ExtraData = string.Format(CultureInfo.InvariantCulture, "{0:0.####}:{1:0.######}:{2}", rc, turnAngle, isCcw ? 1 : 0)
+                                };
+                                var pElbBr = SmartMepBlockFactory.CreateSmartBlock(tr, db, space, pElbDef, t1, Math.Atan2(prevDir.Y, prevDir.X), sc);
+                                created.Add(pElbBr.ObjectId);
+                                segStart = t2;
+                            }
+                        }
+                    }
+
+                    double actualLen = segStart.DistanceTo(nextPt);
+                    var pipeDef = new SmartMepDef
+                    {
+                        Kind = "PIPE",
+                        SystemName = sys.Name,
+                        Prefix = sys.Prefix,
+                        Shape = "PIPE",
+                        Material = cfg.PipeMaterialName,
+                        Spec = $"DN{curDn:0} {cfg.PipeSchedule}",
+                        WidthMm = curOd,
+                        HeightMm = curOd,
+                        LengthDrw = actualLen,
+                        StartZBottomMm = startBotZ,
+                        EndZBottomMm = endBotZ,
+                        SlopePct = isSloped ? cfg.DrainageSlopePct : 0.0,
+                        ColorIndex = sys.ColorIndex,
+                        LayerName = sys.LayerName,
+                        ShowTag = cfg.ShowPipeTag,
+                        ShowElev = cfg.ShowPipeElevOnTag,
+                        PipeDoubleLine = cfg.PipeDoubleLine,
+                        IsSloped = isSloped,
+                        ExtraData = string.Format(CultureInfo.InvariantCulture, "{0:0.##}:{1:0.##}:{2:0.##}:{3:0.##}:{4}", curDn, cfg.InvertLabelStepM, curElevMm, endElevMm, (int)activeRef)
+                    };
+
+                    var pipeBr = SmartMepBlockFactory.CreateSmartBlock(tr, db, space, pipeDef, segStart, Math.Atan2(dir.Y, dir.X), sc);
+                    created.Add(pipeBr.ObjectId);
+
+                    nextPrevPipe = new PrevSmartSegRef
+                    {
+                        BlockRefId = pipeBr.ObjectId,
+                        StartPt = segStart,
+                        EndPt = nextPt,
+                        Dir = dir,
+                        WidthDrw = odDrw,
+                        Def = pipeDef
+                    };
+                    tr.Commit();
+                }
+
+                undoStack.Push((created, curPt, curDn, curElevMm, prevDir, hasPrev, prevPipe, origPrevLen));
                 curPt = nextPt;
                 curElevMm = endElevMm;
                 prevDir = dir;
                 hasPrev = true;
-                prevPipe = newPrevPipe;
+                prevPipe = nextPrevPipe;
             }
         }
 
         // =====================================================================
-        // 5. تطبيق الميول على مواسير صرف مرسومة مسبقاً (MEPFLOW_APPLY_SLOPE)
+        // 5. تطبيق الميول على مواسير الصرف الذكية (MEPFLOW_APPLY_SLOPE)
         // =====================================================================
         [CommandMethod("MEPFLOW_APPLY_SLOPE")]
         public void ApplySlopeToDrawnPipes()
@@ -687,7 +698,7 @@ namespace HvacDuctPlugin
             var cfg = MepFlowSettings.Current;
             double sc = cfg.MmToDrawing;
 
-            PromptSelectionResult psr = ed.GetSelection(new PromptSelectionOptions { MessageForAdding = "\nSelect drawn pipe(s) to apply drainage slope & invert levels: " });
+            PromptSelectionResult psr = ed.GetSelection(new PromptSelectionOptions { MessageForAdding = "\nSelect pipe(s) to apply drainage slope & invert levels: " });
             if (psr.Status != PromptStatus.OK || psr.Value.Count == 0) return;
 
             PromptPointResult pStart = ed.GetPoint($"\nPick reference start point ({(cfg.StartAtHighEnd ? "HIGH END" : "LOW END")}, Start IL = {cfg.StartInvertLevelMm / 1000.0:0.00} m): ");
@@ -697,44 +708,38 @@ namespace HvacDuctPlugin
             int updated = 0;
             using (Transaction tr = db.TransactionManager.StartTransaction())
             {
-                BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
-                var pipes = new List<MepBimElementData>();
-                var seen = new HashSet<ObjectId>();
-
+                var pipes = new List<(BlockReference Br, SmartMepDef Def, Point3d S, Point3d E)>();
                 foreach (ObjectId oid in psr.Value.GetObjectIds())
                 {
-                    if (MepFlowXDataHelper.TryReadBimData(tr, db, oid, out MepBimElementData pd) && pd.Kind == "PIPE" && seen.Add(pd.EntityId))
-                        pipes.Add(pd);
+                    if (oid.IsNull || oid.IsErased) continue;
+                    if (tr.GetObject(oid, OpenMode.ForWrite) is BlockReference br && SmartMepDef.TryRead(br, out SmartMepDef def) && def.IsStraightPipe)
+                        pipes.Add((br, def, def.GetWorldStart(br), def.GetWorldEnd(br)));
                 }
 
-                pipes = pipes.OrderBy(p => Math.Min(p.StartPt.DistanceTo(refPt), p.EndPt.DistanceTo(refPt))).ToList();
+                pipes = pipes.OrderBy(p => Math.Min(p.S.DistanceTo(refPt), p.E.DistanceTo(refPt))).ToList();
                 double curIlMm = cfg.StartInvertLevelMm;
                 double dirSign = cfg.StartAtHighEnd ? -1.0 : 1.0;
 
                 foreach (var p in pipes)
                 {
-                    Point3d a = p.StartPt.DistanceTo(refPt) <= p.EndPt.DistanceTo(refPt) ? p.StartPt : p.EndPt;
-                    Point3d b = a == p.StartPt ? p.EndPt : p.StartPt;
-                    double lenM = (a.DistanceTo(b) * cfg.DrawingToMm) / 1000.0;
+                    double lenM = (p.Def.LengthDrw * cfg.DrawingToMm) / 1000.0;
                     double endIlMm = curIlMm + dirSign * (lenM * cfg.DrainageSlopePct * 10.0);
+                    p.Def.TryParsePipeExtra(out double dnMm, out _, out _, out _, out _);
 
-                    Entity ent = tr.GetObject(p.EntityId, OpenMode.ForWrite) as Entity;
-                    if (ent != null)
-                    {
-                        MepFlowXDataHelper.AttachBimData(
-                            tr, db, ent, "PIPE", p.SystemName, "PIPE", p.Material, p.Spec,
-                            p.WidthMm, p.WidthMm, curIlMm, endIlMm,
-                            p.InsulThickMm, p.InsulPos, cfg.DrainageSlopePct, p.ColorIndex);
-                    }
+                    p.Def.StartZBottomMm = curIlMm;
+                    p.Def.EndZBottomMm = endIlMm;
+                    p.Def.SlopePct = cfg.DrainageSlopePct;
+                    p.Def.IsSloped = true;
+                    p.Def.ExtraData = string.Format(CultureInfo.InvariantCulture, "{0:0.##}:{1:0.##}:{2:0.##}:{3:0.##}:{4}", dnMm, cfg.InvertLabelStepM, curIlMm, endIlMm, (int)PipeElevRef.IL);
 
-                    StampInvertLevelLabels(tr, space, a, b, curIlMm, endIlMm, cfg.DrainageSlopePct, cfg.InvertLabelStepM, p.WidthMm * sc, sc, p.ColorIndex);
+                    SmartMepBlockFactory.RebuildSmartBlock(tr, db, p.Br, p.Def, p.Br.Position, p.Br.Rotation, sc);
                     curIlMm = endIlMm;
                     updated++;
                 }
                 tr.Commit();
             }
 
-            ed.WriteMessage($"\n[Drainage Slope] Applied {cfg.DrainageSlopePct:0.##}% slope & Invert Level labels to {updated} pipe(s).");
+            ed.WriteMessage($"\n[Drainage Slope] Applied {cfg.DrainageSlopePct:0.##}% slope & Invert Level labels to {updated} smart pipe(s).");
         }
 
         // =====================================================================
@@ -747,6 +752,7 @@ namespace HvacDuctPlugin
             Document doc = AcadApp.DocumentManager.MdiActiveDocument;
             Database db = doc.Database;
             Editor ed = doc.Editor;
+            double sc = MepFlowSettings.Current.MmToDrawing;
 
             int removed = 0;
             using (Transaction tr = db.TransactionManager.StartTransaction())
@@ -762,10 +768,16 @@ namespace HvacDuctPlugin
                         mt.Erase();
                         removed++;
                     }
+                    else if (ent is BlockReference br && SmartMepDef.TryRead(br, out SmartMepDef def) && def.IsStraightPipe && def.IsSloped)
+                    {
+                        def.IsSloped = false;
+                        SmartMepBlockFactory.RebuildSmartBlock(tr, db, br, def, br.Position, br.Rotation, sc);
+                        removed++;
+                    }
                 }
                 tr.Commit();
             }
-            ed.WriteMessage($"\n[Drainage Slope] Removed {removed} Invert Level (IL) label(s).");
+            ed.WriteMessage($"\n[Drainage Slope] Cleared Invert Level (IL) labels on {removed} item(s).");
         }
 
         // =====================================================================
@@ -784,6 +796,7 @@ namespace HvacDuctPlugin
             double sc = cfg.MmToDrawing;
 
             var peo = new PromptEntityOptions("\nSelect Fire Pipe to connect Sprinkler (Drop Tee / Armover / On Pipe): ");
+            peo.AddAllowedClass(typeof(BlockReference), true);
             peo.AddAllowedClass(typeof(AcadLine), true);
             peo.AddAllowedClass(typeof(DbPolyline), true);
             PromptEntityResult per = ed.GetEntity(peo);
@@ -835,12 +848,26 @@ namespace HvacDuctPlugin
                 double dropOd = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, dlg.DropDnMm);
                 if (dlg.ConnType == SpkConnType.Armover && pipePt.DistanceTo(spkPt) > 25.0 * sc)
                 {
-                    var armLn = new AcadLine(pipePt, spkPt) { Layer = PipeCatalog.SteelFireLayer, ColorIndex = 1 };
-                    space.AppendEntity(armLn); tr.AddNewlyCreatedDBObject(armLn, true);
                     double armZ = pipeCopMm + dlg.RiserNippleMm;
-                    MepFlowXDataHelper.AttachBimData(
-                        tr, db, armLn, "PIPE", "Fire Fighting (Armover)", "PIPE", "Black Steel", $"DN{dlg.DropDnMm:0}",
-                        dropOd, dropOd, armZ - dropOd * 0.5, armZ - dropOd * 0.5, 0.0, "NONE", 0.0, 1);
+                    var armDef = new SmartMepDef
+                    {
+                        Kind = "PIPE",
+                        SystemName = "Fire Fighting (Armover)",
+                        Prefix = "FF",
+                        Shape = "PIPE",
+                        Material = "Black Steel",
+                        Spec = $"DN{dlg.DropDnMm:0}",
+                        WidthMm = dropOd,
+                        HeightMm = dropOd,
+                        LengthDrw = pipePt.DistanceTo(spkPt),
+                        StartZBottomMm = armZ - dropOd * 0.5,
+                        EndZBottomMm = armZ - dropOd * 0.5,
+                        ColorIndex = 1,
+                        LayerName = PipeCatalog.SteelFireLayer,
+                        PipeDoubleLine = false,
+                        ShowTag = false
+                    };
+                    SmartMepBlockFactory.CreateSmartBlock(tr, db, space, armDef, pipePt, Math.Atan2(spkPt.Y - pipePt.Y, spkPt.X - pipePt.X), sc);
 
                     MepFlowXDataHelper.AttachBimData(
                         tr, db, spRef, "ARMOVER", "Fire Fighting (Drop)", "PIPE", "Black Steel", $"DN{dlg.DropDnMm:0}",
@@ -889,7 +916,7 @@ namespace HvacDuctPlugin
                     if (e == null) continue;
                     if (hasBim && MepFlowXDataHelper.TryReadBimData(tr, db, oid, out MepBimElementData eb))
                     {
-                        if (eb.Kind == seedBim.Kind && string.Equals(eb.SystemName, seedBim.SystemName, StringComparison.OrdinalIgnoreCase))
+                        if (string.Equals(eb.SystemName, seedBim.SystemName, StringComparison.OrdinalIgnoreCase))
                             matched.Add(oid);
                     }
                     else if (string.Equals(e.Layer, targetLayer, StringComparison.OrdinalIgnoreCase))
@@ -902,7 +929,7 @@ namespace HvacDuctPlugin
 
             if (matched.Count > 0)
                 ed.SetImpliedSelection(matched.ToArray());
-            ed.WriteMessage($"\n[Select Similar] Selected {matched.Count} entity(ies).");
+            ed.WriteMessage($"\n[Select Similar] Selected {matched.Count} smart entity(ies).");
         }
 
         [CommandMethod("MEPFLOW_SELECT_NETWORK")]
@@ -970,7 +997,7 @@ namespace HvacDuctPlugin
             }
 
             ed.SetImpliedSelection(visited.ToArray());
-            ed.WriteMessage($"\n[Select Network] Selected {visited.Count} connected network entity(ies) ready to Move/Edit together!");
+            ed.WriteMessage($"\n[Select Network] Selected {visited.Count} connected network entity(ies)!");
         }
 
         // =====================================================================
@@ -1043,7 +1070,7 @@ namespace HvacDuctPlugin
         }
 
         // =====================================================================
-        // 10. وضع البلوكات الذكي من مكتبة اللوحة (يشمل كافة Valves, Cleanout, Drain Acc., Water Acc., HVAC, Fire)
+        // 10. وضع البلوكات والاكسسوارات الذكية (Free أو Place on Smart Duct / Pipe)
         // =====================================================================
         [CommandMethod("MEPFLOW_PLACE_BLOCK_FREE")]
         public void PlacePaletteBlockFree() => ExecutePaletteBlockPlacement(snapToHost: false);
@@ -1065,10 +1092,12 @@ namespace HvacDuctPlugin
             Point3d insertPt;
             double rotRad = 0.0;
             double hostElevZ = cfg.ComputeDuctBottomZMm();
+            double hostWidthMm = cfg.DuctWidthMm;
 
             if (snapToHost)
             {
-                var peo = new PromptEntityOptions($"\nPick Duct or Pipe to place [{code}] directly on it: ");
+                var peo = new PromptEntityOptions($"\nPick Smart Duct or Pipe to place [{code}] directly on it: ");
+                peo.AddAllowedClass(typeof(BlockReference), true);
                 peo.AddAllowedClass(typeof(AcadLine), true);
                 peo.AddAllowedClass(typeof(DbPolyline), true);
                 PromptEntityResult per = ed.GetEntity(peo);
@@ -1083,6 +1112,7 @@ namespace HvacDuctPlugin
                         Vector3d d = (hm.EndPt - hm.StartPt).GetNormal();
                         rotRad = Math.Atan2(d.Y, d.X);
                         hostElevZ = hm.StartZBottomMm;
+                        if (hm.WidthMm > 20.0) hostWidthMm = hm.WidthMm;
                     }
                     tr.Commit();
                 }
@@ -1106,6 +1136,8 @@ namespace HvacDuctPlugin
                 short col = 5;
                 double boxW = cfg.SelectedBlockSizeMm;
                 double boxH = 250.0;
+                bool isDamper = false;
+                DamperType dmpType = DamperType.VCD;
 
                 Func<List<Entity>> builder;
                 if (code == "SCD" || code == "RCD" || code == "ECD")
@@ -1124,11 +1156,12 @@ namespace HvacDuctPlugin
                 }
                 else if (code == "VCD" || code == "FD" || code == "FSD")
                 {
-                    DamperType dmp = code == "FD" ? DamperType.FD : (code == "FSD" ? DamperType.FSD : DamperType.VCD);
-                    builder = () => DamperGeometryBuilder.BuildLocalGeometry(dmp, cfg.DuctWidthMm, false);
+                    isDamper = true;
+                    dmpType = code == "FD" ? DamperType.FD : (code == "FSD" ? DamperType.FSD : DamperType.VCD);
+                    builder = () => DamperGeometryBuilder.BuildLocalGeometry(dmpType, hostWidthMm, false);
                     layer = code == "VCD" ? DamperGeometryBuilder.VcdLayer : DamperGeometryBuilder.FireDamperLayer;
                     col = code == "VCD" ? (short)3 : (short)1;
-                    boxW = cfg.DuctWidthMm;
+                    boxW = hostWidthMm;
                 }
                 else if (code == "AHU" || code == "FCU" || code == "FAHU")
                 {
@@ -1226,6 +1259,9 @@ namespace HvacDuctPlugin
                     tr, db, br, "BLOCK", cfg.SelectedBlockDiscipline, "BOX", code, cfg.SelectedBlockTag,
                     boxW, boxH, hostElevZ, hostElevZ, 0.0, "NONE", 0.0, col);
 
+                if (isDamper)
+                    AccessoryXDataHelper.AttachDamperMetadata(tr, db, br, dmpType, boxW, cfg.DuctHeightMm, hostElevZ);
+
                 if (!string.IsNullOrWhiteSpace(cfg.SelectedBlockTag))
                 {
                     var mt = new MText
@@ -1243,377 +1279,173 @@ namespace HvacDuctPlugin
                 tr.Commit();
             }
 
-            ed.WriteMessage($"\n[MEP FLOW Block] Placed [{code}] ({cfg.SelectedBlockTag}).");
+            ed.WriteMessage($"\n[Smart MEP Block] Placed [{code}] ({cfg.SelectedBlockTag}) — hover/click directly to Slide, Move, or Rotate 90°!");
         }
 
         // =====================================================================
-        // دوال قص القطع السابقة وبناء الكيعان المقوسة الحقيقية (Duct & Pipe True Curved Elbows)
+        // دوال مساعدة لبناء المساليب والصواعد الذكية
         // =====================================================================
-        private static double NormalizeAngle(double angle)
-        {
-            double twoPi = Math.PI * 2.0;
-            double r = angle % twoPi;
-            return r < 0.0 ? r + twoPi : r;
-        }
-
-        private static void TrimPreviousDuctSegment(Transaction tr, PrevDuctSegRef prev, Point3d t1)
-        {
-            Vector3d prevPerp = DuctGeometryBuilder.Perp2D(prev.Dir);
-            double halfW = prev.WidthDrw * 0.5;
-
-            if (!prev.LeftLineId.IsNull && !prev.LeftLineId.IsErased && tr.GetObject(prev.LeftLineId, OpenMode.ForWrite) is AcadLine l)
-                l.EndPoint = t1 + prevPerp * halfW;
-            if (!prev.RightLineId.IsNull && !prev.RightLineId.IsErased && tr.GetObject(prev.RightLineId, OpenMode.ForWrite) is AcadLine r)
-                r.EndPoint = t1 - prevPerp * halfW;
-            if (!prev.CenterLineId.IsNull && !prev.CenterLineId.IsErased && tr.GetObject(prev.CenterLineId, OpenMode.ForWrite) is AcadLine c)
-                c.EndPoint = t1;
-            if (!prev.EndJointId.IsNull && !prev.EndJointId.IsErased && tr.GetObject(prev.EndJointId, OpenMode.ForWrite) is Entity j)
-                j.Erase();
-
-            if (!prev.InsulLeftId.IsNull && !prev.InsulLeftId.IsErased && tr.GetObject(prev.InsulLeftId, OpenMode.ForWrite) is AcadLine il)
-                il.EndPoint = t1 + prevPerp * prev.InsulOffsetDrw;
-            if (!prev.InsulRightId.IsNull && !prev.InsulRightId.IsErased && tr.GetObject(prev.InsulRightId, OpenMode.ForWrite) is AcadLine ir)
-                ir.EndPoint = t1 - prevPerp * prev.InsulOffsetDrw;
-
-            prev.EndPt = t1;
-        }
-
-        private static void RestoreTrimmedDuctSegment(Database db, PrevDuctSegRef prev, Point3d origEndPt)
-        {
-            using (Transaction tr = db.TransactionManager.StartTransaction())
-            {
-                Vector3d prevPerp = DuctGeometryBuilder.Perp2D(prev.Dir);
-                double halfW = prev.WidthDrw * 0.5;
-                if (!prev.LeftLineId.IsNull && !prev.LeftLineId.IsErased && tr.GetObject(prev.LeftLineId, OpenMode.ForWrite) is AcadLine l)
-                    l.EndPoint = origEndPt + prevPerp * halfW;
-                if (!prev.RightLineId.IsNull && !prev.RightLineId.IsErased && tr.GetObject(prev.RightLineId, OpenMode.ForWrite) is AcadLine r)
-                    r.EndPoint = origEndPt - prevPerp * halfW;
-                if (!prev.CenterLineId.IsNull && !prev.CenterLineId.IsErased && tr.GetObject(prev.CenterLineId, OpenMode.ForWrite) is AcadLine c)
-                    c.EndPoint = origEndPt;
-                if (!prev.InsulLeftId.IsNull && !prev.InsulLeftId.IsErased && tr.GetObject(prev.InsulLeftId, OpenMode.ForWrite) is AcadLine il)
-                    il.EndPoint = origEndPt + prevPerp * prev.InsulOffsetDrw;
-                if (!prev.InsulRightId.IsNull && !prev.InsulRightId.IsErased && tr.GetObject(prev.InsulRightId, OpenMode.ForWrite) is AcadLine ir)
-                    ir.EndPoint = origEndPt - prevPerp * prev.InsulOffsetDrw;
-                prev.EndPt = origEndPt;
-                tr.Commit();
-            }
-        }
-
-        private static void BuildCurvedDuctElbow(
-            List<Entity> ents, Vector3d dir1, Vector3d dir2, Point3d t1, Point3d t2,
-            double wDrw, double rc, string layer, short color,
-            double insulThickDrw, DuctInsulPos insulPos, out Arc centerArc)
-        {
-            double cross = (dir1.X * dir2.Y) - (dir1.Y * dir2.X);
-            Vector3d inward = cross > 0.0
-                ? new Vector3d(-dir1.Y, dir1.X, 0.0).GetNormal()
-                : new Vector3d(dir1.Y, -dir1.X, 0.0).GetNormal();
-
-            Point3d center = t1 + inward * rc;
-            double halfW = wDrw * 0.5;
-            double rIn = Math.Max(2.0, rc - halfW);
-            double rOut = rc + halfW;
-
-            Vector3d v1 = t1 - center;
-            Vector3d v2 = t2 - center;
-            double phi1 = NormalizeAngle(Math.Atan2(v1.Y, v1.X));
-            double phi2 = NormalizeAngle(Math.Atan2(v2.Y, v2.X));
-            double startAng = cross > 0.0 ? phi1 : phi2;
-            double endAng = cross > 0.0 ? phi2 : phi1;
-
-            // أقواس الكوع المقوسة الحقيقية (الداخلي والخارجي وخط المنتصف)
-            ents.Add(new Arc(center, Vector3d.ZAxis, rIn, startAng, endAng) { Layer = layer, ColorIndex = color });
-            ents.Add(new Arc(center, Vector3d.ZAxis, rOut, startAng, endAng) { Layer = layer, ColorIndex = color });
-            centerArc = new Arc(center, Vector3d.ZAxis, rc, startAng, endAng) { Layer = DuctGeometryBuilder.CenterLayer, ColorIndex = 8 };
-            ents.Add(centerArc);
-
-            // فلانشتا بداية ونهاية الكوع عند t1 و t2 بدقة تامة
-            Vector3d u1 = v1.GetNormal();
-            Vector3d u2 = v2.GetNormal();
-            ents.Add(new AcadLine(center + u1 * rIn, center + u1 * rOut) { Layer = layer, ColorIndex = color });
-            ents.Add(new AcadLine(center + u2 * rIn, center + u2 * rOut) { Layer = layer, ColorIndex = color });
-
-            // أقواس العزل حول الكوع عند تفعيل العزل
-            if (insulThickDrw > 0.5)
-            {
-                short insCol = insulPos == DuctInsulPos.Outside ? (short)30 : (short)6;
-                double rInsIn = insulPos == DuctInsulPos.Outside ? Math.Max(1.0, rIn - insulThickDrw) : rIn + insulThickDrw;
-                double rInsOut = insulPos == DuctInsulPos.Outside ? (rOut + insulThickDrw) : Math.Max(rInsIn + 1.0, rOut - insulThickDrw);
-                ents.Add(new Arc(center, Vector3d.ZAxis, rInsIn, startAng, endAng) { Layer = DuctExtraXDataHelper.InsulationLayer, ColorIndex = insCol });
-                ents.Add(new Arc(center, Vector3d.ZAxis, rInsOut, startAng, endAng) { Layer = DuctExtraXDataHelper.InsulationLayer, ColorIndex = insCol });
-            }
-        }
-
-        private static List<ObjectId> DrawMepFlowPipeStepWithElbow(
-            Database db, Point3d cornerPt, Point3d nextPt, Vector3d prevDir, bool hasPrev, PrevPipeSegRef prevPipe,
-            double dnMm, double odMm, double startBotZ, double endBotZ,
-            double startDispElev, double endDispElev, PipeElevRef eRef, bool isSloped,
-            MepSystemDef sys, MepFlowSettings cfg, double sc,
-            out PrevPipeSegRef newPrevPipe, out Point3d? restoredPipeEnd)
+        internal static List<ObjectId> DrawSmartDuctReducer(
+            Database db, Point3d startPt, Vector3d dir,
+            double oldW, double oldH, double newW, double newH, double oldZ, double newZ,
+            ReducerPlanAlign align, MepSystemDef sys, MepDuctShape shape, double sc, out Point3d endPt)
         {
             var ids = new List<ObjectId>();
-            restoredPipeEnd = null;
-            newPrevPipe = null;
-
-            Vector3d dir = (nextPt - cornerPt).GetNormal();
+            double redLenMm = Math.Max(300.0, Math.Max(Math.Abs(oldW - newW), Math.Abs(oldH - newH)) * 1.5);
+            double redLen = redLenMm * sc;
             Vector3d perp = DuctGeometryBuilder.Perp2D(dir);
-            double odDrw = odMm * sc;
-            double halfOd = odDrw * 0.5;
-            double segLenDrw = cornerPt.DistanceTo(nextPt);
+
+            double oldHalf = (oldW * 0.5) * sc;
+            double newHalf = (newW * 0.5) * sc;
+            double centerShift = 0.0;
+            if (align == ReducerPlanAlign.StraightLeft) centerShift = oldHalf - newHalf;
+            else if (align == ReducerPlanAlign.StraightRight) centerShift = -(oldHalf - newHalf);
+            endPt = startPt + dir * redLen + perp * centerShift;
+
+            var redDef = new SmartMepDef
+            {
+                Kind = "DUCT_REDUCER",
+                SystemName = sys.Name,
+                Prefix = sys.Prefix,
+                Shape = shape == MepDuctShape.Round ? "ROUND" : "RECT",
+                Material = MepFlowSettings.Current.DuctMaterial,
+                Spec = "REDUCER",
+                WidthMm = Math.Max(oldW, newW),
+                HeightMm = Math.Max(oldH, newH),
+                LengthDrw = redLen,
+                StartZBottomMm = oldZ,
+                EndZBottomMm = newZ,
+                ColorIndex = sys.ColorIndex,
+                LayerName = sys.LayerName,
+                ExtraData = string.Format(CultureInfo.InvariantCulture, "{0:0.##}:{1:0.##}:{2:0.##}:{3:0.##}:{4}", oldW, oldH, newW, newH, (int)align)
+            };
 
             using (Transaction tr = db.TransactionManager.StartTransaction())
             {
                 BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
-
-                // 1. كوع مواسير دائري حقيقي (Curved Pipe Elbow + Coupling Hubs) + قص دقيق للماسورة السابقة عند t1
-                Point3d segStart = cornerPt;
-                if (hasPrev && prevPipe != null && Math.Abs(prevPipe.OdDrw - odDrw) < 2.0 * sc)
-                {
-                    double dot = Math.Max(-1.0, Math.Min(1.0, prevDir.DotProduct(dir)));
-                    double turnAngle = Math.Acos(dot);
-                    if (turnAngle > (2.0 * Math.PI / 180.0) && turnAngle < (165.0 * Math.PI / 180.0))
-                    {
-                        double halfTan = Math.Tan(turnAngle * 0.5);
-                        double prevAvail = prevPipe.StartPt.DistanceTo(cornerPt);
-                        double maxTan = Math.Min(prevAvail, segLenDrw) - (5.0 * sc);
-
-                        double factor = cfg.PipeCategory == "Drainage" ? 2.0 : 1.5;
-                        double rc = Math.Max(odDrw * factor, 40.0 * sc);
-                        if (halfTan > 1e-5 && rc * halfTan > maxTan)
-                            rc = maxTan / halfTan;
-
-                        double minRc = Math.Max(odDrw * 0.72, 18.0 * sc);
-                        if (rc >= minRc && maxTan > 5.0 * sc)
-                        {
-                            double tanDist = rc * halfTan;
-                            Point3d t1 = cornerPt - prevDir * tanDist;
-                            Point3d t2 = cornerPt + dir * tanDist;
-
-                            restoredPipeEnd = prevPipe.EndPt;
-                            TrimPreviousPipeSegment(tr, prevPipe, t1);
-
-                            var elbEnts = new List<Entity>();
-                            BuildCurvedPipeElbow(elbEnts, prevDir, dir, t1, t2, odDrw, rc, sys.LayerName, sys.ColorIndex, cfg.PipeDoubleLine, sc, out Arc pipeElbArc);
-                            foreach (var e in elbEnts)
-                            {
-                                space.AppendEntity(e);
-                                tr.AddNewlyCreatedDBObject(e, true);
-                                ids.Add(e.ObjectId);
-                            }
-                            if (pipeElbArc != null)
-                            {
-                                MepFlowXDataHelper.AttachBimData(
-                                    tr, db, pipeElbArc, "PIPE_ELBOW", sys.Name, "PIPE", cfg.PipeMaterialName, $"DN{dnMm:0} {cfg.PipeSchedule}",
-                                    odMm, odMm, startBotZ, startBotZ, 0.0, "NONE", isSloped ? cfg.DrainageSlopePct : 0.0, sys.ColorIndex);
-                            }
-
-                            segStart = t2;
-                        }
-                    }
-                }
-
-                // 2. رسم الماسورة المستقيمة من segStart (بعد الكوع t2) إلى nextPt بدون أي تداخل عند الكوع
-                var cLine = new AcadLine(segStart, nextPt)
-                {
-                    Layer = cfg.PipeDoubleLine ? PipeCatalog.PipeCenterLayer : sys.LayerName,
-                    ColorIndex = cfg.PipeDoubleLine ? (short)8 : sys.ColorIndex
-                };
-                space.AppendEntity(cLine); tr.AddNewlyCreatedDBObject(cLine, true);
-                ids.Add(cLine.ObjectId);
-
-                AcadLine lLine = null, rLine = null;
-                if (cfg.PipeDoubleLine)
-                {
-                    lLine = new AcadLine(segStart + perp * halfOd, nextPt + perp * halfOd) { Layer = sys.LayerName, ColorIndex = sys.ColorIndex };
-                    rLine = new AcadLine(segStart - perp * halfOd, nextPt - perp * halfOd) { Layer = sys.LayerName, ColorIndex = sys.ColorIndex };
-                    space.AppendEntity(lLine); tr.AddNewlyCreatedDBObject(lLine, true); ids.Add(lLine.ObjectId);
-                    space.AppendEntity(rLine); tr.AddNewlyCreatedDBObject(rLine, true); ids.Add(rLine.ObjectId);
-                }
-
-                PipeXDataHelper.AttachPipeData(
-                    tr, db, cLine, lLine, rLine, cfg.ResolvePipeMaterialEnum(), sys.Prefix,
-                    dnMm, odMm, startBotZ + odMm * 0.5, isSloped ? cfg.DrainageSlopePct : 0.0, cfg.PipeDoubleLine, dir);
-
-                MepFlowXDataHelper.AttachBimData(
-                    tr, db, cLine, "PIPE", sys.Name, "PIPE", cfg.PipeMaterialName, $"DN{dnMm:0} {cfg.PipeSchedule}",
-                    odMm, odMm, startBotZ, endBotZ, 0.0, "NONE", isSloped ? cfg.DrainageSlopePct : 0.0, sys.ColorIndex);
-
-                if (cfg.ShowPipeTag && segStart.DistanceTo(nextPt) >= 350.0 * sc)
-                {
-                    string txt = cfg.FormatPipeTag(dnMm, startDispElev, eRef);
-                    var mt = CreateAlignedTag(segStart, nextPt, halfOd + 110.0 * sc, 85.0 * sc, txt, PipeCatalog.PipeTagLayer, sys.ColorIndex);
-                    space.AppendEntity(mt); tr.AddNewlyCreatedDBObject(mt, true);
-                    ids.Add(mt.ObjectId);
-                }
-
-                if (isSloped)
-                {
-                    var ilIds = StampInvertLevelLabels(tr, space, segStart, nextPt, startDispElev, endDispElev, cfg.DrainageSlopePct, cfg.InvertLabelStepM, odDrw, sc, sys.ColorIndex);
-                    ids.AddRange(ilIds);
-                }
-
-                newPrevPipe = new PrevPipeSegRef
-                {
-                    StartPt = segStart,
-                    EndPt = nextPt,
-                    Dir = dir,
-                    OdDrw = odDrw,
-                    CenterLineId = cLine.ObjectId,
-                    LeftLineId = lLine != null ? lLine.ObjectId : ObjectId.Null,
-                    RightLineId = rLine != null ? rLine.ObjectId : ObjectId.Null,
-                    IsDoubleLine = cfg.PipeDoubleLine
-                };
-
+                var br = SmartMepBlockFactory.CreateSmartBlock(tr, db, space, redDef, startPt, Math.Atan2(dir.Y, dir.X), sc);
+                ids.Add(br.ObjectId);
                 tr.Commit();
             }
-
             return ids;
         }
 
-        private static void TrimPreviousPipeSegment(Transaction tr, PrevPipeSegRef prev, Point3d t1)
-        {
-            Vector3d prevPerp = DuctGeometryBuilder.Perp2D(prev.Dir);
-            double halfOd = prev.OdDrw * 0.5;
-            if (!prev.CenterLineId.IsNull && !prev.CenterLineId.IsErased && tr.GetObject(prev.CenterLineId, OpenMode.ForWrite) is AcadLine c)
-                c.EndPoint = t1;
-            if (prev.IsDoubleLine)
-            {
-                if (!prev.LeftLineId.IsNull && !prev.LeftLineId.IsErased && tr.GetObject(prev.LeftLineId, OpenMode.ForWrite) is AcadLine l)
-                    l.EndPoint = t1 + prevPerp * halfOd;
-                if (!prev.RightLineId.IsNull && !prev.RightLineId.IsErased && tr.GetObject(prev.RightLineId, OpenMode.ForWrite) is AcadLine r)
-                    r.EndPoint = t1 - prevPerp * halfOd;
-            }
-            prev.EndPt = t1;
-        }
-
-        private static void RestoreTrimmedPipeSegment(Database db, PrevPipeSegRef prev, Point3d origEndPt)
-        {
-            using (Transaction tr = db.TransactionManager.StartTransaction())
-            {
-                Vector3d prevPerp = DuctGeometryBuilder.Perp2D(prev.Dir);
-                double halfOd = prev.OdDrw * 0.5;
-                if (!prev.CenterLineId.IsNull && !prev.CenterLineId.IsErased && tr.GetObject(prev.CenterLineId, OpenMode.ForWrite) is AcadLine c)
-                    c.EndPoint = origEndPt;
-                if (prev.IsDoubleLine)
-                {
-                    if (!prev.LeftLineId.IsNull && !prev.LeftLineId.IsErased && tr.GetObject(prev.LeftLineId, OpenMode.ForWrite) is AcadLine l)
-                        l.EndPoint = origEndPt + prevPerp * halfOd;
-                    if (!prev.RightLineId.IsNull && !prev.RightLineId.IsErased && tr.GetObject(prev.RightLineId, OpenMode.ForWrite) is AcadLine r)
-                        r.EndPoint = origEndPt - prevPerp * halfOd;
-                }
-                prev.EndPt = origEndPt;
-                tr.Commit();
-            }
-        }
-
-        private static void BuildCurvedPipeElbow(
-            List<Entity> ents, Vector3d dir1, Vector3d dir2, Point3d t1, Point3d t2,
-            double odDrw, double rc, string layer, short color, bool isDoubleLine, double sc, out Arc centerArc)
-        {
-            double cross = (dir1.X * dir2.Y) - (dir1.Y * dir2.X);
-            Vector3d inward = cross > 0.0
-                ? new Vector3d(-dir1.Y, dir1.X, 0.0).GetNormal()
-                : new Vector3d(dir1.Y, -dir1.X, 0.0).GetNormal();
-
-            Point3d center = t1 + inward * rc;
-            Vector3d v1 = t1 - center;
-            Vector3d v2 = t2 - center;
-            double phi1 = NormalizeAngle(Math.Atan2(v1.Y, v1.X));
-            double phi2 = NormalizeAngle(Math.Atan2(v2.Y, v2.X));
-            double startAng = cross > 0.0 ? phi1 : phi2;
-            double endAng = cross > 0.0 ? phi2 : phi1;
-
-            if (isDoubleLine)
-            {
-                double rIn = Math.Max(2.0 * sc, rc - odDrw * 0.5);
-                double rOut = rc + odDrw * 0.5;
-                ents.Add(new Arc(center, Vector3d.ZAxis, rIn, startAng, endAng) { Layer = layer, ColorIndex = color });
-                ents.Add(new Arc(center, Vector3d.ZAxis, rOut, startAng, endAng) { Layer = layer, ColorIndex = color });
-                centerArc = new Arc(center, Vector3d.ZAxis, rc, startAng, endAng) { Layer = PipeCatalog.PipeCenterLayer, ColorIndex = 8 };
-                ents.Add(centerArc);
-            }
-            else
-            {
-                centerArc = new Arc(center, Vector3d.ZAxis, rc, startAng, endAng) { Layer = layer, ColorIndex = color };
-                ents.Add(centerArc);
-            }
-
-            // وصلتا الكوبلنج / الكوع النظيفتان عند t1 و t2
-            AddScaledPipeHub(ents, t1, dir1, odDrw, layer, color, isDoubleLine, sc);
-            AddScaledPipeHub(ents, t2, dir2, odDrw, layer, color, isDoubleLine, sc);
-        }
-
-        private static void AddScaledPipeHub(
-            List<Entity> ents, Point3d pt, Vector3d dir, double odDrw, string layer, short color, bool isDoubleLine, double sc)
-        {
-            Vector3d perp = DuctGeometryBuilder.Perp2D(dir);
-            double halfSpan = isDoubleLine ? (odDrw * 0.58) : Math.Max(odDrw * 0.42, 18.0 * sc);
-            ents.Add(new AcadLine(pt + perp * halfSpan, pt - perp * halfSpan) { Layer = layer, ColorIndex = color });
-        }
-
-        private static List<ObjectId> DrawScaledPipeReducer(
+        private static List<ObjectId> DrawSmartPipeReducer(
             Database db, Point3d startPt, Vector3d dir, double oldOdMm, double newOdMm, double botZMm,
             MepSystemDef sys, bool isDoubleLine, double sc, out Point3d endPt)
         {
             var ids = new List<ObjectId>();
-            double od1 = oldOdMm * sc;
-            double od2 = newOdMm * sc;
-            double redLen = Math.Max(Math.Max(od1, od2) * 1.6, 120.0 * sc);
+            double redLen = Math.Max(Math.Max(oldOdMm, newOdMm) * 1.6 * sc, 120.0 * sc);
             endPt = startPt + dir * redLen;
-            Vector3d perp = DuctGeometryBuilder.Perp2D(dir);
+
+            var redDef = new SmartMepDef
+            {
+                Kind = "PIPE_REDUCER",
+                SystemName = sys.Name,
+                Prefix = sys.Prefix,
+                Shape = "PIPE",
+                Material = MepFlowSettings.Current.PipeMaterialName,
+                Spec = "REDUCER",
+                WidthMm = Math.Max(oldOdMm, newOdMm),
+                HeightMm = Math.Max(oldOdMm, newOdMm),
+                LengthDrw = redLen,
+                StartZBottomMm = botZMm,
+                EndZBottomMm = botZMm,
+                ColorIndex = sys.ColorIndex,
+                LayerName = sys.LayerName,
+                PipeDoubleLine = isDoubleLine,
+                ExtraData = string.Format(CultureInfo.InvariantCulture, "{0:0.##}:{1:0.##}", oldOdMm, newOdMm)
+            };
 
             using (Transaction tr = db.TransactionManager.StartTransaction())
             {
                 BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
-                var ents = new List<Entity>();
-                var cLine = new AcadLine(startPt, endPt)
-                {
-                    Layer = isDoubleLine ? PipeCatalog.PipeCenterLayer : sys.LayerName,
-                    ColorIndex = isDoubleLine ? (short)8 : sys.ColorIndex
-                };
-                ents.Add(cLine);
-
-                if (isDoubleLine)
-                {
-                    ents.Add(new AcadLine(startPt + perp * (od1 * 0.5), endPt + perp * (od2 * 0.5)) { Layer = sys.LayerName, ColorIndex = sys.ColorIndex });
-                    ents.Add(new AcadLine(startPt - perp * (od1 * 0.5), endPt - perp * (od2 * 0.5)) { Layer = sys.LayerName, ColorIndex = sys.ColorIndex });
-                }
-                else
-                {
-                    double hh = Math.Max(Math.Max(od1, od2) * 0.45, 22.0 * sc);
-                    ents.Add(new AcadLine(startPt + perp * hh, endPt) { Layer = sys.LayerName, ColorIndex = sys.ColorIndex });
-                    ents.Add(new AcadLine(startPt - perp * hh, endPt) { Layer = sys.LayerName, ColorIndex = sys.ColorIndex });
-                }
-
-                AddScaledPipeHub(ents, startPt, dir, od1, sys.LayerName, sys.ColorIndex, isDoubleLine, sc);
-                AddScaledPipeHub(ents, endPt, dir, od2, sys.LayerName, sys.ColorIndex, isDoubleLine, sc);
-
-                foreach (var e in ents)
-                {
-                    space.AppendEntity(e);
-                    tr.AddNewlyCreatedDBObject(e, true);
-                    ids.Add(e.ObjectId);
-                }
-
-                double maxOd = Math.Max(oldOdMm, newOdMm);
-                string rSpec = string.Format(CultureInfo.InvariantCulture, "REDUCER:{0:0.##}:{1:0.##}", oldOdMm, newOdMm);
-                MepFlowXDataHelper.AttachBimData(
-                    tr, db, cLine, "PIPE_REDUCER", sys.Name, "PIPE", MepFlowSettings.Current.PipeMaterialName, rSpec,
-                    maxOd, maxOd, botZMm, botZMm, 0.0, "NONE", 0.0, sys.ColorIndex);
+                var br = SmartMepBlockFactory.CreateSmartBlock(tr, db, space, redDef, startPt, Math.Atan2(dir.Y, dir.X), sc);
+                ids.Add(br.ObjectId);
                 tr.Commit();
             }
             return ids;
         }
 
-        private static void DrawPipeEndCap(Database db, Point3d pt, Vector3d dir, double odDrw, MepSystemDef sys, bool isDoubleLine, double sc)
+        private static List<ObjectId> DrawSmartRiser(
+            Database db, Point3d pt, Vector3d dir, double wMm, double hMm, double zFrom, double zTo,
+            bool up, bool isPipe, MepSystemDef sys, double sc)
         {
+            var ids = new List<ObjectId>();
+            var rDef = new SmartMepDef
+            {
+                Kind = "RISER",
+                SystemName = sys.Name,
+                Prefix = sys.Prefix,
+                Shape = isPipe ? "PIPE" : "RECT",
+                Material = isPipe ? MepFlowSettings.Current.PipeMaterialName : MepFlowSettings.Current.DuctMaterial,
+                Spec = up ? "UP" : "DN",
+                WidthMm = wMm,
+                HeightMm = Math.Max(100.0, Math.Abs(zTo - zFrom) + (isPipe ? 0.0 : hMm)),
+                LengthDrw = 0.0,
+                StartZBottomMm = Math.Min(zFrom, zTo),
+                EndZBottomMm = Math.Max(zFrom, zTo),
+                ColorIndex = sys.ColorIndex,
+                LayerName = sys.LayerName
+            };
             using (Transaction tr = db.TransactionManager.StartTransaction())
             {
                 BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
-                var ents = new List<Entity>();
-                AddScaledPipeHub(ents, pt, dir, odDrw, sys.LayerName, sys.ColorIndex, isDoubleLine, sc);
-                AddScaledPipeHub(ents, pt + dir * (18.0 * sc), dir, odDrw * 0.85, sys.LayerName, sys.ColorIndex, isDoubleLine, sc);
-                foreach (var e in ents) { space.AppendEntity(e); tr.AddNewlyCreatedDBObject(e, true); }
+                var br = SmartMepBlockFactory.CreateSmartBlock(tr, db, space, rDef, pt, Math.Atan2(dir.Y, dir.X), sc);
+                ids.Add(br.ObjectId);
+                tr.Commit();
+            }
+            return ids;
+        }
+
+        private static void RestoreTrimmedSmartBlock(Database db, PrevSmartSegRef prev, double origLenDrw, bool origEndFlange, double sc)
+        {
+            if (prev == null || prev.BlockRefId.IsNull || prev.BlockRefId.IsErased) return;
+            using (Transaction tr = db.TransactionManager.StartTransaction())
+            {
+                if (tr.GetObject(prev.BlockRefId, OpenMode.ForWrite) is BlockReference br)
+                {
+                    prev.Def.LengthDrw = origLenDrw;
+                    prev.Def.HasEndFlange = origEndFlange;
+                    SmartMepBlockFactory.RebuildSmartBlock(tr, db, br, prev.Def, prev.StartPt, Math.Atan2(prev.Dir.Y, prev.Dir.X), sc);
+                    prev.EndPt = prev.StartPt + prev.Dir * origLenDrw;
+                }
+                tr.Commit();
+            }
+        }
+
+        private static void DrawDuctEndCap(Database db, Point3d pt, Vector3d dir, double wMm, MepSystemDef sys, double sc)
+        {
+            double hw = (wMm * 0.5) * sc;
+            double capDepth = 45.0 * sc;
+            Vector3d perp = DuctGeometryBuilder.Perp2D(dir);
+            using (Transaction tr = db.TransactionManager.StartTransaction())
+            {
+                BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
+                var pl = new DbPolyline(4);
+                Point3d a = pt + perp * hw, b = pt - perp * hw;
+                Point3d c = b + dir * capDepth, d = a + dir * capDepth;
+                pl.AddVertexAt(0, new Point2d(a.X, a.Y), 0, 12.0 * sc, 12.0 * sc);
+                pl.AddVertexAt(1, new Point2d(b.X, b.Y), 0, 12.0 * sc, 12.0 * sc);
+                pl.AddVertexAt(2, new Point2d(c.X, c.Y), 0, 12.0 * sc, 12.0 * sc);
+                pl.AddVertexAt(3, new Point2d(d.X, d.Y), 0, 12.0 * sc, 12.0 * sc);
+                pl.Closed = true; pl.Layer = sys.LayerName; pl.ColorIndex = sys.ColorIndex;
+                space.AppendEntity(pl); tr.AddNewlyCreatedDBObject(pl, true);
+                tr.Commit();
+            }
+        }
+
+        private static void DrawPipeEndCap(Database db, Point3d pt, Vector3d dir, double odDrw, MepSystemDef sys, bool isDoubleLine, double sc)
+        {
+            Vector3d perp = DuctGeometryBuilder.Perp2D(dir);
+            double hs = isDoubleLine ? (odDrw * 0.58) : Math.Max(odDrw * 0.42, 18.0 * sc);
+            using (Transaction tr = db.TransactionManager.StartTransaction())
+            {
+                BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
+                var l1 = new AcadLine(pt + perp * hs, pt - perp * hs) { Layer = sys.LayerName, ColorIndex = sys.ColorIndex };
+                var l2 = new AcadLine(pt + dir * (18.0 * sc) + perp * (hs * 0.85), pt + dir * (18.0 * sc) - perp * (hs * 0.85)) { Layer = sys.LayerName, ColorIndex = sys.ColorIndex };
+                space.AppendEntity(l1); tr.AddNewlyCreatedDBObject(l1, true);
+                space.AppendEntity(l2); tr.AddNewlyCreatedDBObject(l2, true);
                 tr.Commit();
             }
         }
@@ -1623,6 +1455,7 @@ namespace HvacDuctPlugin
             takeoffPt = Point3d.Origin;
             mainBopMm = MepFlowSettings.Current.ComputeDuctBottomZMm();
             var peo = new PromptEntityOptions("\nPick main duct to take off from: ");
+            peo.AddAllowedClass(typeof(BlockReference), true);
             peo.AddAllowedClass(typeof(AcadLine), true);
             PromptEntityResult per = ed.GetEntity(peo);
             if (per.Status != PromptStatus.OK) return false;
@@ -1648,6 +1481,7 @@ namespace HvacDuctPlugin
             takeoffPt = Point3d.Origin;
             mainElevMm = MepFlowSettings.Current.PipeElevationMm;
             var peo = new PromptEntityOptions("\nPick main pipe to branch / take off from: ");
+            peo.AddAllowedClass(typeof(BlockReference), true);
             peo.AddAllowedClass(typeof(AcadLine), true);
             peo.AddAllowedClass(typeof(DbPolyline), true);
             PromptEntityResult per = ed.GetEntity(peo);
@@ -1669,255 +1503,11 @@ namespace HvacDuctPlugin
             return true;
         }
 
-        internal static List<ObjectId> DrawVisualReducerFitting(
-            Database db, Point3d startPt, Vector3d dir,
-            double oldW, double oldH, double newW, double newH, double oldZ, double newZ,
-            ReducerPlanAlign align, MepSystemDef sys, double sc, out Point3d endPt)
-        {
-            var ids = new List<ObjectId>();
-            double redLenMm = Math.Max(300.0, Math.Max(Math.Abs(oldW - newW), Math.Abs(oldH - newH)) * 1.5);
-            double redLen = redLenMm * sc;
-            Vector3d perp = DuctGeometryBuilder.Perp2D(dir);
-
-            double oldHalf = (oldW * 0.5) * sc;
-            double newHalf = (newW * 0.5) * sc;
-
-            double centerShift = 0.0;
-            if (align == ReducerPlanAlign.StraightLeft) centerShift = oldHalf - newHalf;
-            else if (align == ReducerPlanAlign.StraightRight) centerShift = -(oldHalf - newHalf);
-
-            Point3d pStartL = startPt + perp * oldHalf;
-            Point3d pStartR = startPt - perp * oldHalf;
-            endPt = startPt + dir * redLen + perp * centerShift;
-            Point3d pEndL = endPt + perp * newHalf;
-            Point3d pEndR = endPt - perp * newHalf;
-
-            using (Transaction tr = db.TransactionManager.StartTransaction())
-            {
-                BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
-                Entity[] ents =
-                {
-                    new AcadLine(pStartL, pEndL) { Layer = sys.LayerName, ColorIndex = sys.ColorIndex },
-                    new AcadLine(pStartR, pEndR) { Layer = sys.LayerName, ColorIndex = sys.ColorIndex },
-                    new AcadLine(pStartL, pStartR) { Layer = sys.LayerName, ColorIndex = sys.ColorIndex },
-                    new AcadLine(pEndL, pEndR) { Layer = sys.LayerName, ColorIndex = sys.ColorIndex },
-                    new AcadLine(startPt, endPt) { Layer = DuctGeometryBuilder.CenterLayer, ColorIndex = 8 }
-                };
-                foreach (var e in ents)
-                {
-                    space.AppendEntity(e);
-                    tr.AddNewlyCreatedDBObject(e, true);
-                    ids.Add(e.ObjectId);
-                }
-
-                string dShape = MepFlowSettings.Current.DuctShape == MepDuctShape.Round ? "ROUND" : "RECT";
-                string dSpec = string.Format(CultureInfo.InvariantCulture, "REDUCER:{0:0.##}:{1:0.##}:{2:0.##}:{3:0.##}:{4}", oldW, oldH, newW, newH, (int)align);
-                MepFlowXDataHelper.AttachBimData(
-                    tr, db, ents[4], "DUCT_REDUCER", sys.Name, dShape, MepFlowSettings.Current.DuctMaterial, dSpec,
-                    Math.Max(oldW, newW), Math.Max(oldH, newH), oldZ, newZ, 0.0, "NONE", 0.0, sys.ColorIndex);
-                tr.Commit();
-            }
-            return ids;
-        }
-
-        private static List<ObjectId> DrawDuctRiserSymbol(
-            Database db, Point3d pt, Vector3d dir, double wMm, double hMm, double zFrom, double zTo,
-            bool up, MepSystemDef sys, double sc)
-        {
-            var ids = new List<ObjectId>();
-            double hw = (wMm * 0.5) * sc;
-            double hh = (hMm * 0.5) * sc;
-            Vector3d perp = DuctGeometryBuilder.Perp2D(dir);
-
-            Point3d c1 = pt - dir * hh + perp * hw;
-            Point3d c2 = pt + dir * hh + perp * hw;
-            Point3d c3 = pt + dir * hh - perp * hw;
-            Point3d c4 = pt - dir * hh - perp * hw;
-
-            using (Transaction tr = db.TransactionManager.StartTransaction())
-            {
-                BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
-                var box = new DbPolyline(4);
-                box.AddVertexAt(0, new Point2d(c1.X, c1.Y), 0, 0, 0);
-                box.AddVertexAt(1, new Point2d(c2.X, c2.Y), 0, 0, 0);
-                box.AddVertexAt(2, new Point2d(c3.X, c3.Y), 0, 0, 0);
-                box.AddVertexAt(3, new Point2d(c4.X, c4.Y), 0, 0, 0);
-                box.Closed = true; box.Layer = sys.LayerName; box.ColorIndex = sys.ColorIndex;
-
-                var d1 = new AcadLine(c1, c3) { Layer = sys.LayerName, ColorIndex = sys.ColorIndex };
-                var d2 = new AcadLine(c2, c4) { Layer = sys.LayerName, ColorIndex = sys.ColorIndex };
-                var lbl = new MText
-                {
-                    Layer = DuctGeometryBuilder.TagLayer,
-                    Location = pt + perp * (hw + 140.0 * sc),
-                    TextHeight = 85.0 * sc,
-                    Attachment = AttachmentPoint.MiddleLeft,
-                    ColorIndex = 2,
-                    Contents = $"{(up ? "UP" : "DN")} TO BOD {(zTo >= 0 ? "+" : "")}{zTo:0}"
-                };
-
-                foreach (Entity e in new Entity[] { box, d1, d2, lbl })
-                {
-                    space.AppendEntity(e); tr.AddNewlyCreatedDBObject(e, true);
-                    ids.Add(e.ObjectId);
-                }
-
-                MepFlowXDataHelper.AttachBimData(
-                    tr, db, box, "RISER", sys.Name, "RECT", MepFlowSettings.Current.DuctMaterial, up ? "UP" : "DN",
-                    wMm, Math.Max(100.0, Math.Abs(zTo - zFrom) + hMm),
-                    Math.Min(zFrom, zTo), Math.Max(zFrom, zTo), 0.0, "NONE", 0.0, sys.ColorIndex);
-                tr.Commit();
-            }
-            return ids;
-        }
-
-        private static void DrawDuctEndCap(Database db, Point3d pt, Vector3d dir, double wMm, MepSystemDef sys, double sc)
-        {
-            double hw = (wMm * 0.5) * sc;
-            double capDepth = 45.0 * sc;
-            Vector3d perp = DuctGeometryBuilder.Perp2D(dir);
-            using (Transaction tr = db.TransactionManager.StartTransaction())
-            {
-                BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
-                var pl = new DbPolyline(4);
-                Point3d a = pt + perp * hw, b = pt - perp * hw;
-                Point3d c = b + dir * capDepth, d = a + dir * capDepth;
-                pl.AddVertexAt(0, new Point2d(a.X, a.Y), 0, 12.0 * sc, 12.0 * sc);
-                pl.AddVertexAt(1, new Point2d(b.X, b.Y), 0, 12.0 * sc, 12.0 * sc);
-                pl.AddVertexAt(2, new Point2d(c.X, c.Y), 0, 12.0 * sc, 12.0 * sc);
-                pl.AddVertexAt(3, new Point2d(d.X, d.Y), 0, 12.0 * sc, 12.0 * sc);
-                pl.Closed = true; pl.Layer = sys.LayerName; pl.ColorIndex = sys.ColorIndex;
-                space.AppendEntity(pl); tr.AddNewlyCreatedDBObject(pl, true);
-                tr.Commit();
-            }
-        }
-
-        private static List<ObjectId> DrawDuctInsulationOverlay(
-            Transaction tr, BlockTableRecord space, Point3d a, Point3d b, Vector3d dir,
-            double wDrw, double thDrw, DuctInsulPos pos,
-            out ObjectId leftId, out ObjectId rightId, out double offDrw)
-        {
-            var ids = new List<ObjectId>();
-            Vector3d perp = DuctGeometryBuilder.Perp2D(dir);
-            double halfW = wDrw * 0.5;
-            offDrw = pos == DuctInsulPos.Outside ? (halfW + thDrw) : Math.Max(halfW * 0.35, halfW - thDrw);
-            short col = pos == DuctInsulPos.Outside ? (short)30 : (short)6;
-
-            var l1 = new AcadLine(a + perp * offDrw, b + perp * offDrw) { Layer = DuctExtraXDataHelper.InsulationLayer, ColorIndex = col };
-            var l2 = new AcadLine(a - perp * offDrw, b - perp * offDrw) { Layer = DuctExtraXDataHelper.InsulationLayer, ColorIndex = col };
-            space.AppendEntity(l1); tr.AddNewlyCreatedDBObject(l1, true); ids.Add(l1.ObjectId);
-            space.AppendEntity(l2); tr.AddNewlyCreatedDBObject(l2, true); ids.Add(l2.ObjectId);
-            leftId = l1.ObjectId;
-            rightId = l2.ObjectId;
-
-            double len = a.DistanceTo(b);
-            double step = Math.Max(thDrw * 3.5, 180.0 * MepFlowSettings.Current.MmToDrawing);
-            for (double d = step * 0.5; d < len - step * 0.3; d += step)
-            {
-                Point3d p = a + dir * d;
-                var tk1 = new AcadLine(p + perp * halfW, p + perp * offDrw + dir * (thDrw * 0.7)) { Layer = DuctExtraXDataHelper.InsulationLayer, ColorIndex = col };
-                var tk2 = new AcadLine(p - perp * halfW, p - perp * offDrw + dir * (thDrw * 0.7)) { Layer = DuctExtraXDataHelper.InsulationLayer, ColorIndex = col };
-                space.AppendEntity(tk1); tr.AddNewlyCreatedDBObject(tk1, true); ids.Add(tk1.ObjectId);
-                space.AppendEntity(tk2); tr.AddNewlyCreatedDBObject(tk2, true); ids.Add(tk2.ObjectId);
-            }
-            return ids;
-        }
-
-        private static List<ObjectId> StampInvertLevelLabels(
-            Transaction tr, BlockTableRecord space, Point3d a, Point3d b,
-            double startIlMm, double endIlMm, double slopePct, double stepM, double odDrw, double sc, short col)
-        {
-            var ids = new List<ObjectId>();
-            double lenDrw = a.DistanceTo(b);
-            double lenM = (lenDrw * MepFlowSettings.Current.DrawingToMm) / 1000.0;
-            if (lenM < 0.25) return ids;
-
-            Vector3d dir = (b - a).GetNormal();
-            Vector3d perp = DuctGeometryBuilder.Perp2D(dir);
-            double effStepM = Math.Max(1.0, stepM);
-            int stations = Math.Max(1, (int)Math.Floor(lenM / effStepM));
-
-            for (int i = 0; i <= stations; i++)
-            {
-                double t = stations == 0 ? 0.5 : (double)i / stations;
-                if (i == 0 && stations >= 2) t = 0.08;
-                if (i == stations && stations >= 2) t = 0.92;
-                Point3d pt = a + dir * (lenDrw * t);
-                double ilMm = startIlMm + (endIlMm - startIlMm) * t;
-
-                var mt = new MText
-                {
-                    Layer = PipeCatalog.PipeTagLayer,
-                    Location = pt - perp * (odDrw * 0.5 + 125.0 * sc),
-                    TextHeight = 76.0 * sc,
-                    Attachment = AttachmentPoint.TopCenter,
-                    ColorIndex = 2,
-                    Contents = $"IL={ilMm / 1000.0:0.00}m ({slopePct:0.#}%)"
-                };
-                space.AppendEntity(mt); tr.AddNewlyCreatedDBObject(mt, true);
-                ids.Add(mt.ObjectId);
-            }
-            return ids;
-        }
-
-        private static List<ObjectId> DrawPipeRiserNode(
-            Database db, Point3d pt, double odMm, double zFrom, double zTo, bool up, MepSystemDef sys, double sc)
-        {
-            var ids = new List<ObjectId>();
-            double r = Math.Max(45.0, odMm * 0.5) * sc;
-            using (Transaction tr = db.TransactionManager.StartTransaction())
-            {
-                BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
-                var cir = new Circle(pt, Vector3d.ZAxis, r) { Layer = sys.LayerName, ColorIndex = sys.ColorIndex };
-                var lbl = new MText
-                {
-                    Layer = PipeCatalog.PipeTagLayer,
-                    Location = pt + new Vector3d(r + 80.0 * sc, 0, 0),
-                    TextHeight = 78.0 * sc,
-                    Attachment = AttachmentPoint.MiddleLeft,
-                    ColorIndex = 2,
-                    Contents = $"{(up ? "RISER UP" : "DROP DN")} {(zTo >= 0 ? "+" : "")}{zTo:0}"
-                };
-                space.AppendEntity(cir); tr.AddNewlyCreatedDBObject(cir, true); ids.Add(cir.ObjectId);
-                space.AppendEntity(lbl); tr.AddNewlyCreatedDBObject(lbl, true); ids.Add(lbl.ObjectId);
-
-                MepFlowXDataHelper.AttachBimData(
-                    tr, db, cir, "RISER", sys.Name, "PIPE", MepFlowSettings.Current.PipeMaterialName, up ? "UP" : "DN",
-                    odMm, Math.Max(80.0, Math.Abs(zTo - zFrom)),
-                    Math.Min(zFrom, zTo), Math.Max(zFrom, zTo), 0.0, "NONE", 0.0, sys.ColorIndex);
-                tr.Commit();
-            }
-            return ids;
-        }
-
         private static double ToPipeBottomZ(double elevMm, PipeElevRef eRef, double odMm)
         {
             if (eRef == PipeElevRef.BOP || eRef == PipeElevRef.IL) return elevMm;
             if (eRef == PipeElevRef.TOP) return elevMm - odMm;
             return elevMm - odMm * 0.5;
-        }
-
-        private static MText CreateAlignedTag(Point3d a, Point3d b, double offset, double textH, string text, string layer, short col)
-        {
-            Vector3d dir = (b - a).GetNormal();
-            Vector3d perp = DuctGeometryBuilder.Perp2D(dir);
-            Point3d mid = a + (b - a) * 0.5;
-            double ang = Math.Atan2(dir.Y, dir.X);
-            if (ang > Math.PI * 0.5 || ang <= -Math.PI * 0.5)
-            {
-                ang += Math.PI;
-                perp = -perp;
-            }
-            return new MText
-            {
-                Layer = layer,
-                Location = mid + perp * offset,
-                Rotation = ang,
-                TextHeight = textH,
-                Attachment = AttachmentPoint.BottomCenter,
-                ColorIndex = col,
-                Contents = text
-            };
         }
 
         private static Point3d ProjectPointOnSeg(Point3d p, Point3d a, Point3d b)
