@@ -143,6 +143,13 @@ namespace HvacDuctPlugin
             ? "Auto Door Blocks & Arcs"
             : string.Join(", ", DoorLayers.OrderBy(x => x));
 
+        public event Action LayerFiltersChanged;
+
+        public void NotifyLayerFiltersChanged()
+        {
+            try { LayerFiltersChanged?.Invoke(); } catch { }
+        }
+
         public string FormatNextRoomNumber(int seqIndexZeroBased)
         {
             int num = Math.Max(1, StartNumber + seqIndexZeroBased);

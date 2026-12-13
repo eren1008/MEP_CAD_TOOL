@@ -1458,6 +1458,7 @@ namespace HvacDuctPlugin
                     if (per.StringResult == "Clear")
                     {
                         settings.WallLayers.Clear();
+                        settings.NotifyLayerFiltersChanged();
                         ed.WriteMessage("\n[Pick Wall Layers] Reset to Auto Architectural Wall detection.");
                         return;
                     }
@@ -1482,6 +1483,7 @@ namespace HvacDuctPlugin
             {
                 settings.WallLayers.Clear();
                 foreach (var l in picked) settings.WallLayers.Add(l);
+                settings.NotifyLayerFiltersChanged();
                 ed.WriteMessage($"\n[Pick Wall Layers] Locked Wall Layers ({settings.WallLayers.Count}): {settings.WallLayersSummary}");
             }
         }
@@ -1513,6 +1515,7 @@ namespace HvacDuctPlugin
                     if (per.StringResult == "Clear")
                     {
                         settings.DoorLayers.Clear();
+                        settings.NotifyLayerFiltersChanged();
                         ed.WriteMessage("\n[Pick Door Layers] Reset to Auto Door detection.");
                         return;
                     }
@@ -1537,6 +1540,7 @@ namespace HvacDuctPlugin
             {
                 settings.DoorLayers.Clear();
                 foreach (var l in picked) settings.DoorLayers.Add(l);
+                settings.NotifyLayerFiltersChanged();
                 ed.WriteMessage($"\n[Pick Door Layers] Locked Door Layers ({settings.DoorLayers.Count}): {settings.DoorLayersSummary}");
             }
         }

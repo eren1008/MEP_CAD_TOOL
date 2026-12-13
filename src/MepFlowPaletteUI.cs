@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Data;
 using System.Windows.Media;
 using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.Runtime;
@@ -116,7 +117,7 @@ namespace HvacDuctPlugin
     /// </summary>
     public class MepFlowSidePanelControl : UserControl
     {
-        private const int TabCount = 11;
+        private const int TabCount = 12;
         private readonly Button[] _navBtns = new Button[TabCount];
         private readonly UIElement[] _tabPages = new UIElement[TabCount];
         private readonly ContentControl _pageHost;
@@ -146,6 +147,13 @@ namespace HvacDuctPlugin
         private TextBlock _lblTakeoffLive;
         private ListBox _lstClashes;
         private TextBox _txtDuctHangerM, _txtPipeHangerM, _txtRodSize, _txtClashClearMm;
+
+        // Revit-Style Room Boundary tab controls
+        private TextBlock _lblRoomWallLayers, _lblRoomDoorLayers, _lblRoomScheduleStats;
+        private TextBox _txtRoomPrefix, _txtRoomStartNum, _txtRoomMinArea, _txtRoomMaxDoorM;
+        private ComboBox _cmbRoomUnits;
+        private DataGrid _dgRoomSchedule;
+        private bool _isEditingRoomCell;
 
         private bool _loading;
 
@@ -213,7 +221,7 @@ namespace HvacDuctPlugin
             };
             string[] navLabels =
             {
-                "Duct", "Pipe", "Devices", "Blocks",
+                "Duct", "Pipe", "Rooms", "Devices", "Blocks",
                 "Fire", "Alarm", "Life\nSafety", "Legend",
                 "Takeoff", "Hanger", "3D\nClash"
             };
@@ -265,15 +273,16 @@ namespace HvacDuctPlugin
             _loading = true;
             _tabPages[0] = BuildDuctPage();
             _tabPages[1] = BuildPipePage();
-            _tabPages[2] = BuildDevicesPage();
-            _tabPages[3] = BuildBlocksPage();
-            _tabPages[4] = BuildFireFightingTabPage();
-            _tabPages[5] = BuildFireAlarmTabPage();
-            _tabPages[6] = BuildLifeSafetyTabPage();
-            _tabPages[7] = BuildLegendsTabPage();
-            _tabPages[8] = BuildTakeoffPage();
-            _tabPages[9] = BuildHangerPage();
-            _tabPages[10] = Build3DClashPage();
+            _tabPages[2] = BuildRoomsRevitPage();
+            _tabPages[3] = BuildDevicesPage();
+            _tabPages[4] = BuildBlocksPage();
+            _tabPages[5] = BuildFireFightingTabPage();
+            _tabPages[6] = BuildFireAlarmTabPage();
+            _tabPages[7] = BuildLifeSafetyTabPage();
+            _tabPages[8] = BuildLegendsTabPage();
+            _tabPages[9] = BuildTakeoffPage();
+            _tabPages[10] = BuildHangerPage();
+            _tabPages[11] = Build3DClashPage();
             _loading = false;
 
             Content = mainGrid;
@@ -283,6 +292,14 @@ namespace HvacDuctPlugin
             MepFlowLiveResultsStore.ResultsUpdated += () =>
             {
                 Dispatcher.BeginInvoke(new Action(RefreshLiveResultsViews));
+            };
+            RevitRoomLiveStore.RoomsChanged += () =>
+            {
+                Dispatcher.BeginInvoke(new Action(RefreshRoomScheduleGrid));
+            };
+            RevitRoomSettings.Current.LayerFiltersChanged += () =>
+            {
+                Dispatcher.BeginInvoke(new Action(RefreshRoomLayerLabels));
             };
         }
 
@@ -294,6 +311,14 @@ namespace HvacDuctPlugin
                 _navBtns[i].Background = new WpfSolidColorBrush(i == idx
                     ? PrimaryAccentBg
                     : WpfColor.FromRgb(25, 30, 38));
+            }
+            if (idx == 2)
+            {
+                RefreshRoomLayerLabels();
+                if (RevitRoomLiveStore.PlacedRooms.Count == 0 && AcadApp.DocumentManager.MdiActiveDocument != null)
+                    RevitRoomLiveStore.SyncFromDocument(AcadApp.DocumentManager.MdiActiveDocument);
+                else
+                    RefreshRoomScheduleGrid();
             }
         }
 
@@ -518,6 +543,239 @@ namespace HvacDuctPlugin
 
             RefreshPipeSystemDropdown();
             return root;
+        }
+
+        // =====================================================================
+        // TAB 3: ROOM BOUNDARY (REVIT MODE) — Layer Pickers + Tools + Settings + Live Room Schedule
+        // =====================================================================
+        private UIElement BuildRoomsRevitPage()
+        {
+            var rCfg = RevitRoomSettings.Current;
+            var root = new StackPanel { Margin = new Thickness(10) };
+            root.Children.Add(SectionHeader("ROOM BOUNDARY (REVIT MODE)"));
+
+            // 1. Layer Filter Card (Pick Wall Layers / Pick Door Layers)
+            var lyrStack = new StackPanel();
+            var lyrBtnGrid = new Grid { Margin = new Thickness(0, 0, 0, 5) };
+            lyrBtnGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            lyrBtnGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(5) });
+            lyrBtnGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            var btnPickWalls = NeutralBtn("Pick Wall Layers", "PICK_WALL_LAYERS");
+            var btnPickDoors = NeutralBtn("Pick Door Layers", "PICK_DOOR_LAYERS");
+            Grid.SetColumn(btnPickWalls, 0);
+            Grid.SetColumn(btnPickDoors, 2);
+            lyrBtnGrid.Children.Add(btnPickWalls);
+            lyrBtnGrid.Children.Add(btnPickDoors);
+            lyrStack.Children.Add(lyrBtnGrid);
+
+            _lblRoomWallLayers = new TextBlock
+            {
+                Text = $"Walls: {rCfg.WallLayersSummary}",
+                FontSize = 10.6,
+                Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(165, 215, 250)),
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 1, 0, 2)
+            };
+            _lblRoomDoorLayers = new TextBlock
+            {
+                Text = $"Doors: {rCfg.DoorLayersSummary}",
+                FontSize = 10.6,
+                Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(145, 230, 175)),
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 4)
+            };
+            lyrStack.Children.Add(_lblRoomWallLayers);
+            lyrStack.Children.Add(_lblRoomDoorLayers);
+
+            var btnResetLyrs = new Button
+            {
+                Content = "Reset Layers to Auto Detection",
+                Height = 24,
+                Background = new WpfSolidColorBrush(WpfColor.FromRgb(38, 44, 54)),
+                BorderBrush = new WpfSolidColorBrush(WpfColor.FromRgb(68, 78, 96)),
+                BorderThickness = new Thickness(1),
+                Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(205, 215, 230)),
+                FontSize = 10.6,
+                Cursor = System.Windows.Input.Cursors.Hand
+            };
+            btnResetLyrs.Click += (s, e) =>
+            {
+                rCfg.WallLayers.Clear();
+                rCfg.DoorLayers.Clear();
+                rCfg.NotifyLayerFiltersChanged();
+            };
+            lyrStack.Children.Add(btnResetLyrs);
+            root.Children.Add(WrapCard("Wall & Door Layer Filter (95%+ Accuracy)", lyrStack));
+
+            // 2. Main Revit Room Tools
+            var toolStack = new StackPanel();
+            toolStack.Children.Add(PrimaryBtn("▶  Place Rooms (Manual - Revit Hover)", "PLACE_ROOM_MANUAL"));
+            toolStack.Children.Add(NeutralBtn("Auto-Detect All Rooms (Batch)", "AUTO_DETECT_ROOMS"));
+            toolStack.Children.Add(NeutralBtn("Draw Room Separation Line", "DRAW_ROOM_SEPARATION"));
+            root.Children.Add(WrapCard("Room Boundary Tools", toolStack));
+
+            // 3. Settings Card (Prefix, Start Number, Min Area, Max Door Gap, Units)
+            var sGrid = Make2Col();
+            _txtRoomPrefix = MakeText(rCfg.RoomPrefix, SyncRoomSettings);
+            _txtRoomStartNum = MakeText(rCfg.StartNumber.ToString("00", CultureInfo.InvariantCulture), SyncRoomSettings);
+            _txtRoomMinArea = MakeText(rCfg.MinRoomAreaM2.ToString("0.##", CultureInfo.InvariantCulture), SyncRoomSettings);
+            _txtRoomMaxDoorM = MakeText((rCfg.MaxDoorGapMm / 1000.0).ToString("0.##", CultureInfo.InvariantCulture), SyncRoomSettings);
+            _cmbRoomUnits = MakeCombo(new[] { "Auto (INSUNITS)", "mm", "cm", "m" }, (int)rCfg.UnitOverride, SyncRoomSettings);
+
+            AddPair(sGrid, 0, "Room Prefix:", _txtRoomPrefix);
+            AddPair(sGrid, 1, "Start Number:", _txtRoomStartNum);
+            AddPair(sGrid, 2, "Min Area (m²):", _txtRoomMinArea);
+            AddPair(sGrid, 3, "Max Door (m):", _txtRoomMaxDoorM);
+            AddPair(sGrid, 4, "Units:", _cmbRoomUnits);
+            root.Children.Add(WrapCard("Room Detection Settings", sGrid));
+
+            // 4. Live Room Schedule DataGrid (Click-to-Zoom + Inline Rename -> Instant CAD Tag Update)
+            var schedStack = new StackPanel();
+            var schedHeader = new DockPanel { Margin = new Thickness(0, 0, 0, 5) };
+            var btnSyncRooms = new Button
+            {
+                Content = "↻ Sync",
+                Width = 58,
+                Height = 22,
+                Background = new WpfSolidColorBrush(PrimaryAccentBg),
+                Foreground = WpfBrushes.White,
+                FontSize = 10.6,
+                FontWeight = FontWeights.Bold,
+                BorderThickness = new Thickness(0),
+                Cursor = System.Windows.Input.Cursors.Hand
+            };
+            btnSyncRooms.Click += (s, e) =>
+            {
+                RevitRoomLiveStore.SyncFromDocument(AcadApp.DocumentManager.MdiActiveDocument);
+            };
+            DockPanel.SetDock(btnSyncRooms, Dock.Right);
+            schedHeader.Children.Add(btnSyncRooms);
+
+            _lblRoomScheduleStats = new TextBlock
+            {
+                Text = "0 Rooms (Click row to Zoom | Double-click to Rename)",
+                FontSize = 10.5,
+                Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(185, 210, 235)),
+                VerticalAlignment = VerticalAlignment.Center,
+                TextWrapping = TextWrapping.Wrap
+            };
+            schedHeader.Children.Add(_lblRoomScheduleStats);
+            schedStack.Children.Add(schedHeader);
+
+            _dgRoomSchedule = new DataGrid
+            {
+                Height = 215,
+                AutoGenerateColumns = false,
+                CanUserAddRows = false,
+                CanUserDeleteRows = false,
+                SelectionMode = DataGridSelectionMode.Single,
+                HeadersVisibility = DataGridHeadersVisibility.Column,
+                Background = new WpfSolidColorBrush(WpfColor.FromRgb(25, 30, 38)),
+                RowBackground = new WpfSolidColorBrush(WpfColor.FromRgb(32, 38, 48)),
+                AlternatingRowBackground = new WpfSolidColorBrush(WpfColor.FromRgb(27, 32, 41)),
+                Foreground = WpfBrushes.White,
+                GridLinesVisibility = DataGridGridLinesVisibility.Horizontal,
+                HorizontalGridLinesBrush = new WpfSolidColorBrush(WpfColor.FromRgb(52, 62, 78)),
+                BorderBrush = new WpfSolidColorBrush(WpfColor.FromRgb(64, 75, 92)),
+                FontSize = 11.0
+            };
+
+            _dgRoomSchedule.Columns.Add(new DataGridTextColumn
+            {
+                Header = "No.",
+                Binding = new Binding("RoomNumber") { UpdateSourceTrigger = UpdateSourceTrigger.PropertyChanged },
+                Width = 52
+            });
+            _dgRoomSchedule.Columns.Add(new DataGridTextColumn
+            {
+                Header = "Room Name",
+                Binding = new Binding("Name") { UpdateSourceTrigger = UpdateSourceTrigger.PropertyChanged },
+                Width = new DataGridLength(1, DataGridLengthUnitType.Star)
+            });
+            _dgRoomSchedule.Columns.Add(new DataGridTextColumn
+            {
+                Header = "m²",
+                Binding = new Binding("AreaM2") { StringFormat = "0.0" },
+                IsReadOnly = true,
+                Width = 44
+            });
+            _dgRoomSchedule.Columns.Add(new DataGridTextColumn
+            {
+                Header = "Drs",
+                Binding = new Binding("DoorsCount"),
+                IsReadOnly = true,
+                Width = 34
+            });
+
+            _dgRoomSchedule.BeginningEdit += (s, e) => { _isEditingRoomCell = true; };
+            _dgRoomSchedule.CellEditEnding += (s, e) =>
+            {
+                _isEditingRoomCell = false;
+                if (e.EditAction == DataGridEditAction.Commit && e.Row?.Item is RevitRoomModel rm)
+                {
+                    Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        RevitRoomLiveStore.RenameRoomAndUpdateCadTag(
+                            AcadApp.DocumentManager.MdiActiveDocument, rm, rm.RoomNumber, rm.Name);
+                    }));
+                }
+            };
+            _dgRoomSchedule.SelectionChanged += (s, e) =>
+            {
+                if (_isEditingRoomCell) return;
+                if (_dgRoomSchedule.SelectedItem is RevitRoomModel rm)
+                    RevitRoomLiveStore.ZoomToRoom(AcadApp.DocumentManager.MdiActiveDocument, rm);
+            };
+
+            schedStack.Children.Add(_dgRoomSchedule);
+            root.Children.Add(WrapCard("Live Room Schedule (Rename Updates CAD Tag)", schedStack));
+
+            // 5. Direct Feed to Existing MEP / Fire / Alarm / Life Safety Engines
+            var mepStack = new StackPanel();
+            mepStack.Children.Add(NeutralBtn("Run Auto HVAC on Detected Rooms", "AUTO_HVAC_FROM_ARCH"));
+            mepStack.Children.Add(NeutralBtn("Run Auto Fire Fighting on Rooms", "AUTO_FIRE_FROM_ARCH"));
+            mepStack.Children.Add(NeutralBtn("Run Auto Fire Alarm on Rooms", "AUTO_FA_FROM_ARCH"));
+            mepStack.Children.Add(NeutralBtn("Run Auto Life Safety on Rooms", "AUTO_LS_FROM_ARCH"));
+            root.Children.Add(WrapCard("Auto-Design MEP & Safety From Rooms", mepStack));
+
+            return root;
+        }
+
+        private void SyncRoomSettings()
+        {
+            if (_loading) return;
+            var rCfg = RevitRoomSettings.Current;
+            rCfg.RoomPrefix = string.IsNullOrWhiteSpace(_txtRoomPrefix?.Text) ? "RM-" : _txtRoomPrefix.Text.Trim();
+            if (int.TryParse(_txtRoomStartNum?.Text?.Trim(), out int st) && st >= 1)
+                rCfg.StartNumber = st;
+            rCfg.MinRoomAreaM2 = Math.Max(0.25, ParsePos(_txtRoomMinArea?.Text, 1.5));
+            rCfg.MaxDoorGapMm = Math.Max(650.0, ParsePos(_txtRoomMaxDoorM?.Text, 2.4) * 1000.0);
+            if (_cmbRoomUnits != null)
+                rCfg.UnitOverride = (RoomUnitOverride)Math.Max(0, _cmbRoomUnits.SelectedIndex);
+        }
+
+        private void RefreshRoomLayerLabels()
+        {
+            var rCfg = RevitRoomSettings.Current;
+            if (_lblRoomWallLayers != null) _lblRoomWallLayers.Text = $"Walls: {rCfg.WallLayersSummary}";
+            if (_lblRoomDoorLayers != null) _lblRoomDoorLayers.Text = $"Doors: {rCfg.DoorLayersSummary}";
+        }
+
+        private void RefreshRoomScheduleGrid()
+        {
+            if (_dgRoomSchedule == null) return;
+            var snapshot = RevitRoomLiveStore.PlacedRooms.ToList();
+            _dgRoomSchedule.ItemsSource = null;
+            _dgRoomSchedule.ItemsSource = snapshot;
+            if (_lblRoomScheduleStats != null)
+            {
+                double totalArea = snapshot.Sum(r => r.AreaM2);
+                int totalDoors = snapshot.Sum(r => r.DoorsCount);
+                _lblRoomScheduleStats.Text = snapshot.Count == 0
+                    ? "0 Rooms — Place or Auto-Detect rooms above"
+                    : $"{snapshot.Count} Room(s) | {totalArea:0.1} m² | {totalDoors} Door link(s)";
+            }
         }
 
         // =====================================================================

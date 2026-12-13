@@ -3224,14 +3224,20 @@ namespace HvacDuctPlugin
             var rawTexts = new List<(Point2d Pos, string Text)>();
             bool foundArchBlock = false;
 
-            bool IsRoomLyr(string l) => l == ScanRoomLayer || l == LegacyRoomLayer;
+            DrawingUnitContext units = DrawingUnitContext.Resolve(db, RevitRoomSettings.Current.UnitOverride);
+            double innerOffsetTolDrw = units.MmToDrw(55.0);
+            double textNearPadDrw = units.MmToDrw(80.0);
+            double doorEdgeTolDrw = units.MmToDrw(650.0);
+            double halfDoorSpanDrw = units.MmToDrw(450.0);
+
+            bool IsRoomLyr(string l) => l == ScanRoomLayer || l == LegacyRoomLayer || l == RoomBoundaryLayers.RoomBoundary;
             bool IsCorrLyr(string l) => l == ScanCorridorLayer || l == LegacyCorridorLayer;
             bool IsStairLyr(string l) => l == ScanStairLayer || l == LegacyStairLayer;
-            bool IsDoorLyr(string l) => l == ScanDoorLayer || l == LegacyDoorLayer;
+            bool IsDoorLyr(string l) => l == ScanDoorLayer || l == LegacyDoorLayer || l == RoomBoundaryLayers.DoorDetected || l == CleanArchLayers.CleanDoors;
             bool IsShaftLyr(string l) => l == ScanShaftLayer;
             bool IsColLyr(string l) => l == ScanColumnLayer;
             bool IsFloorLyr(string l) => l == ScanFloorLayer;
-            bool IsTagLyr(string l) => l == ScanTagLayer || l == LegacyTagLayer;
+            bool IsTagLyr(string l) => l == ScanTagLayer || l == LegacyTagLayer || l == RoomBoundaryLayers.RoomTag;
 
             void ExtractFromEntity(Transaction tr, Entity ent, Matrix3d xf, int depth)
             {
@@ -3283,7 +3289,7 @@ namespace HvacDuctPlugin
                         return new Point2d(tp.X, tp.Y);
                     }).ToList();
 
-                    double areaM2 = SprinklerPolygonCalculator.ComputeAreaM2(poly);
+                    double areaM2 = units.DrwAreaToM2(Math.Abs(RevitPlanarGraphEngine.ComputeSignedAreaDrw(poly)));
                     if (areaM2 < 0.04 || areaM2 > 100000.0) return;
                     SprinklerPolygonCalculator.GetBounds(poly, out double x1, out double y1, out double x2, out double y2);
 
@@ -3315,14 +3321,52 @@ namespace HvacDuctPlugin
                         : (IsCorrLyr(lyr) ? ArchSpaceKind.Corridor
                         : (IsShaftLyr(lyr) ? ArchSpaceKind.ServiceShaft : ArchSpaceKind.GenericLiveRoom));
 
+                    string xdataName = null;
+                    string xdataNum = null;
+                    if (lyr == RoomBoundaryLayers.RoomBoundary)
+                    {
+                        using (ResultBuffer rbRev = pl.GetXDataForApplication(RoomBoundaryLayers.RoomXDataApp))
+                        {
+                            if (rbRev != null)
+                            {
+                                TypedValue[] v = rbRev.AsArray();
+                                if (v.Length >= 4 && string.Equals(v[1].Value?.ToString(), "ROOM", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    xdataNum = v[2].Value?.ToString();
+                                    xdataName = v[3].Value?.ToString();
+                                }
+                            }
+                        }
+                        if (string.IsNullOrWhiteSpace(xdataName))
+                        {
+                            using (ResultBuffer rbAi = pl.GetXDataForApplication(CleanArchLayers.RoomXDataApp))
+                            {
+                                if (rbAi != null)
+                                {
+                                    TypedValue[] v = rbAi.AsArray();
+                                    if (v.Length >= 3)
+                                    {
+                                        xdataNum = v[1].Value?.ToString();
+                                        xdataName = v[2].Value?.ToString();
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Point2d visualCtr = RevitPlanarGraphEngine.ComputePoleOfInaccessibility(poly, units.MmToDrw(25.0), out _);
                     preSpaces.Add(new DetectedArchSpace
                     {
                         PolylineId = pl.ObjectId,
                         Polygon = poly,
-                        Centroid = new Point3d((x1 + x2) * 0.5, (y1 + y2) * 0.5, 0.0),
+                        Centroid = new Point3d(visualCtr.X, visualCtr.Y, 0.0),
                         MinX = x1, MinY = y1, MaxX = x2, MaxY = y2,
                         AreaM2 = areaM2,
                         LayerName = lyr,
+                        DetectedText = !string.IsNullOrWhiteSpace(xdataName)
+                            ? (string.IsNullOrWhiteSpace(xdataNum) ? xdataName : $"{xdataName} ({xdataNum})")
+                            : "",
+                        CleanTitle = !string.IsNullOrWhiteSpace(xdataName) ? xdataName : "",
                         Kind = kind,
                         IsAutoExtracted = false
                     });
@@ -3330,15 +3374,46 @@ namespace HvacDuctPlugin
                 else if (ent is Circle cir && IsDoorLyr(lyr))
                 {
                     Point3d c3 = cir.Center.TransformBy(xf);
+                    double doorWMm = 900.0;
+                    using (ResultBuffer rbDoor = cir.GetXDataForApplication(RoomBoundaryLayers.RoomXDataApp))
+                    {
+                        if (rbDoor != null)
+                        {
+                            TypedValue[] v = rbDoor.AsArray();
+                            if (v.Length >= 4 && string.Equals(v[1].Value?.ToString(), "DOOR", StringComparison.OrdinalIgnoreCase))
+                                doorWMm = Math.Max(600.0, Convert.ToDouble(v[3].Value));
+                        }
+                    }
+                    double halfWDrw = units.MmToDrw(doorWMm * 0.5);
                     preDoors.Add(new DetectedArchDoor
                     {
                         ObjectId = cir.ObjectId,
                         Position = new Point3d(c3.X, c3.Y, 0.0),
-                        HingePoint = new Point3d(c3.X - 450.0, c3.Y, 0.0),
-                        StrikePoint = new Point3d(c3.X + 450.0, c3.Y, 0.0),
-                        WidthMm = 900.0,
+                        HingePoint = new Point3d(c3.X - halfWDrw, c3.Y, 0.0),
+                        StrikePoint = new Point3d(c3.X + halfWDrw, c3.Y, 0.0),
+                        WidthMm = doorWMm,
                         LayerName = lyr,
-                        BlockName = "ARCH_MODEL_DOOR",
+                        BlockName = lyr == RoomBoundaryLayers.DoorDetected ? "REVIT_DOOR_DETECTED" : "ARCH_MODEL_DOOR",
+                        DetectedByGeometry = true
+                    });
+                }
+                else if (ent is BlockReference doorBr && lyr == CleanArchLayers.CleanDoors)
+                {
+                    Point3d p3 = doorBr.Position.TransformBy(xf);
+                    double wDrw = Math.Max(units.MmToDrw(600.0), Math.Abs(doorBr.ScaleFactors.X));
+                    double rot = doorBr.Rotation;
+                    Point3d strike3 = new Point3d(p3.X + Math.Cos(rot) * wDrw, p3.Y + Math.Sin(rot) * wDrw, 0.0);
+                    Point3d mid3 = new Point3d((p3.X + strike3.X) * 0.5, (p3.Y + strike3.Y) * 0.5, 0.0);
+                    preDoors.Add(new DetectedArchDoor
+                    {
+                        ObjectId = doorBr.ObjectId,
+                        Position = mid3,
+                        HingePoint = new Point3d(p3.X, p3.Y, 0.0),
+                        StrikePoint = strike3,
+                        WidthMm = Math.Max(600.0, units.DrwToMm(wDrw)),
+                        Rotation = rot,
+                        LayerName = lyr,
+                        BlockName = "A_DOOR_CLEAN_STD",
                         DetectedByGeometry = true
                     });
                 }
@@ -3372,7 +3447,7 @@ namespace HvacDuctPlugin
                     outer.AreaM2 > sp.AreaM2 &&
                     outer.AreaM2 <= sp.AreaM2 * 1.48 &&
                     SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(new Point2d(sp.Centroid.X, sp.Centroid.Y), outer.Polygon) &&
-                    SprinklerPolygonCalculator.DistanceToEdgesMm(new Point2d(sp.Centroid.X, sp.Centroid.Y), outer.Polygon) > 55.0);
+                    SprinklerPolygonCalculator.DistanceToEdgesMm(new Point2d(sp.Centroid.X, sp.Centroid.Y), outer.Polygon) > innerOffsetTolDrw);
 
                 if (!isInnerOffset)
                     filteredSpaces.Add(sp);
@@ -3392,20 +3467,23 @@ namespace HvacDuctPlugin
                 for (int i = 0; i < sp.Polygon.Count; i++)
                     res.WallSegments.Add((sp.Polygon[i], sp.Polygon[(i + 1) % sp.Polygon.Count]));
 
-                var insideTexts = rawTexts
-                    .Where(ti =>
-                        ti.Pos.X >= sp.MinX - 80.0 && ti.Pos.X <= sp.MaxX + 80.0 &&
-                        ti.Pos.Y >= sp.MinY - 80.0 && ti.Pos.Y <= sp.MaxY + 80.0 &&
-                        SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(ti.Pos, sp.Polygon))
-                    .OrderByDescending(ti => ti.Pos.Y)
-                    .Select(ti => ti.Text)
-                    .ToList();
-                sp.DetectedText = string.Join(" ", insideTexts);
+                if (string.IsNullOrWhiteSpace(sp.DetectedText))
+                {
+                    var insideTexts = rawTexts
+                        .Where(ti =>
+                            ti.Pos.X >= sp.MinX - textNearPadDrw && ti.Pos.X <= sp.MaxX + textNearPadDrw &&
+                            ti.Pos.Y >= sp.MinY - textNearPadDrw && ti.Pos.Y <= sp.MaxY + textNearPadDrw &&
+                            SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(ti.Pos, sp.Polygon))
+                        .OrderByDescending(ti => ti.Pos.Y)
+                        .Select(ti => ti.Text)
+                        .ToList();
+                    sp.DetectedText = string.Join(" ", insideTexts);
+                }
 
                 foreach (var d in res.Doors)
                 {
                     Point2d dp = new Point2d(d.Position.X, d.Position.Y);
-                    if (SprinklerPolygonCalculator.DistanceToEdgesMm(dp, sp.Polygon) <= 650.0 ||
+                    if (SprinklerPolygonCalculator.DistanceToEdgesMm(dp, sp.Polygon) <= doorEdgeTolDrw ||
                         SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(dp, sp.Polygon))
                     {
                         if (!sp.ConnectedDoors.Contains(d))
@@ -3414,7 +3492,10 @@ namespace HvacDuctPlugin
                 }
 
                 ArchSpaceKind presetKind = sp.Kind;
+                string presetTitle = sp.CleanTitle;
                 ClassifySpaceSmart(sp, new List<Seg2D>(), defaultOccGroupCode, defaultOccFactor, res);
+                if (sp.Kind == ArchSpaceKind.GenericLiveRoom && !string.IsNullOrWhiteSpace(presetTitle))
+                    sp.CleanTitle = presetTitle;
                 if (presetKind == ArchSpaceKind.ExitStair) { sp.Kind = ArchSpaceKind.ExitStair; sp.CleanTitle = "EXIT STAIR"; sp.OccGroupCode = "EXIT"; sp.OccLoadFactor = 0.0; }
                 else if (presetKind == ArchSpaceKind.Corridor) { sp.Kind = ArchSpaceKind.Corridor; sp.CleanTitle = "CORRIDOR"; }
                 else if (presetKind == ArchSpaceKind.ServiceShaft) { sp.Kind = ArchSpaceKind.ServiceShaft; sp.CleanTitle = "MEP SHAFT"; sp.OccGroupCode = "SHAFT"; sp.OccLoadFactor = 0.0; }

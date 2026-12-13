@@ -747,14 +747,55 @@ namespace HvacDuctPlugin
             }
         }
 
+        public static void SyncFromDocument(Document doc)
+        {
+            if (doc == null) return;
+            try
+            {
+                using (doc.LockDocument())
+                    SyncFromDrawing(doc.Database);
+            }
+            catch { }
+        }
+
         public static void ZoomToRoom(Document doc, RevitRoomModel room)
         {
             if (doc == null || room == null) return;
-            double padX = Math.Max((room.MaxX - room.MinX) * 0.28, LastUnits.MmToDrw(800.0));
-            double padY = Math.Max((room.MaxY - room.MinY) * 0.28, LastUnits.MmToDrw(800.0));
-            string p1 = $"{(room.MinX - padX).ToString("0.###", CultureInfo.InvariantCulture)},{(room.MinY - padY).ToString("0.###", CultureInfo.InvariantCulture)}";
-            string p2 = $"{(room.MaxX + padX).ToString("0.###", CultureInfo.InvariantCulture)},{(room.MaxY + padY).ToString("0.###", CultureInfo.InvariantCulture)}";
-            doc.SendStringToExecute($"_ZOOM _W {p1} {p2} ", true, false, false);
+            double padX = Math.Max((room.MaxX - room.MinX) * 0.35, LastUnits.MmToDrw(900.0));
+            double padY = Math.Max((room.MaxY - room.MinY) * 0.35, LastUnits.MmToDrw(900.0));
+            double w = Math.Max(LastUnits.MmToDrw(1800.0), (room.MaxX - room.MinX) + 2.0 * padX);
+            double h = Math.Max(LastUnits.MmToDrw(1400.0), (room.MaxY - room.MinY) + 2.0 * padY);
+            double cx = (room.MinX + room.MaxX) * 0.5;
+            double cy = (room.MinY + room.MaxY) * 0.5;
+
+            try
+            {
+                using (doc.LockDocument())
+                using (ViewTableRecord view = doc.Editor.GetCurrentView())
+                {
+                    Matrix3d wcsToDcs =
+                        Matrix3d.Rotation(-view.ViewTwist, Vector3d.ZAxis, Point3d.Origin) *
+                        Matrix3d.WorldToPlane(view.ViewDirection) *
+                        Matrix3d.Displacement(Point3d.Origin - view.Target);
+
+                    Point3d dcsCenter = new Point3d(cx, cy, 0.0).TransformBy(wcsToDcs);
+                    double aspect = view.Height > 1e-6 ? (view.Width / view.Height) : 1.6;
+                    if (w / h > aspect) h = w / aspect;
+                    else w = h * aspect;
+
+                    view.CenterPoint = new Point2d(dcsCenter.X, dcsCenter.Y);
+                    view.Width = w;
+                    view.Height = h;
+                    doc.Editor.SetCurrentView(view);
+                }
+                doc.Editor.UpdateScreen();
+            }
+            catch
+            {
+                string p1 = $"{(room.MinX - padX).ToString("0.###", CultureInfo.InvariantCulture)},{(room.MinY - padY).ToString("0.###", CultureInfo.InvariantCulture)}";
+                string p2 = $"{(room.MaxX + padX).ToString("0.###", CultureInfo.InvariantCulture)},{(room.MaxY + padY).ToString("0.###", CultureInfo.InvariantCulture)}";
+                doc.SendStringToExecute($"_ZOOM _W {p1} {p2} ", true, false, false);
+            }
         }
     }
 
