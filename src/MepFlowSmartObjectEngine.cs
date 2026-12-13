@@ -809,9 +809,6 @@ namespace HvacDuctPlugin
                         grips.Add(MakeGlyph(SmartGripKind.DuctResizeLeft, mid + perp * halfW, br.ObjectId, dir, sPt, ePt, def.LengthDrw, def.WidthMm, def.HeightMm, true, false, null));
                         grips.Add(MakeGlyph(SmartGripKind.DuctResizeRight, mid - perp * halfW, br.ObjectId, dir, sPt, ePt, def.LengthDrw, def.WidthMm, def.HeightMm, true, false, null));
 
-                        double plusOffset = Math.Min(Math.Max(viewGap, 140.0 * sc), Math.Max(320.0 * sc, def.WidthMm * 0.6 * sc));
-                        grips.Add(MakeGlyph(SmartGripKind.DuctContinueStart, sPt - dir * plusOffset, br.ObjectId, dir, sPt, ePt, def.LengthDrw, def.WidthMm, def.HeightMm, true, false, null));
-                        grips.Add(MakeGlyph(SmartGripKind.DuctContinueEnd, ePt + dir * plusOffset, br.ObjectId, dir, sPt, ePt, def.LengthDrw, def.WidthMm, def.HeightMm, true, false, null));
                         return;
                     }
 
@@ -1500,6 +1497,7 @@ namespace HvacDuctPlugin
             {
                 doc.Editor.SetImpliedSelection(new[] { entityId });
                 doc.Editor.UpdateScreen();
+                MepTopDuctBarManager.RefreshFromSelection(doc);
             }
             catch { }
         }
@@ -1910,7 +1908,7 @@ namespace HvacDuctPlugin
                 _blockGripOverrule = new MepSmartBlockGripOverrule();
                 Overrule.AddOverrule(RXObject.GetClass(typeof(BlockReference)), _blockGripOverrule, true);
                 Overrule.Overruling = true;
-                MepSmartHoverManager.Register();
+                // تم إلغاء إظهار الأسهم عند التمرير بالماوس (Hover) بناءً على طلب المستخدم — المقابض تظهر عند التحديد فقط!
                 _registered = true;
             }
             catch { }

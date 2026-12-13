@@ -49,35 +49,66 @@ namespace HvacDuctPlugin
             double curBottomZ = cfg.ComputeDuctBottomZMm();
             bool insulOn = cfg.DuctInsulEnabled;
 
-            Point3d startPt;
-            var p0Opts = new PromptPointOptions($"\n[MEP FLOW Smart Duct: {sys.Name} {curW:0}×{curH:0} {cfg.DuctElevRef} +{cfg.DuctElevationMm:0}] Pick start point (or click existing duct) [Takeoff]: ");
-            p0Opts.Keywords.Add("Takeoff");
-            PromptPointResult p0Res = ed.GetPoint(p0Opts);
+            Point3d startPt = Point3d.Origin;
+            bool pickedStart = false;
+            MepTopDuctBarManager.BeginDrawingMode(sys.Prefix, curW, curH, curBottomZ, cfg.DuctShape);
 
-            if (p0Res.Status == PromptStatus.Keyword && p0Res.StringResult == "Takeoff")
+            try
             {
-                if (!TryPickMainDuctTakeoffPoint(db, ed, out startPt, out double mainBop))
-                    return;
-                curBottomZ = mainBop;
-            }
-            else if (p0Res.Status == PromptStatus.OK)
-            {
-                startPt = new Point3d(p0Res.Value.X, p0Res.Value.Y, 0.0);
-
-                // اكتشاف تلقائي: إذا نقر المهندس على صاج ذكي قائم -> فتح خيارات (إكمال نفس المقاس / سلب / صاج تاني)!
-                if (MepFlowDuctContinueCommands.TryFindSmartDuctNearPoint(db, startPt, out ObjectId hitDuctId))
+                while (true)
                 {
-                    if (MepFlowDuctContinueCommands.HandleClickedSmartDuct(
-                        doc, db, ed, hitDuctId, startPt, forcedEndIsEnd: null, allowFreeDrawChoice: true, forcedMode: null, out bool userChoseFreeDraw))
+                    var p0Opts = new PromptPointOptions($"\n[MEP FLOW Smart Duct: {sys.Name} {curW:0}×{curH:0} | BOD {(curBottomZ >= 0 ? "+" : "")}{curBottomZ:0}] Pick start point (or click existing duct) [Takeoff]: ");
+                    p0Opts.Keywords.Add("Takeoff");
+                    p0Opts.Keywords.Add("TopSize");
+                    PromptPointResult p0Res = ed.GetPoint(p0Opts);
+
+                    if (p0Res.Status == PromptStatus.Keyword && p0Res.StringResult == "TopSize")
                     {
-                        return;
+                        if (MepTopDuctBarManager.TryConsumePendingDrawChange(out PendingDrawSizeUpdate upd))
+                        {
+                            curW = upd.NewWidthMm;
+                            curH = cfg.DuctShape == MepDuctShape.Round ? curW : upd.NewHeightMm;
+                            curBottomZ = upd.NewBopMm;
+                            cfg.DuctWidthMm = curW;
+                            cfg.DuctHeightMm = curH;
+                            if (cfg.DuctShape == MepDuctShape.Round) cfg.DuctDiaMm = curW;
+                            MepTopDuctBarManager.UpdateDrawingBarValues(sys.Prefix, curW, curH, curBottomZ, cfg.DuctShape);
+                        }
+                        continue;
                     }
-                    if (!userChoseFreeDraw) return;
+                    if (p0Res.Status == PromptStatus.Keyword && p0Res.StringResult == "Takeoff")
+                    {
+                        if (!TryPickMainDuctTakeoffPoint(db, ed, out startPt, out double mainBop))
+                            return;
+                        curBottomZ = mainBop;
+                        pickedStart = true;
+                        break;
+                    }
+                    if (p0Res.Status == PromptStatus.OK)
+                    {
+                        startPt = new Point3d(p0Res.Value.X, p0Res.Value.Y, 0.0);
+
+                        // اكتشاف تلقائي: إذا نقر المهندس على صاج ذكي قائم -> فتح خيارات (إكمال نفس المقاس / سلب / صاج تاني)!
+                        if (MepFlowDuctContinueCommands.TryFindSmartDuctNearPoint(db, startPt, out ObjectId hitDuctId))
+                        {
+                            MepTopDuctBarManager.EndDrawingMode();
+                            if (MepFlowDuctContinueCommands.HandleClickedSmartDuct(
+                                doc, db, ed, hitDuctId, startPt, forcedEndIsEnd: null, allowFreeDrawChoice: true, forcedMode: null, out bool userChoseFreeDraw))
+                            {
+                                return;
+                            }
+                            if (!userChoseFreeDraw) return;
+                        }
+                        pickedStart = true;
+                        break;
+                    }
+                    return;
                 }
             }
-            else
+            finally
             {
-                return;
+                if (!pickedStart)
+                    MepTopDuctBarManager.EndDrawingMode();
             }
 
             RunSmartDuctRoutingLoop(
@@ -110,11 +141,14 @@ namespace HvacDuctPlugin
             PrevSmartSegRef prevRef = initialPrevRef;
             var undoStack = new Stack<(List<ObjectId> Ids, Point3d PrevPt, double PrevW, double PrevH, double PrevZ, Vector3d PrevDir, bool HadPrev, PrevSmartSegRef PrevRef, double? PrevOrigLenDrw, bool PrevOrigEndFlange)>();
 
+            MepTopDuctBarManager.BeginDrawingMode(sys.Prefix, curW, curH, curBottomZ, activeShape);
+            try
+            {
             while (true)
             {
                 string insTxt = insulOn ? $"INSUL:{cfg.DuctInsulThickMm:0}mm" : "INSUL:OFF";
                 var ppo = new PromptPointOptions(
-                    $"\nNext duct point [{sys.Prefix} {curW:0}×{curH:0} | BOD +{curBottomZ:0} | {insTxt}] or ")
+                    $"\nNext duct point [{sys.Prefix} {curW:0}×{curH:0} | BOD {(curBottomZ >= 0 ? "+" : "")}{curBottomZ:0} | {insTxt}] or ")
                 {
                     BasePoint = curPt,
                     UseBasePoint = true,
@@ -126,12 +160,59 @@ namespace HvacDuctPlugin
                 ppo.Keywords.Add("EndCap");
                 ppo.Keywords.Add("Insulation");
                 ppo.Keywords.Add("Undo");
+                ppo.Keywords.Add("TopSize");
 
                 PromptPointResult ppr = ed.GetPoint(ppo);
 
                 if (ppr.Status == PromptStatus.Keyword)
                 {
                     string kw = ppr.StringResult;
+                    if (kw == "TopSize")
+                    {
+                        if (MepTopDuctBarManager.TryConsumePendingDrawChange(out PendingDrawSizeUpdate upd))
+                        {
+                            double oldW = curW, oldH = curH, oldZ = curBottomZ;
+                            double targetW = upd.NewWidthMm;
+                            double targetH = activeShape == MepDuctShape.Round ? targetW : upd.NewHeightMm;
+                            bool sizeChanged = Math.Abs(targetW - oldW) > 0.5 || Math.Abs(targetH - oldH) > 0.5;
+
+                            if (sizeChanged)
+                            {
+                                double targetZ = oldZ;
+                                if (upd.BopChanged)
+                                    targetZ = upd.NewBopMm;
+                                else if (upd.SectionAlign == ReducerSectionAlign.StraightTop)
+                                    targetZ = oldZ + (oldH - targetH);
+                                else if (upd.SectionAlign == ReducerSectionAlign.Concentric)
+                                    targetZ = oldZ + (oldH - targetH) * 0.5;
+
+                                if (hasPrev)
+                                {
+                                    var redIds = DrawSmartDuctReducer(
+                                        db, curPt, prevDir, oldW, oldH, targetW, targetH, oldZ, targetZ,
+                                        upd.PlanAlign, sys, activeShape, sc, out Point3d newEndPt);
+                                    undoStack.Push((redIds, curPt, oldW, oldH, oldZ, prevDir, true, prevRef, null, true));
+                                    curPt = newEndPt;
+                                    prevRef = null;
+                                }
+
+                                curW = targetW;
+                                curH = targetH;
+                                curBottomZ = targetZ;
+                                cfg.DuctWidthMm = curW;
+                                cfg.DuctHeightMm = curH;
+                                if (activeShape == MepDuctShape.Round) cfg.DuctDiaMm = curW;
+                                ed.WriteMessage($"\n  -> Auto-Reducer applied: {oldW:0}×{oldH:0} -> {curW:0}×{curH:0} (BOD {(curBottomZ >= 0 ? "+" : "")}{curBottomZ:0}).");
+                            }
+                            else if (upd.BopChanged)
+                            {
+                                curBottomZ = upd.NewBopMm;
+                            }
+
+                            MepTopDuctBarManager.UpdateDrawingBarValues(sys.Prefix, curW, curH, curBottomZ, activeShape);
+                        }
+                        continue;
+                    }
                     if (kw == "Size")
                     {
                         var rdlg = new VisualDuctReducerDialog(curW, curH, activeShape);
@@ -159,6 +240,7 @@ namespace HvacDuctPlugin
                             cfg.DuctWidthMm = curW;
                             cfg.DuctHeightMm = curH;
                             if (activeShape == MepDuctShape.Round) cfg.DuctDiaMm = curW;
+                            MepTopDuctBarManager.UpdateDrawingBarValues(sys.Prefix, curW, curH, curBottomZ, activeShape);
                         }
                         continue;
                     }
@@ -172,6 +254,7 @@ namespace HvacDuctPlugin
                         var riseIds = DrawSmartRiser(db, curPt, hasPrev ? prevDir : Vector3d.XAxis, curW, curH, oldZ, curBottomZ, up, isPipe: false, sys, sc);
                         undoStack.Push((riseIds, curPt, curW, curH, oldZ, prevDir, hasPrev, prevRef, null, true));
                         prevRef = null;
+                        MepTopDuctBarManager.UpdateDrawingBarValues(sys.Prefix, curW, curH, curBottomZ, activeShape);
                         ed.WriteMessage($"\n  -> Duct {(up ? "Rose UP" : "Dropped DOWN")} to BOD {(curBottomZ >= 0 ? "+" : "")}{curBottomZ:0} mm.");
                         continue;
                     }
@@ -203,6 +286,7 @@ namespace HvacDuctPlugin
                             prevDir = last.PrevDir;
                             hasPrev = last.HadPrev;
                             prevRef = last.PrevRef;
+                            MepTopDuctBarManager.UpdateDrawingBarValues(sys.Prefix, curW, curH, curBottomZ, activeShape);
                         }
                         continue;
                     }
@@ -341,6 +425,11 @@ namespace HvacDuctPlugin
                 prevDir = dir;
                 hasPrev = true;
                 prevRef = nextPrevRef;
+            }
+            }
+            finally
+            {
+                MepTopDuctBarManager.EndDrawingMode();
             }
         }
 

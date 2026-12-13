@@ -18,6 +18,7 @@ using AcadApp = Autodesk.AutoCAD.ApplicationServices.Application;
 [assembly: CommandClass(typeof(HvacDuctPlugin.MepFlowDuctPipeCommands))]
 [assembly: CommandClass(typeof(HvacDuctPlugin.MepFlow3DClashAndTakeoffCommands))]
 [assembly: CommandClass(typeof(HvacDuctPlugin.MepFlowDuctContinueCommands))]
+[assembly: CommandClass(typeof(HvacDuctPlugin.MepFlowTopBarCommands))]
 [assembly: CommandClass(typeof(HvacDuctPlugin.DuctRoutingCommand))]
 [assembly: CommandClass(typeof(HvacDuctPlugin.DuctBranchCommand))]
 [assembly: CommandClass(typeof(HvacDuctPlugin.DuctAccessoriesCommands))]
@@ -72,6 +73,7 @@ namespace HvacDuctPlugin
                 EnsureAllRibbonTabs();
                 MepSmartOverruleAndHoverHost.Register();
                 MepFlowDuctContextMenuManager.Register();
+                MepTopDuctBarManager.Register();
                 StartTabAndStartupAuthWatcher();
                 OnlineUpdateService.CheckQuietlyOnStartupAsync();
             }
@@ -199,6 +201,7 @@ namespace HvacDuctPlugin
         {
             MepSmartOverruleAndHoverHost.Unregister();
             MepFlowDuctContextMenuManager.Unregister();
+            MepTopDuctBarManager.Unregister();
             if (_tabWatcher != null)
             {
                 _tabWatcher.Stop();

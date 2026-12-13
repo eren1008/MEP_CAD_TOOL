@@ -284,40 +284,37 @@ namespace HvacDuctPlugin
     }
 
     // =========================================================================
-    // 3. قائمة الكليك يمين الذكية على الصاج الذكي (Smart BlockReference Context Menu)
+    // 3. قائمة الكليك يمين المبسّطة على الصاج والمسلوب:
+    //    تظهر فقط "Draw Duct" و "Reducer (المسلوب)" لا غير!
     // =========================================================================
     public static class MepFlowDuctContextMenuManager
     {
         private static AcadContextMenu _cme;
-        private static AcadMenuItem _rootMenu;
+        private static AcadMenuItem _mDrawDuct;
+        private static AcadMenuItem _mDuctReducer;
+        private static AcadMenuItem _mEditReducerTab;
         private static bool _registered;
+        private static bool _isReducerSelected;
 
         public static void Register()
         {
             if (_registered) return;
             try
             {
-                _cme = new AcadContextMenu { Title = "MEP FLOW Smart Duct" };
-                _rootMenu = new AcadMenuItem("MEP FLOW Smart Duct (إكمال / سلب / تفريعة)");
+                _cme = new AcadContextMenu { Title = "MEP FLOW" };
 
-                var mSame = new AcadMenuItem("Continue Same Size (إكمال بنفس المقاس)");
-                mSame.Click += (s, e) => SendCmd("MEPFLOW_CONTINUE_SAME");
+                _mDrawDuct = new AcadMenuItem("Draw Duct");
+                _mDrawDuct.Click += (s, e) => SendCmd(_isReducerSelected ? "MEPFLOW_CONTINUE_FROM_REDUCER" : "MEPFLOW_CONTINUE_SAME");
 
-                var mRed = new AcadMenuItem("Add Reducer & Continue (عمل سلب وإكمال)");
-                mRed.Click += (s, e) => SendCmd("MEPFLOW_CONTINUE_REDUCER");
+                _mDuctReducer = new AcadMenuItem("Reducer (المسلوب)");
+                _mDuctReducer.Click += (s, e) => SendCmd("MEPFLOW_CONTINUE_REDUCER");
 
-                var mBranch = new AcadMenuItem("Build Branch / New Duct (بناء صاج تاني / تفريعة)");
-                mBranch.Click += (s, e) => SendCmd("MEPFLOW_CONTINUE_BRANCH");
+                _mEditReducerTab = new AcadMenuItem("Reducer (تعديل المسلوب في الشريط العلوي)");
+                _mEditReducerTab.Click += (s, e) => SendCmd("MEPFLOW_EDIT_REDUCER_BAR");
 
-                var mNet = new AcadMenuItem("Select Connected Network (تحديد الشبكة كاملة)");
-                mNet.Click += (s, e) => SendCmd("MEPFLOW_SELECT_NETWORK");
-
-                _rootMenu.MenuItems.Add(mSame);
-                _rootMenu.MenuItems.Add(mRed);
-                _rootMenu.MenuItems.Add(mBranch);
-                _rootMenu.MenuItems.Add(mNet);
-
-                _cme.MenuItems.Add(_rootMenu);
+                _cme.MenuItems.Add(_mDrawDuct);
+                _cme.MenuItems.Add(_mDuctReducer);
+                _cme.MenuItems.Add(_mEditReducerTab);
                 _cme.Popup += OnContextMenuPopup;
 
                 AcadApp.AddObjectContextMenuExtension(RXObject.GetClass(typeof(BlockReference)), _cme);
@@ -344,8 +341,8 @@ namespace HvacDuctPlugin
 
         private static void OnContextMenuPopup(object sender, EventArgs e)
         {
-            if (_rootMenu == null) return;
-            bool isSmartDuctSelected = false;
+            bool isDuct = false;
+            bool isReducer = false;
             try
             {
                 Document doc = AcadApp.DocumentManager.MdiActiveDocument;
@@ -358,11 +355,10 @@ namespace HvacDuctPlugin
                         {
                             foreach (ObjectId oid in sel.Value.GetObjectIds())
                             {
-                                if (tr.GetObject(oid, OpenMode.ForRead) is BlockReference br
-                                    && SmartMepDef.TryRead(br, out SmartMepDef sd) && sd.IsStraightDuct)
+                                if (tr.GetObject(oid, OpenMode.ForRead) is BlockReference br && SmartMepDef.TryRead(br, out SmartMepDef sd))
                                 {
-                                    isSmartDuctSelected = true;
-                                    break;
+                                    if (sd.IsStraightDuct) { isDuct = true; break; }
+                                    if (sd.Kind == "DUCT_REDUCER") { isReducer = true; break; }
                                 }
                             }
                             tr.Commit();
@@ -371,7 +367,11 @@ namespace HvacDuctPlugin
                 }
             }
             catch { }
-            _rootMenu.Visible = isSmartDuctSelected;
+
+            _isReducerSelected = isReducer;
+            if (_mDrawDuct != null) _mDrawDuct.Visible = isDuct || isReducer;
+            if (_mDuctReducer != null) _mDuctReducer.Visible = isDuct;
+            if (_mEditReducerTab != null) _mEditReducerTab.Visible = isReducer;
         }
 
         private static void SendCmd(string cmd)
