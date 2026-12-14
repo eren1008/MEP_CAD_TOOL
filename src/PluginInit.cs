@@ -77,6 +77,7 @@ namespace HvacDuctPlugin
                 MepSmartOverruleAndHoverHost.Register();
                 MepFlowDuctContextMenuManager.Register();
                 MepTopDuctBarManager.Register();
+                MepDuctTabSelectManager.Register();
                 StartTabAndStartupAuthWatcher();
                 OnlineUpdateService.CheckQuietlyOnStartupAsync();
             }
@@ -198,6 +199,7 @@ namespace HvacDuctPlugin
             MepSmartOverruleAndHoverHost.Unregister();
             MepFlowDuctContextMenuManager.Unregister();
             MepTopDuctBarManager.Unregister();
+            MepDuctTabSelectManager.Unregister();
             if (_tabWatcher != null)
             {
                 _tabWatcher.Stop();
