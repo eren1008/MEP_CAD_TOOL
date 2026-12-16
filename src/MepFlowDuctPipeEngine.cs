@@ -155,6 +155,7 @@ namespace HvacDuctPlugin
                     AllowNone = true
                 };
                 ppo.Keywords.Add("Size");
+                ppo.Keywords.Add("BOD");
                 ppo.Keywords.Add("GoUp");
                 ppo.Keywords.Add("GoDown");
                 ppo.Keywords.Add("EndCap");
@@ -175,21 +176,23 @@ namespace HvacDuctPlugin
                             double targetW = upd.NewWidthMm;
                             double targetH = activeShape == MepDuctShape.Round ? targetW : upd.NewHeightMm;
                             bool sizeChanged = Math.Abs(targetW - oldW) > 0.5 || Math.Abs(targetH - oldH) > 0.5;
+                            bool bodChanged = upd.BopChanged && Math.Abs(upd.NewBopMm - oldZ) > 1.0;
 
                             if (sizeChanged)
                             {
-                                double targetZ = oldZ;
-                                if (upd.BopChanged)
-                                    targetZ = upd.NewBopMm;
-                                else if (upd.SectionAlign == ReducerSectionAlign.StraightTop)
-                                    targetZ = oldZ + (oldH - targetH);
-                                else if (upd.SectionAlign == ReducerSectionAlign.Concentric)
-                                    targetZ = oldZ + (oldH - targetH) * 0.5;
+                                double redTargetZ = oldZ;
+                                if (!bodChanged)
+                                {
+                                    if (upd.SectionAlign == ReducerSectionAlign.StraightTop)
+                                        redTargetZ = oldZ + (oldH - targetH);
+                                    else if (upd.SectionAlign == ReducerSectionAlign.Concentric)
+                                        redTargetZ = oldZ + (oldH - targetH) * 0.5;
+                                }
 
                                 if (hasPrev)
                                 {
                                     var redIds = DrawSmartDuctReducer(
-                                        db, curPt, prevDir, oldW, oldH, targetW, targetH, oldZ, targetZ,
+                                        db, curPt, prevDir, oldW, oldH, targetW, targetH, oldZ, redTargetZ,
                                         upd.PlanAlign, sys, activeShape, sc, out Point3d newEndPt);
                                     undoStack.Push((redIds, curPt, oldW, oldH, oldZ, prevDir, true, prevRef, null, true));
                                     curPt = newEndPt;
@@ -198,18 +201,56 @@ namespace HvacDuctPlugin
 
                                 curW = targetW;
                                 curH = targetH;
-                                curBottomZ = targetZ;
+                                curBottomZ = redTargetZ;
                                 cfg.DuctWidthMm = curW;
                                 cfg.DuctHeightMm = curH;
                                 if (activeShape == MepDuctShape.Round) cfg.DuctDiaMm = curW;
                                 ed.WriteMessage($"\n  -> Auto-Reducer applied: {oldW:0}×{oldH:0} -> {curW:0}×{curH:0} (BOD {(curBottomZ >= 0 ? "+" : "")}{curBottomZ:0}).");
                             }
-                            else if (upd.BopChanged)
+
+                            if (bodChanged)
                             {
-                                curBottomZ = upd.NewBopMm;
+                                double fromZ = curBottomZ;
+                                double toZ = upd.NewBopMm;
+                                bool up = toZ > fromZ;
+                                if (hasPrev)
+                                {
+                                    var riseIds = DrawSmartRiser(
+                                        db, curPt, prevDir, curW, curH, fromZ, toZ, up, isPipe: false, sys, sc, out Point3d riserExitPt);
+                                    undoStack.Push((riseIds, curPt, curW, curH, fromZ, prevDir, true, prevRef, null, true));
+                                    curPt = riserExitPt;
+                                    prevRef = null;
+                                }
+                                curBottomZ = toZ;
+                                cfg.DuctElevationMm = toZ;
+                                cfg.DuctElevRef = DuctElevRef.BOD;
+                                ed.WriteMessage($"\n  -> Auto Vertical {(up ? "RISER UP ▲" : "DROP DOWN ▼")}: BOD {(fromZ >= 0 ? "+" : "")}{fromZ:0} -> {(toZ >= 0 ? "+" : "")}{toZ:0} mm (Δ{(toZ - fromZ >= 0 ? "+" : "")}{toZ - fromZ:0} mm).");
                             }
 
                             MepTopDuctBarManager.UpdateDrawingBarValues(sys.Prefix, curW, curH, curBottomZ, activeShape);
+                        }
+                        continue;
+                    }
+                    if (kw == "BOD")
+                    {
+                        double newBod = DuctRoutingCommand.PromptDoubleValue(ed, "\nEnter new Duct BOD level (mm)", curBottomZ, false);
+                        if (Math.Abs(newBod - curBottomZ) > 1.0)
+                        {
+                            double oldZ = curBottomZ;
+                            bool up = newBod > oldZ;
+                            if (hasPrev)
+                            {
+                                var riseIds = DrawSmartRiser(
+                                    db, curPt, prevDir, curW, curH, oldZ, newBod, up, isPipe: false, sys, sc, out Point3d riserExitPt);
+                                undoStack.Push((riseIds, curPt, curW, curH, oldZ, prevDir, true, prevRef, null, true));
+                                curPt = riserExitPt;
+                                prevRef = null;
+                            }
+                            curBottomZ = newBod;
+                            cfg.DuctElevationMm = newBod;
+                            cfg.DuctElevRef = DuctElevRef.BOD;
+                            MepTopDuctBarManager.UpdateDrawingBarValues(sys.Prefix, curW, curH, curBottomZ, activeShape);
+                            ed.WriteMessage($"\n  -> Auto Vertical {(up ? "RISER UP ▲" : "DROP DOWN ▼")}: BOD {(oldZ >= 0 ? "+" : "")}{oldZ:0} -> {(newBod >= 0 ? "+" : "")}{newBod:0} mm.");
                         }
                         continue;
                     }
@@ -251,8 +292,9 @@ namespace HvacDuctPlugin
                             ed, up ? "\nRise height ΔZ (mm)" : "\nDrop height ΔZ (mm)", 500.0, true);
                         double oldZ = curBottomZ;
                         curBottomZ = up ? (curBottomZ + deltaMm) : (curBottomZ - deltaMm);
-                        var riseIds = DrawSmartRiser(db, curPt, hasPrev ? prevDir : Vector3d.XAxis, curW, curH, oldZ, curBottomZ, up, isPipe: false, sys, sc);
+                        var riseIds = DrawSmartRiser(db, curPt, hasPrev ? prevDir : Vector3d.XAxis, curW, curH, oldZ, curBottomZ, up, isPipe: false, sys, sc, out Point3d riserExitPt);
                         undoStack.Push((riseIds, curPt, curW, curH, oldZ, prevDir, hasPrev, prevRef, null, true));
+                        curPt = riserExitPt;
                         prevRef = null;
                         MepTopDuctBarManager.UpdateDrawingBarValues(sys.Prefix, curW, curH, curBottomZ, activeShape);
                         ed.WriteMessage($"\n  -> Duct {(up ? "Rose UP" : "Dropped DOWN")} to BOD {(curBottomZ >= 0 ? "+" : "")}{curBottomZ:0} mm.");
@@ -680,7 +722,7 @@ namespace HvacDuctPlugin
                         double dz = DuctRoutingCommand.PromptDoubleValue(ed, up ? "\nRise height ΔZ (mm)" : "\nDrop height ΔZ (mm)", 600.0, true);
                         double oldEl = curElevMm;
                         curElevMm = up ? (curElevMm + dz) : (curElevMm - dz);
-                        var rIds = DrawSmartRiser(db, curPt, hasPrev ? prevDir : Vector3d.XAxis, curOd, curOd, oldEl, curElevMm, up, isPipe: true, sys, sc);
+                        var rIds = DrawSmartRiser(db, curPt, hasPrev ? prevDir : Vector3d.XAxis, curOd, curOd, oldEl, curElevMm, up, isPipe: true, sys, sc, out _);
                         undoStack.Push((rIds, curPt, curDn, oldEl, prevDir, hasPrev, prevPipe, null));
                         prevPipe = null;
                         MepTopDuctBarManager.UpdatePipeDrawingBarValues(sys.Prefix, cfg.PipeMaterialName, curDn, curOd, curElevMm, activeRef, curSlopePct);
@@ -1248,9 +1290,15 @@ namespace HvacDuctPlugin
             string code = (cfg.SelectedBlockCode ?? "SCD").ToUpperInvariant();
 
             Point3d insertPt;
+            Point3d hostAxisPt = Point3d.Origin;
+            Vector3d hostDir = Vector3d.XAxis;
+            Vector3d outwardNormal = Vector3d.YAxis;
             double rotRad = 0.0;
             double hostElevZ = cfg.ComputeDuctBottomZMm();
             double hostWidthMm = cfg.DuctWidthMm;
+            double hostHeightMm = cfg.DuctHeightMm;
+            bool isSideGrilleCode = code == "LSG" || code == "SAG" || code == "RAG" || code == "EAG" || code == "SMG";
+            bool hasHostDuct = false;
 
             if (snapToHost)
             {
@@ -1261,16 +1309,34 @@ namespace HvacDuctPlugin
                 PromptEntityResult per = ed.GetEntity(peo);
                 if (per.Status != PromptStatus.OK) return;
 
-                insertPt = new Point3d(per.PickedPoint.X, per.PickedPoint.Y, 0.0);
+                Point3d rawPick = new Point3d(per.PickedPoint.X, per.PickedPoint.Y, 0.0);
+                insertPt = rawPick;
                 using (Transaction tr = db.TransactionManager.StartTransaction())
                 {
                     if (MepFlowXDataHelper.TryReadBimData(tr, db, per.ObjectId, out MepBimElementData hm))
                     {
-                        insertPt = ProjectPointOnSeg(per.PickedPoint, hm.StartPt, hm.EndPt);
-                        Vector3d d = (hm.EndPt - hm.StartPt).GetNormal();
-                        rotRad = Math.Atan2(d.Y, d.X);
+                        hasHostDuct = true;
+                        hostAxisPt = ProjectPointOnSeg(rawPick, hm.StartPt, hm.EndPt);
+                        hostDir = (hm.EndPt - hm.StartPt).GetNormal();
+                        rotRad = Math.Atan2(hostDir.Y, hostDir.X);
                         hostElevZ = hm.StartZBottomMm;
                         if (hm.WidthMm > 20.0) hostWidthMm = hm.WidthMm;
+                        if (hm.HeightMm > 20.0) hostHeightMm = hm.HeightMm;
+
+                        if (isSideGrilleCode)
+                        {
+                            // تركيب الجريلة على الجدار الجانبي للصاج في الجهة التي نقر عليها المهندس!
+                            Vector3d perp = DuctGeometryBuilder.Perp2D(hostDir);
+                            double sideDot = (rawPick - hostAxisPt).DotProduct(perp);
+                            bool negSide = sideDot < 0.0;
+                            outwardNormal = negSide ? -perp : perp;
+                            insertPt = hostAxisPt + outwardNormal * (hostWidthMm * 0.5 * sc);
+                            rotRad = negSide ? (rotRad + Math.PI) : rotRad;
+                        }
+                        else
+                        {
+                            insertPt = hostAxisPt;
+                        }
                     }
                     tr.Commit();
                 }
@@ -1280,6 +1346,7 @@ namespace HvacDuctPlugin
                 PromptPointResult ppr = ed.GetPoint($"\nPick placement point for [{code} — {cfg.SelectedBlockTag}]: ");
                 if (ppr.Status != PromptStatus.OK) return;
                 insertPt = new Point3d(ppr.Value.X, ppr.Value.Y, 0.0);
+                hostAxisPt = insertPt;
             }
 
             TerminalsAndEquipBuilder.EnsureLayersExist(db);
@@ -1305,12 +1372,45 @@ namespace HvacDuctPlugin
                     layer = TerminalsAndEquipBuilder.GrilleLayer;
                     col = code == "RCD" ? (short)3 : (code == "ECD" ? (short)2 : (short)5);
                 }
-                else if (code == "SAG" || code == "RAG" || code == "EAG" || code == "SMG")
+                else if (code == "LSG" || code == "SAG" || code == "RAG" || code == "EAG" || code == "SMG")
                 {
-                    SideGrilleType gt = code == "RAG" ? SideGrilleType.RAG : (code == "EAG" ? SideGrilleType.EAG : (code == "SMG" ? SideGrilleType.SMG : SideGrilleType.SAG));
+                    SideGrilleType gt = code == "LSG" ? SideGrilleType.LSG
+                        : (code == "RAG" ? SideGrilleType.RAG
+                        : (code == "EAG" ? SideGrilleType.EAG
+                        : (code == "SMG" ? SideGrilleType.SMG : SideGrilleType.SAG)));
                     builder = () => TerminalsAndEquipBuilder.BuildSideGrilleLocal(gt, cfg.SelectedBlockSizeMm, false);
                     layer = TerminalsAndEquipBuilder.GrilleLayer;
-                    col = 5;
+                    col = code == "LSG" ? (short)4 : (code == "SMG" ? (short)1 : (short)5);
+                    boxW = cfg.SelectedBlockSizeMm;
+                    boxH = cfg.SelectedBlockNeckMm;
+                    if (code == "LSG")
+                    {
+                        double targetLowBod = cfg.SelectedBlockLowBodMm;
+                        // إذا كان الصاج الحامل عالياً عن منسوب الجريلة المنخفضة، نرسم نازل رأسي تلقائياً إلى ليفل الجريلة!
+                        if (hasHostDuct && hostElevZ > targetLowBod + 250.0)
+                        {
+                            var activeSys = cfg.GetActiveDuctSystem();
+                            var dropDef = new SmartMepDef
+                            {
+                                Kind = "RISER",
+                                SystemName = activeSys.Name,
+                                Prefix = activeSys.Prefix,
+                                Shape = "RECT",
+                                Material = cfg.DuctMaterial,
+                                Spec = "DN",
+                                WidthMm = Math.Min(hostWidthMm, Math.Max(200.0, boxW)),
+                                HeightMm = Math.Max(150.0, boxH),
+                                LengthDrw = Math.Max(200.0, Math.Min(hostWidthMm * 0.65, 350.0)) * sc,
+                                StartZBottomMm = hostElevZ,
+                                EndZBottomMm = targetLowBod,
+                                ColorIndex = activeSys.ColorIndex,
+                                LayerName = activeSys.LayerName
+                            };
+                            SmartMepBlockFactory.CreateSmartBlock(tr, db, space, dropDef, hostAxisPt, Math.Atan2(hostDir.Y, hostDir.X), sc);
+                        }
+                        if (!hasHostDuct || hostElevZ > targetLowBod + 250.0)
+                            hostElevZ = targetLowBod;
+                    }
                 }
                 else if (code == "VCD" || code == "FD" || code == "FSD")
                 {
@@ -1420,7 +1520,28 @@ namespace HvacDuctPlugin
                 if (isDamper)
                     AccessoryXDataHelper.AttachDamperMetadata(tr, db, br, dmpType, boxW, cfg.DuctHeightMm, hostElevZ);
 
-                if (!string.IsNullOrWhiteSpace(cfg.SelectedBlockTag))
+                if (isSideGrilleCode)
+                {
+                    double tagAngle = Math.Atan2(hostDir.Y, hostDir.X);
+                    if (tagAngle > Math.PI * 0.5 || tagAngle <= -Math.PI * 0.5) tagAngle += Math.PI;
+                    Point3d tagLoc = insertPt + outwardNormal * (320.0 * sc);
+                    string titlePrefix = string.IsNullOrWhiteSpace(cfg.SelectedBlockTag) ? code : cfg.SelectedBlockTag;
+                    string sizeTag = code == "LSG"
+                        ? $"{titlePrefix} {boxW:0}×{boxH:0}\\PBOD {(hostElevZ >= 0 ? "+" : "")}{hostElevZ:0} mm (LOW)"
+                        : $"{titlePrefix} {boxW:0}×{boxH:0}";
+                    var mt = new MText
+                    {
+                        Layer = DuctGeometryBuilder.TagLayer,
+                        Location = tagLoc,
+                        Rotation = tagAngle,
+                        TextHeight = 90.0 * sc,
+                        Attachment = AttachmentPoint.MiddleCenter,
+                        ColorIndex = col,
+                        Contents = sizeTag
+                    };
+                    space.AppendEntity(mt); tr.AddNewlyCreatedDBObject(mt, true);
+                }
+                else if (!string.IsNullOrWhiteSpace(cfg.SelectedBlockTag))
                 {
                     var mt = new MText
                     {
@@ -1525,11 +1646,15 @@ namespace HvacDuctPlugin
             return ids;
         }
 
-        private static List<ObjectId> DrawSmartRiser(
+        internal static List<ObjectId> DrawSmartRiser(
             Database db, Point3d pt, Vector3d dir, double wMm, double hMm, double zFrom, double zTo,
-            bool up, bool isPipe, MepSystemDef sys, double sc)
+            bool up, bool isPipe, MepSystemDef sys, double sc, out Point3d exitPt)
         {
             var ids = new List<ObjectId>();
+            Vector3d uDir = dir.Length > 1e-4 ? dir.GetNormal() : Vector3d.XAxis;
+            double boxLenDrw = isPipe ? 0.0 : Math.Max(220.0, Math.Min(wMm * 0.75, 450.0)) * sc;
+            exitPt = pt + uDir * boxLenDrw;
+
             var rDef = new SmartMepDef
             {
                 Kind = "RISER",
@@ -1539,17 +1664,17 @@ namespace HvacDuctPlugin
                 Material = isPipe ? MepFlowSettings.Current.PipeMaterialName : MepFlowSettings.Current.DuctMaterial,
                 Spec = up ? "UP" : "DN",
                 WidthMm = wMm,
-                HeightMm = Math.Max(100.0, Math.Abs(zTo - zFrom) + (isPipe ? 0.0 : hMm)),
-                LengthDrw = 0.0,
-                StartZBottomMm = Math.Min(zFrom, zTo),
-                EndZBottomMm = Math.Max(zFrom, zTo),
+                HeightMm = Math.Max(100.0, hMm),
+                LengthDrw = boxLenDrw,
+                StartZBottomMm = zFrom,
+                EndZBottomMm = zTo,
                 ColorIndex = sys.ColorIndex,
                 LayerName = sys.LayerName
             };
             using (Transaction tr = db.TransactionManager.StartTransaction())
             {
                 BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
-                var br = SmartMepBlockFactory.CreateSmartBlock(tr, db, space, rDef, pt, Math.Atan2(dir.Y, dir.X), sc);
+                var br = SmartMepBlockFactory.CreateSmartBlock(tr, db, space, rDef, pt, Math.Atan2(uDir.Y, uDir.X), sc);
                 ids.Add(br.ObjectId);
                 tr.Commit();
             }

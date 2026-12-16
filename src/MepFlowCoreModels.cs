@@ -165,6 +165,7 @@ namespace HvacDuctPlugin
         public double SelectedBlockNeckMm { get; set; } = 300.0;
         public string SelectedBlockTag { get; set; } = "SCD-01";
         public double SelectedBlockFlowCfm { get; set; } = 350.0;
+        public double SelectedBlockLowBodMm { get; set; } = 600.0;
 
         public List<MepSystemDef> DuctSystems { get; } = new List<MepSystemDef>
         {

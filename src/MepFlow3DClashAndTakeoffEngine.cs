@@ -532,15 +532,28 @@ namespace HvacDuctPlugin
             if (el.Kind == "RISER" || el.Kind == "ARMOVER")
             {
                 double zBot = Math.Min(el.StartZBottomMm, el.EndZBottomMm) * sc;
-                double zH = Math.Max(80.0 * sc, Math.Abs(el.EndZBottomMm - el.StartZBottomMm) * sc + hDrw * 0.25);
+                double ductHDrw = (el.Shape == "PIPE" || el.Shape == "ROUND") ? wDrw : Math.Max(100.0 * sc, Math.Min(hDrw, wDrw));
+                double zH = Math.Max(120.0 * sc, Math.Abs(el.EndZBottomMm - el.StartZBottomMm) * sc + ductHDrw);
                 var s = new Solid3d();
-                if (el.Shape == "PIPE" || el.Shape == "ROUND")
-                    s.CreateFrustum(zH, wDrw * 0.5, wDrw * 0.5, wDrw * 0.5);
-                else
-                    s.CreateBox(wDrw, wDrw, zH);
+                double shaftLen = el.StartPt.DistanceTo(el.EndPt);
 
-                Point3d ctr = new Point3d(el.StartPt.X, el.StartPt.Y, zBot + zH * 0.5);
-                s.TransformBy(Matrix3d.Displacement(ctr - Point3d.Origin));
+                if (el.Shape == "PIPE" || el.Shape == "ROUND")
+                {
+                    s.CreateFrustum(zH, wDrw * 0.5, wDrw * 0.5, wDrw * 0.5);
+                    Point3d ctr = new Point3d(el.StartPt.X, el.StartPt.Y, zBot + zH * 0.5);
+                    s.TransformBy(Matrix3d.Displacement(ctr - Point3d.Origin));
+                }
+                else
+                {
+                    double bx = shaftLen > 20.0 * sc ? shaftLen : wDrw;
+                    s.CreateBox(bx, wDrw, zH);
+                    double rot = shaftLen > 20.0 * sc ? Math.Atan2(el.EndPt.Y - el.StartPt.Y, el.EndPt.X - el.StartPt.X) : 0.0;
+                    if (Math.Abs(rot) > 1e-5)
+                        s.TransformBy(Matrix3d.Rotation(rot, Vector3d.ZAxis, Point3d.Origin));
+                    Point3d mid = shaftLen > 20.0 * sc ? (el.StartPt + (el.EndPt - el.StartPt) * 0.5) : el.StartPt;
+                    Point3d ctr = new Point3d(mid.X, mid.Y, zBot + zH * 0.5);
+                    s.TransformBy(Matrix3d.Displacement(ctr - Point3d.Origin));
+                }
                 res.Add(s);
                 return res;
             }

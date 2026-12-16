@@ -492,25 +492,51 @@ namespace HvacDuctPlugin
             }
             else
             {
-                double hw = (def.WidthMm * 0.5) * sc;
-                double hh = Math.Max(100.0, def.WidthMm * 0.35) * sc;
+                bool isUp = string.Equals(def.Spec, "UP", StringComparison.OrdinalIgnoreCase);
+                double hw = Math.Max(50.0, def.WidthMm * 0.5) * sc;
+                double boxLen = def.LengthDrw > 40.0 * sc
+                    ? def.LengthDrw
+                    : Math.Max(220.0, Math.Min(def.WidthMm * 0.75, 450.0)) * sc;
+
+                // صندوق الصاعد/النازل يبدأ من x=0 (نهاية الصاج السابق) وينتهي عند x=boxLen (بداية الصاج التالي)
                 var box = new DbPolyline(4);
-                box.AddVertexAt(0, new Point2d(-hh, hw), 0, 0, 0);
-                box.AddVertexAt(1, new Point2d(hh, hw), 0, 0, 0);
-                box.AddVertexAt(2, new Point2d(hh, -hw), 0, 0, 0);
-                box.AddVertexAt(3, new Point2d(-hh, -hw), 0, 0, 0);
+                box.AddVertexAt(0, new Point2d(0.0, hw), 0, 0, 0);
+                box.AddVertexAt(1, new Point2d(boxLen, hw), 0, 0, 0);
+                box.AddVertexAt(2, new Point2d(boxLen, -hw), 0, 0, 0);
+                box.AddVertexAt(3, new Point2d(0.0, -hw), 0, 0, 0);
                 box.Closed = true; box.Layer = lyr; box.ColorIndex = col;
                 ents.Add(box);
-                ents.Add(new AcadLine(new Point3d(-hh, hw, 0), new Point3d(hh, -hw, 0)) { Layer = lyr, ColorIndex = col });
-                ents.Add(new AcadLine(new Point3d(hh, hw, 0), new Point3d(-hh, -hw, 0)) { Layer = lyr, ColorIndex = col });
+
+                if (isUp)
+                {
+                    // رمز صاعد للأعلى (UP): قطران X كاملان + سهم صعود واضح
+                    ents.Add(new AcadLine(new Point3d(0.0, hw, 0), new Point3d(boxLen, -hw, 0)) { Layer = lyr, ColorIndex = col });
+                    ents.Add(new AcadLine(new Point3d(boxLen, hw, 0), new Point3d(0.0, -hw, 0)) { Layer = lyr, ColorIndex = col });
+                }
+                else
+                {
+                    // رمز نازل للأسفل (DN): قطر رئيسي + إطار داخلي متدرج يوضح الهبوط للأسفل
+                    double inset = Math.Min(boxLen * 0.16, hw * 0.25);
+                    ents.Add(new AcadLine(new Point3d(0.0, hw, 0), new Point3d(boxLen, -hw, 0)) { Layer = lyr, ColorIndex = col });
+                    var innerBox = new DbPolyline(4);
+                    innerBox.AddVertexAt(0, new Point2d(inset, hw - inset), 0, 0, 0);
+                    innerBox.AddVertexAt(1, new Point2d(boxLen - inset, hw - inset), 0, 0, 0);
+                    innerBox.AddVertexAt(2, new Point2d(boxLen - inset, -(hw - inset)), 0, 0, 0);
+                    innerBox.AddVertexAt(3, new Point2d(inset, -(hw - inset)), 0, 0, 0);
+                    innerBox.Closed = true; innerBox.Layer = lyr; innerBox.ColorIndex = 8;
+                    ents.Add(innerBox);
+                }
+
+                double dzMm = def.EndZBottomMm - def.StartZBottomMm;
+                string dzPart = Math.Abs(dzMm) > 1.0 ? $" (Δ{(dzMm >= 0 ? "+" : "")}{dzMm:0})" : "";
                 ents.Add(new MText
                 {
                     Layer = DuctGeometryBuilder.TagLayer,
-                    Location = new Point3d(0, hw + 140.0 * sc, 0),
+                    Location = new Point3d(boxLen * 0.5, hw + 135.0 * sc, 0),
                     TextHeight = 85.0 * sc,
-                    Attachment = AttachmentPoint.MiddleLeft,
-                    ColorIndex = 2,
-                    Contents = $"{(def.Spec == "UP" ? "UP" : "DN")} TO BOD {(def.EndZBottomMm >= 0 ? "+" : "")}{def.EndZBottomMm:0}"
+                    Attachment = AttachmentPoint.BottomCenter,
+                    ColorIndex = isUp ? (short)3 : (short)30,
+                    Contents = $"{(isUp ? "▲ UP" : "▼ DN")} TO BOD {(def.EndZBottomMm >= 0 ? "+" : "")}{def.EndZBottomMm:0}{dzPart}"
                 });
             }
             return ents;

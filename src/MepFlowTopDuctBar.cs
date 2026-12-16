@@ -1026,6 +1026,28 @@ namespace HvacDuctPlugin
             return update != null;
         }
 
+        /// <summary>
+        /// استدعاء مباشر من اللوحة الجانبية عند تغيير منسوب الـ BOD أثناء رسم الصاج لتنفيذ صاعد/نازل رأسي فوراً!
+        /// </summary>
+        public static void RequestLiveBodChange(double newBodMm)
+        {
+            Document doc = AcadApp.DocumentManager.MdiActiveDocument;
+            if (!_isDrawingDuct || doc == null) return;
+            var cfg = MepFlowSettings.Current;
+            double w = cfg.DuctShape == MepDuctShape.Round ? cfg.DuctDiaMm : cfg.DuctWidthMm;
+            double h = cfg.DuctShape == MepDuctShape.Round ? cfg.DuctDiaMm : cfg.DuctHeightMm;
+            _pendingDuctDrawUpdate = new PendingDrawSizeUpdate
+            {
+                NewWidthMm = w,
+                NewHeightMm = h,
+                NewBopMm = newBodMm,
+                BopChanged = true,
+                PlanAlign = ReducerPlanAlign.Concentric,
+                SectionAlign = ReducerSectionAlign.StraightBottom
+            };
+            doc.SendStringToExecute("TopSize ", true, false, false);
+        }
+
         // =====================================================================
         // وضع رسم المواسير الحي (Drawing Pipe Mode + Auto-Pipe-Reducer)
         // =====================================================================
@@ -1137,8 +1159,10 @@ namespace HvacDuctPlugin
                             && def.IsStraightDuct)
                         {
                             double oldW = def.WidthMm;
+                            double oldBodZ = def.StartZBottomMm;
                             Point3d oldS = def.GetWorldStart(br);
                             Point3d oldE = def.GetWorldEnd(br);
+                            Vector3d ductDir = def.GetWorldDir(br);
 
                             def.WidthMm = newW;
                             def.HeightMm = def.Shape == "ROUND" ? newW : newH;
@@ -1155,6 +1179,10 @@ namespace HvacDuctPlugin
 
                             if (Math.Abs(newW - oldW) > 0.5)
                                 UpdateAdjacentElbowsAndDampers(tr, doc.Database, oid, oldS, oldE, oldW, newW, def.Spec, sc);
+
+                            // عند تغيير BOD لصاج محدد، نفحص الصاج المتصل به ونضع صاعد/نازل رأسي (UP/DN) تلقائياً عند نقطة فرق المنسوب!
+                            if (Math.Abs(newBod - oldBodZ) > 1.0)
+                                CreateAutoRisersForElevationChange(tr, doc.Database, oid, def, oldS, oldE, ductDir, newBod, _selectedDuctIds, sc);
 
                             validIds.Add(oid);
                         }
@@ -1390,6 +1418,76 @@ namespace HvacDuctPlugin
                     odef.HeightMm = newOd;
                     odef.Spec = newSpec;
                     SmartMepBlockFactory.RebuildSmartBlock(tr, db, obr, odef, obr.Position, obr.Rotation, sc);
+                }
+            }
+        }
+
+        private static void CreateAutoRisersForElevationChange(
+            Transaction tr, Database db, ObjectId movedDuctId, SmartMepDef movedDef,
+            Point3d s, Point3d e, Vector3d dir, double newBodMm, List<ObjectId> selectedSet, double sc)
+        {
+            double joinTol = Math.Max(75.0 * sc, (movedDef.WidthMm * 0.5) * sc * 0.40);
+            BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
+            bool hasRiserAtS = false, hasRiserAtE = false;
+
+            foreach (ObjectId oid in space)
+            {
+                if (oid.IsNull || oid.IsErased || oid == movedDuctId) continue;
+                if (selectedSet != null && selectedSet.Contains(oid)) continue;
+                if (!(tr.GetObject(oid, OpenMode.ForRead) is BlockReference obr)) continue;
+                if (!SmartMepDef.TryRead(obr, out SmartMepDef odef)) continue;
+                if (odef.Kind == "RISER") continue;
+                if (odef.Kind != "DUCT" && odef.Kind != "DUCT_ELBOW" && odef.Kind != "DUCT_REDUCER") continue;
+
+                double neighborZ = odef.EndZBottomMm;
+                if (Math.Abs(neighborZ - newBodMm) <= 1.0) continue;
+
+                Point3d os = odef.GetWorldStart(obr);
+                Point3d oe = odef.GetWorldEnd(obr);
+
+                if (!hasRiserAtS && (os.DistanceTo(s) <= joinTol || oe.DistanceTo(s) <= joinTol))
+                {
+                    hasRiserAtS = true;
+                    bool up = newBodMm > neighborZ;
+                    var rDef = new SmartMepDef
+                    {
+                        Kind = "RISER",
+                        SystemName = movedDef.SystemName,
+                        Prefix = movedDef.Prefix,
+                        Shape = movedDef.Shape,
+                        Material = movedDef.Material,
+                        Spec = up ? "UP" : "DN",
+                        WidthMm = movedDef.WidthMm,
+                        HeightMm = movedDef.HeightMm,
+                        LengthDrw = Math.Max(200.0, Math.Min(movedDef.WidthMm * 0.65, 380.0)) * sc,
+                        StartZBottomMm = neighborZ,
+                        EndZBottomMm = newBodMm,
+                        ColorIndex = movedDef.ColorIndex,
+                        LayerName = movedDef.LayerName
+                    };
+                    SmartMepBlockFactory.CreateSmartBlock(tr, db, space, rDef, s, Math.Atan2(dir.Y, dir.X), sc);
+                }
+                else if (!hasRiserAtE && (os.DistanceTo(e) <= joinTol || oe.DistanceTo(e) <= joinTol))
+                {
+                    hasRiserAtE = true;
+                    bool up = neighborZ > newBodMm;
+                    var rDef = new SmartMepDef
+                    {
+                        Kind = "RISER",
+                        SystemName = movedDef.SystemName,
+                        Prefix = movedDef.Prefix,
+                        Shape = movedDef.Shape,
+                        Material = movedDef.Material,
+                        Spec = up ? "UP" : "DN",
+                        WidthMm = movedDef.WidthMm,
+                        HeightMm = movedDef.HeightMm,
+                        LengthDrw = Math.Max(200.0, Math.Min(movedDef.WidthMm * 0.65, 380.0)) * sc,
+                        StartZBottomMm = newBodMm,
+                        EndZBottomMm = neighborZ,
+                        ColorIndex = movedDef.ColorIndex,
+                        LayerName = movedDef.LayerName
+                    };
+                    SmartMepBlockFactory.CreateSmartBlock(tr, db, space, rDef, e, Math.Atan2(dir.Y, dir.X), sc);
                 }
             }
         }

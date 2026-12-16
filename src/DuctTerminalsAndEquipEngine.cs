@@ -21,6 +21,7 @@ namespace HvacDuctPlugin
     public enum SideGrilleType
     {
         SAG, // Supply Air Grille
+        LSG, // Low Supply Grille (جريلة سبلاي منخفضة — ليفل منخفض)
         RAG, // Return Air Grille
         EAG, // Exhaust Air Grille
         SMG  // Smoke Extract Grille
@@ -157,15 +158,21 @@ namespace HvacDuctPlugin
         public static List<Entity> BuildSideGrilleLocal(SideGrilleType type, double width, bool isPreview)
         {
             var ents = new List<Entity>();
-            short color = type == SideGrilleType.SMG ? (short)1 : (short)2;
+            short color = type == SideGrilleType.SMG ? (short)1 : (type == SideGrilleType.LSG ? (short)4 : (short)2);
 
             double halfW = width / 2.0;
-            double collarDepth = 80.0;
-            double flangeExt = 30.0;
+            double collarDepth = type == SideGrilleType.LSG ? 105.0 : 80.0;
+            double flangeExt = 32.0;
 
             // عنق الجريل الخارج من جدار الصاج
             ents.Add(MakeLine(-halfW, 0, -halfW, collarDepth, isPreview, color));
             ents.Add(MakeLine(halfW, 0, halfW, collarDepth, isPreview, color));
+            if (type == SideGrilleType.LSG)
+            {
+                // خط ربط خلفي + ريش مزدوجة لتمييز جريلة السبلاي المنخفضة (Low Supply Grille)
+                ents.Add(MakeLine(-halfW, 0, halfW, 0, isPreview, color));
+                ents.Add(MakeLine(-halfW, collarDepth - 44.0, halfW, collarDepth - 44.0, isPreview, color));
+            }
 
             // واجهة الجريل السميكة (Grille Face)
             ents.Add(MakeThickLine(-halfW - flangeExt, collarDepth, halfW + flangeExt, collarDepth, 18.0, isPreview, color));
@@ -174,7 +181,7 @@ namespace HvacDuctPlugin
             ents.Add(MakeLine(-halfW, collarDepth - 22.0, halfW, collarDepth - 22.0, isPreview, color));
 
             // أسهم اتجاه دفع أو سحب الهواء (3 أسهم موزعة على عرض الجريل)
-            bool isSupply = (type == SideGrilleType.SAG);
+            bool isSupply = (type == SideGrilleType.SAG || type == SideGrilleType.LSG);
             double arrowStartY = collarDepth + 40.0;
             double arrowLen = 130.0;
             double[] xPositions = { -width * 0.28, 0.0, width * 0.28 };
@@ -538,6 +545,7 @@ namespace HvacDuctPlugin
         private Point3d _axisPt;
         private bool _negativeSide;
 
+        public Point3d AxisPoint => _axisPt;
         public Point3d WallInsertPoint =>
             _axisPt + ((_negativeSide ? -_ductPerp : _ductPerp) * (_main.Width / 2.0));
 
@@ -714,6 +722,7 @@ namespace HvacDuctPlugin
         private readonly TextBox _txtHeight;
         private readonly TextBox _txtCfm;
         private readonly TextBox _txtFreeAreaPct;
+        private readonly TextBox _txtMountBod;
         private readonly TextBlock _lblVelocityPreview;
 
         public SideGrilleType SelectedType { get; private set; }
@@ -721,9 +730,10 @@ namespace HvacDuctPlugin
         public double GrilleHeight { get; private set; }
         public double AirflowCfm { get; private set; }
         public double FreeAreaRatio { get; private set; } = 0.72;
+        public double MountBodMm { get; private set; } = 600.0;
         public double ComputedFaceVelMs { get; private set; }
 
-        public SideGrilleInputDialog(SideGrilleType defType, double defW, double defH, double defCfm, double defFreeRatio = 0.72)
+        public SideGrilleInputDialog(SideGrilleType defType, double defW, double defH, double defCfm, double defFreeRatio = 0.72, double defMountBodMm = 600.0)
         {
             Title = "Sidewall Grille Size, CFM & Auto Velocity (الجريل الجانبي)";
             Width = 460;
@@ -797,11 +807,20 @@ namespace HvacDuctPlugin
 
             _cmbType = new ComboBox { Height = 27 };
             _cmbType.Items.Add("SAG — Supply Air Grille");
+            _cmbType.Items.Add("LSG — Low Supply Grille (جريلة سبلاي منخفضة)");
             _cmbType.Items.Add("RAG — Return Air Grille");
             _cmbType.Items.Add("EAG — Exhaust Air Grille");
             _cmbType.Items.Add("SMG — Smoke Extract Grille");
             _cmbType.SelectedIndex = (int)defType;
-            _cmbType.SelectionChanged += (s, e) => UpdateVelocityLive();
+            _cmbType.SelectionChanged += (s, e) =>
+            {
+                if (_txtMountBod != null && _cmbType.SelectedIndex == (int)SideGrilleType.LSG)
+                {
+                    if (!double.TryParse(_txtMountBod.Text, out double curEl) || curEl > 1800.0)
+                        _txtMountBod.Text = "600";
+                }
+                UpdateVelocityLive();
+            };
             AddRow(grid, 0, "Grille Type (النوع):", _cmbType);
 
             _txtWidth = MakeBox(defW.ToString("0", CultureInfo.InvariantCulture));
@@ -815,6 +834,9 @@ namespace HvacDuctPlugin
 
             _txtFreeAreaPct = MakeBox((defFreeRatio * 100.0).ToString("0", CultureInfo.InvariantCulture));
             AddRow(grid, 4, "Free Area Ratio (% — نسبة الفتحات):", _txtFreeAreaPct);
+
+            _txtMountBod = MakeBox(defMountBodMm.ToString("0", CultureInfo.InvariantCulture));
+            AddRow(grid, 5, "Low Mount BOD (منسوب التركيب mm):", _txtMountBod);
 
             root.Children.Add(grid);
 
@@ -907,6 +929,7 @@ namespace HvacDuctPlugin
             double effArea = Math.Max(1e-5, (GrilleWidth / 1000.0) * (GrilleHeight / 1000.0) * FreeAreaRatio);
             ComputedFaceVelMs = qM3s / effArea;
 
+            MountBodMm = double.TryParse(_txtMountBod?.Text?.Trim().Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out double mBod) ? mBod : 600.0;
             DialogResult = true;
             Close();
         }
@@ -1070,6 +1093,7 @@ namespace HvacDuctPlugin
         private static double _sideH = 200.0;
         private static double _sideCfm = 600.0;
         private static double _sideFreeRatio = 0.72;
+        private static double _sideMountBodMm = 600.0;
 
         private static CeilingDiffuserType _ceilType = CeilingDiffuserType.SCD;
         private static double _ceilOuter = 600.0;
@@ -1077,58 +1101,105 @@ namespace HvacDuctPlugin
         private static double _ceilCfm = 500.0;
         private static double _ceilRot = 0.0;
 
+        [CommandMethod("INSERT_LOW_SUPPLY_GRILLE")]
+        public void InsertLowSupplyGrille()
+        {
+            if (!LicenseGuard.EnsureAuthorized()) return;
+            _sideType = SideGrilleType.LSG;
+            if (_sideW < 300.0) _sideW = 600.0;
+            if (_sideH < 150.0) _sideH = 300.0;
+            if (_sideMountBodMm > 1800.0 || _sideMountBodMm < 0.0) _sideMountBodMm = 600.0;
+            ExecuteSidewallGrilleFlow();
+        }
+
         [CommandMethod("INSERT_SIDE_GRILLE")]
         public void InsertSidewallGrille()
         {
-
             if (!LicenseGuard.EnsureAuthorized()) return;
+            ExecuteSidewallGrilleFlow();
+        }
+
+        private void ExecuteSidewallGrilleFlow()
+        {
             Document doc = AcadApp.DocumentManager.MdiActiveDocument;
             Database db = doc.Database;
             Editor ed = doc.Editor;
 
             TerminalsAndEquipBuilder.EnsureLayersExist(db);
 
-            var dlg = new SideGrilleInputDialog(_sideType, _sideW, _sideH, _sideCfm, _sideFreeRatio);
+            var dlg = new SideGrilleInputDialog(_sideType, _sideW, _sideH, _sideCfm, _sideFreeRatio, _sideMountBodMm);
             if (AcadApp.ShowModalWindow(dlg) != true) return;
             _sideType = dlg.SelectedType;
             _sideW = dlg.GrilleWidth;
             _sideH = dlg.GrilleHeight;
             _sideCfm = dlg.AirflowCfm;
             _sideFreeRatio = dlg.FreeAreaRatio;
+            _sideMountBodMm = dlg.MountBodMm;
+
+            double sc = MepFlowSettings.Current.MmToDrawing;
 
             while (true)
             {
+                string lowHint = _sideType == SideGrilleType.LSG ? $" | Low BOD +{_sideMountBodMm:0}" : "";
                 var peo = new PromptEntityOptions(
-                    $"\nSelect duct to mount {_sideType} ({_sideW:0}x{_sideH:0} | {_sideCfm:0} CFM) side grille (or Esc to exit): ");
-                peo.SetRejectMessage("\nPlease select a duct line drawn by the HVAC tool.");
+                    $"\nSelect duct (Smart or Classic) to mount {_sideType} ({_sideW:0}×{_sideH:0}{lowHint} | {_sideCfm:0} CFM) (or Esc to exit): ");
+                peo.SetRejectMessage("\nPlease select a duct (Smart MEP FLOW Duct or Classic Duct Line).");
                 peo.AddAllowedClass(typeof(Line), exactMatch: true);
+                peo.AddAllowedClass(typeof(BlockReference), exactMatch: true);
 
                 PromptEntityResult per = ed.GetEntity(peo);
                 if (per.Status != PromptStatus.OK) break;
 
-                MainDuctMetadata mainMeta;
-                Point3d initialAxisPt;
+                MainDuctMetadata mainMeta = null;
+                Point3d initialAxisPt = Point3d.Origin;
+                bool isSmartHost = false;
 
                 using (Transaction tr = db.TransactionManager.StartTransaction())
                 {
-                    if (!DuctXDataHelper.TryReadDuctData(tr, db, per.ObjectId, out mainMeta))
+                    Entity pickedEnt = tr.GetObject(per.ObjectId, OpenMode.ForRead) as Entity;
+                    Point3d rawPick = new Point3d(per.PickedPoint.X, per.PickedPoint.Y, 0.0);
+
+                    if (pickedEnt is BlockReference br && SmartMepDef.TryRead(br, out SmartMepDef sd) && sd.IsStraightDuct)
                     {
-                        ed.WriteMessage("\nSelected line has no HVAC duct metadata (XData).");
+                        isSmartHost = true;
+                        Point3d sPt = sd.GetWorldStart(br);
+                        Point3d ePt = sd.GetWorldEnd(br);
+                        mainMeta = new MainDuctMetadata
+                        {
+                            AxisStart = sPt,
+                            AxisEnd = ePt,
+                            Width = sd.WidthMm * sc,
+                            Height = sd.HeightMm,
+                            Bop = sd.StartZBottomMm,
+                            FlowDir = sd.GetWorldDir(br)
+                        };
+                        Vector3d ab = ePt - sPt;
+                        double l2 = ab.LengthSqrd;
+                        double t = l2 > 1e-6 ? Math.Max(0.0, Math.Min(1.0, (rawPick - sPt).DotProduct(ab) / l2)) : 0.5;
+                        initialAxisPt = sPt + ab * t;
+                    }
+                    else if (DuctXDataHelper.TryReadDuctData(tr, db, per.ObjectId, out mainMeta))
+                    {
+                        Line centerLine = (Line)tr.GetObject(mainMeta.CenterLineId, OpenMode.ForRead);
+                        initialAxisPt = centerLine.GetClosestPointTo(rawPick, extend: false);
+                    }
+                    else
+                    {
+                        ed.WriteMessage("\nSelected entity has no HVAC duct metadata.");
+                        tr.Commit();
                         continue;
                     }
-
-                    Line centerLine = (Line)tr.GetObject(mainMeta.CenterLineId, OpenMode.ForRead);
-                    Point3d rawPick = new Point3d(per.PickedPoint.X, per.PickedPoint.Y, 0.0);
-                    initialAxisPt = centerLine.GetClosestPointTo(rawPick, extend: false);
                     tr.Commit();
                 }
 
                 if (_sideH > mainMeta.Height)
                     ed.WriteMessage($"\n[Note] Grille Height ({_sideH:0}mm) > Duct Height ({mainMeta.Height:0}mm).");
 
+                double drawScale = isSmartHost ? sc : 1.0;
+
                 while (true)
                 {
-                    var jig = new SideGrillePlacementJig(mainMeta, initialAxisPt, _sideType, _sideW, _sideH, _sideCfm);
+                    var jig = new SideGrillePlacementJig(mainMeta, initialAxisPt, _sideType, _sideW * drawScale, _sideH, _sideCfm);
                     PromptResult res = ed.Drag(jig);
 
                     if (res.Status == PromptStatus.Keyword)
@@ -1136,7 +1207,7 @@ namespace HvacDuctPlugin
                         switch (res.StringResult)
                         {
                             case "Type":
-                                _sideType = (SideGrilleType)(((int)_sideType + 1) % 4);
+                                _sideType = (SideGrilleType)(((int)_sideType + 1) % 5);
                                 ed.WriteMessage($"\nSwitched side grille type to: {_sideType}");
                                 break;
                             case "Width":
@@ -1154,7 +1225,7 @@ namespace HvacDuctPlugin
 
                     if (res.Status == PromptStatus.OK)
                     {
-                        CommitSideGrille(db, mainMeta, jig.WallInsertPoint, jig.RotationAngle, jig.OutwardNormal);
+                        CommitSideGrille(db, mainMeta, jig.AxisPoint, jig.WallInsertPoint, jig.RotationAngle, jig.OutwardNormal, drawScale);
                     }
                     break;
                 }
@@ -1164,14 +1235,21 @@ namespace HvacDuctPlugin
         private void CommitSideGrille(
             Database db,
             MainDuctMetadata main,
+            Point3d axisPt,
             Point3d insertPt,
             double rotation,
-            Vector3d outwardNormal)
+            Vector3d outwardNormal,
+            double drawScale)
         {
             string blockName = $"HVAC_SG_{_sideType}_{_sideW:0}";
             string targetLayer = _sideType == SideGrilleType.SMG
                 ? TerminalsAndEquipBuilder.SmokeEquipLayer
                 : TerminalsAndEquipBuilder.GrilleLayer;
+
+            bool isLowSupply = _sideType == SideGrilleType.LSG;
+            double effectiveBod = isLowSupply
+                ? (main.Bop > _sideMountBodMm + 250.0 ? _sideMountBodMm : main.Bop)
+                : main.Bop;
 
             using (Transaction tr = db.TransactionManager.StartTransaction())
             {
@@ -1180,31 +1258,65 @@ namespace HvacDuctPlugin
                     () => TerminalsAndEquipBuilder.BuildSideGrilleLocal(_sideType, _sideW, isPreview: false));
 
                 BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
+
+                // إذا كانت الجريلة Low Supply Grille والصاج عالياً عن منسوبها، نرسم نازل رأسي تلقائياً (Drop Collar) إلى ليفل الجريلة!
+                if (isLowSupply && main.Bop > _sideMountBodMm + 250.0)
+                {
+                    var cfg = MepFlowSettings.Current;
+                    var sys = cfg.GetActiveDuctSystem();
+                    double dropW = Math.Min(main.Width / Math.Max(1e-6, drawScale), Math.Max(200.0, _sideW));
+                    var dropDef = new SmartMepDef
+                    {
+                        Kind = "RISER",
+                        SystemName = sys.Name,
+                        Prefix = sys.Prefix,
+                        Shape = "RECT",
+                        Material = cfg.DuctMaterial,
+                        Spec = "DN",
+                        WidthMm = dropW,
+                        HeightMm = Math.Max(150.0, _sideH),
+                        LengthDrw = Math.Max(200.0, Math.Min(dropW * 0.65, 340.0)) * drawScale,
+                        StartZBottomMm = main.Bop,
+                        EndZBottomMm = _sideMountBodMm,
+                        ColorIndex = sys.ColorIndex,
+                        LayerName = sys.LayerName
+                    };
+                    Vector3d dDir = (main.AxisEnd - main.AxisStart).GetNormal();
+                    SmartMepBlockFactory.CreateSmartBlock(tr, db, space, dropDef, axisPt, Math.Atan2(dDir.Y, dDir.X), drawScale);
+                }
+
                 var blkRef = new BlockReference(insertPt, blkDefId)
                 {
                     Rotation = rotation,
-                    Layer = targetLayer
+                    Layer = targetLayer,
+                    ScaleFactors = new Scale3d(drawScale, drawScale, drawScale)
                 };
                 space.AppendEntity(blkRef);
                 tr.AddNewlyCreatedDBObject(blkRef, true);
 
                 TerminalEquipXDataHelper.AttachTerminalData(
-                    tr, db, blkRef, "SIDE_GRILLE", _sideType.ToString(), _sideW, _sideH, _sideCfm, main.Bop);
+                    tr, db, blkRef, isLowSupply ? "LOW_SUPPLY_GRILLE" : "SIDE_GRILLE", _sideType.ToString(), _sideW, _sideH, _sideCfm, effectiveBod);
 
-                // كتابة بيانات الجريل (النوع + المقاس + CFM) أمام الجريل مباشرة
+                // كتابة مقاس الجريلة وبياناتها بوضوح أمام الجريلة مباشرة
                 Vector3d ductDir = (main.AxisEnd - main.AxisStart).GetNormal();
                 double angle = Math.Atan2(ductDir.Y, ductDir.X);
                 if (angle > Math.PI / 2.0 || angle <= -Math.PI / 2.0) angle += Math.PI;
 
-                Point3d tagPos = insertPt + (outwardNormal * 340.0);
+                double faceVel = (_sideCfm * 0.000471947) / Math.Max(1e-5, (_sideW / 1000.0) * (_sideH / 1000.0) * _sideFreeRatio);
+                Point3d tagPos = insertPt + (outwardNormal * (350.0 * drawScale));
+                string tagContents = isLowSupply
+                    ? $"LSG {_sideW:0}×{_sideH:0}\\PBOD {(effectiveBod >= 0 ? "+" : "")}{effectiveBod:0} | {_sideCfm:0} CFM ({faceVel:0.0} m/s)"
+                    : $"{_sideType} {_sideW:0}×{_sideH:0}\\P{_sideCfm:0} CFM | V={faceVel:0.0} m/s";
+
                 var tag = new MText
                 {
                     Layer = DuctGeometryBuilder.TagLayer,
                     Location = tagPos,
                     Rotation = angle,
-                    TextHeight = 100.0,
+                    TextHeight = 100.0 * drawScale,
                     Attachment = AttachmentPoint.MiddleCenter,
-                    Contents = $"{_sideType} {_sideW:0}x{_sideH:0}\\P{_sideCfm:0} CFM | V={((_sideCfm * 0.000471947) / Math.Max(1e-5, (_sideW / 1000.0) * (_sideH / 1000.0) * _sideFreeRatio)):0.0} m/s"
+                    ColorIndex = isLowSupply ? (short)4 : (short)2,
+                    Contents = tagContents
                 };
                 space.AppendEntity(tag);
                 tr.AddNewlyCreatedDBObject(tag, true);

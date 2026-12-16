@@ -140,7 +140,7 @@ namespace HvacDuctPlugin
 
         // Blocks controls
         private ComboBox _cmbBlkDisc;
-        private TextBox _txtBlkSearch, _txtBlkSize, _txtBlkNeck, _txtBlkTag;
+        private TextBox _txtBlkSearch, _txtBlkSize, _txtBlkNeck, _txtBlkElev, _txtBlkTag;
         private ListBox _lstBlocks;
 
         // Takeoff & 3D Clash live views
@@ -163,6 +163,7 @@ namespace HvacDuctPlugin
             ("HVAC", "RCD", "Return Ceiling Diffuser", 600),
             ("HVAC", "ECD", "Exhaust Ceiling Diffuser", 600),
             ("HVAC", "SAG", "Supply Sidewall Grille", 500),
+            ("HVAC", "LSG", "Low Supply Grille (LSG — ليفل منخفض)", 600),
             ("HVAC", "RAG", "Return Sidewall Grille", 500),
             ("HVAC", "EAG", "Exhaust Sidewall Grille", 500),
             ("HVAC", "SMG", "Smoke Extract Grille", 600),
@@ -395,6 +396,16 @@ namespace HvacDuctPlugin
 
             var eGrid = Make2Col();
             _txtDuctElev = MakeText(cfg.DuctElevationMm.ToString("0", CultureInfo.InvariantCulture), SyncDuctSettings);
+            _txtDuctElev.ToolTip = "اضغط Enter أثناء الرسم لصعود أو هبوط الصاج تلقائياً (UP/DN) حسب ليفل BOD";
+            _txtDuctElev.PreviewKeyDown += (s, e) =>
+            {
+                if (e.Key == System.Windows.Input.Key.Enter)
+                {
+                    e.Handled = true;
+                    SyncDuctSettings();
+                    MepTopDuctBarManager.RequestLiveBodChange(cfg.ComputeDuctBottomZMm());
+                }
+            };
             _cmbDuctElevRef = MakeCombo(new[] { "BOD", "COD", "TOD" }, (int)cfg.DuctElevRef, SyncDuctSettings);
             AddPair(eGrid, 0, "Elevation (mm):", _txtDuctElev);
             AddPair(eGrid, 1, "Reference:", _cmbDuctElevRef);
@@ -791,7 +802,8 @@ namespace HvacDuctPlugin
                 ("AHU / FAHU / FCU (وحدات التكييف)", "INSERT_AHU"),
                 ("Smoke / Axial / Jet Fan (مراوح الدخان)", "INSERT_SEF"),
                 ("Ceiling Diffuser (SCD / RCD / ECD)", "INSERT_CEILING_DIFF"),
-                ("Sidewall Grille (SAG / RAG / EAG / SMG)", "INSERT_SIDE_GRILLE"),
+                ("Low Supply Grille (LSG — W×H @ Low Level)", "INSERT_LOW_SUPPLY_GRILLE"),
+                ("Sidewall Grille (SAG / LSG / RAG / EAG / SMG)", "INSERT_SIDE_GRILLE"),
                 ("Volume Control Damper (VCD)", "INSERT_VCD"),
                 ("Fire Damper (FD — 90 min)", "INSERT_FD"),
                 ("Fire / Smoke Damper (FSD)", "INSERT_FSD")
@@ -910,10 +922,12 @@ namespace HvacDuctPlugin
             var pGrid = Make2Col();
             _txtBlkSize = MakeText(cfg.SelectedBlockSizeMm.ToString("0", CultureInfo.InvariantCulture), SyncBlockSettings);
             _txtBlkNeck = MakeText(cfg.SelectedBlockNeckMm.ToString("0", CultureInfo.InvariantCulture), SyncBlockSettings);
+            _txtBlkElev = MakeText(cfg.SelectedBlockLowBodMm.ToString("0", CultureInfo.InvariantCulture), SyncBlockSettings);
             _txtBlkTag = MakeText(cfg.SelectedBlockTag, SyncBlockSettings);
-            AddPair(pGrid, 0, "Size (mm):", _txtBlkSize);
-            AddPair(pGrid, 1, "Neck (mm):", _txtBlkNeck);
-            AddPair(pGrid, 2, "Tag Label:", _txtBlkTag);
+            AddPair(pGrid, 0, "Width/Size:", _txtBlkSize);
+            AddPair(pGrid, 1, "Height/Neck:", _txtBlkNeck);
+            AddPair(pGrid, 2, "Low BOD:", _txtBlkElev);
+            AddPair(pGrid, 3, "Tag Label:", _txtBlkTag);
             root.Children.Add(WrapCard("Block Properties", pGrid));
 
             root.Children.Add(PrimaryBtn("Place on Duct / Pipe (ربط بالمسار)", "MEPFLOW_PLACE_BLOCK_HOST"));
@@ -1209,6 +1223,7 @@ namespace HvacDuctPlugin
             var cfg = MepFlowSettings.Current;
             cfg.SelectedBlockSizeMm = ParsePos(_txtBlkSize.Text, 600.0);
             cfg.SelectedBlockNeckMm = ParsePos(_txtBlkNeck.Text, 300.0);
+            if (_txtBlkElev != null) cfg.SelectedBlockLowBodMm = ParseAny(_txtBlkElev.Text, 600.0);
             cfg.SelectedBlockTag = _txtBlkTag.Text?.Trim() ?? "";
         }
 
