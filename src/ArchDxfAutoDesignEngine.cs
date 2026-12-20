@@ -1440,8 +1440,8 @@ namespace HvacDuctPlugin
                 primaryCorr = corridors.OrderBy(c => c.Centroid.DistanceTo(riserPt)).First();
                 if (primaryCorr.Polygon != null && primaryCorr.Polygon.Count >= 3)
                 {
-                    var agPts = primaryCorr.Polygon.Select(p => new AgPt(p.X, p.Y)).ToList();
-                    AgRect mr = AgGeom.MinAreaRect(agPts);
+                    var agPts = primaryCorr.Polygon.Select(p => new HvacDuctPlugin.ArchCore.AgPt(p.X, p.Y)).ToList();
+                    HvacDuctPlugin.ArchCore.AgRect mr = HvacDuctPlugin.ArchCore.AgGeom.MinAreaRect(agPts);
                     double ang = mr.AngleRad;
                     Vector3d dir = new Vector3d(Math.Cos(ang), Math.Sin(ang), 0.0);
                     // إذا كان طول الضلع الأصغر موازياً للزاوية ندور 90° ليصبح uSpine دائماً على طول الممر!
@@ -1453,8 +1453,9 @@ namespace HvacDuctPlugin
 
                     // إسقاط نقطة الصاعد على منتصف عرض الطرقة وتثبيتها داخل حدودها الآمنة
                     Point3d ctr = primaryCorr.Centroid;
-                    double minS = primaryCorr.Polygon.Min(p => (new Point3d(p.X, p.Y, 0.0) - ctr).DotProduct(uSpine));
-                    double maxS = primaryCorr.Polygon.Max(p => (new Point3d(p.X, p.Y, 0.0) - ctr).DotProduct(uSpine));
+                    Vector3d spineDir = uSpine;
+                    double minS = primaryCorr.Polygon.Min(p => (new Point3d(p.X, p.Y, 0.0) - ctr).DotProduct(spineDir));
+                    double maxS = primaryCorr.Polygon.Max(p => (new Point3d(p.X, p.Y, 0.0) - ctr).DotProduct(spineDir));
                     double margin = Math.Min(units.MmToDrw(400.0), (maxS - minS) * 0.25);
                     double riserS = (riserPt - ctr).DotProduct(uSpine);
                     double clampedS = Math.Max(minS + margin, Math.Min(maxS - margin, riserS));
@@ -1527,7 +1528,7 @@ namespace HvacDuctPlugin
             foreach (var sec in corridors)
             {
                 if (sec == primaryCorr || sec.Polygon == null || sec.Polygon.Count < 3) continue;
-                var mr = AgGeom.MinAreaRect(sec.Polygon.Select(p => new AgPt(p.X, p.Y)).ToList());
+                var mr = HvacDuctPlugin.ArchCore.AgGeom.MinAreaRect(sec.Polygon.Select(p => new HvacDuctPlugin.ArchCore.AgPt(p.X, p.Y)).ToList());
                 if (mr.Length < minWingLenDrw) continue;
 
                 double latC = (sec.Centroid - spineAnchor).DotProduct(nSpine);
@@ -4621,7 +4622,7 @@ namespace HvacDuctPlugin
                 foreach (var c in corridors)
                 {
                     if (c.Poly == null || c.Poly.Count < 3) continue;
-                    var mr = AgGeom.MinAreaRect(c.Poly.Select(p => new AgPt(p.X, p.Y)).ToList());
+                    var mr = HvacDuctPlugin.ArchCore.AgGeom.MinAreaRect(c.Poly.Select(p => new HvacDuctPlugin.ArchCore.AgPt(p.X, p.Y)).ToList());
                     double cwMm = units.DrwToMm(mr.Width);
                     if (cwMm > 200.0 && cwMm < minMeasuredCorrMm) minMeasuredCorrMm = cwMm;
                 }
