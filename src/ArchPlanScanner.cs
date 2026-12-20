@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Text.RegularExpressions;
+using HvacDuctPlugin.ArchCore;
 using System.Windows;
 using System.Windows.Controls;
 using Autodesk.AutoCAD.ApplicationServices;
@@ -1495,6 +1496,14 @@ namespace HvacDuctPlugin
             // المحرك الجذري الجديد (v12.0): استخراج الفراغات هندسياً بالمتجهات الصافية (Exact Vector Planar Faces)
             // يعمل بدقة 0.000مم على أي زاوية من 1° إلى 180° وحتى في المباني متعددة الأجنحة المائلة بدون أي تدرّج أو قص!
             // =========================================================================
+            // v14.13: المحرك المعماري الجديد (ArchGeometryCore) أولاً — فرز جدران هندسي + وجوه مستوية بلا سقف ولا Raster
+            var coreSpaces = ExtractSpacesWithArchCore(barrierSegs, doorSeals, knownDoorsCount, scanResultOut, out DetectedArchSpace coreOuter);
+            if (coreSpaces.Count > 0)
+            {
+                outerFloorOut = coreOuter;
+                return coreSpaces;
+            }
+
             var vectorSpaces = ExtractSpacesExactVectorPlanar(
                 barrierSegs, doorSeals, knownDoorsCount, scanResultOut, out DetectedArchSpace vecOuter);
             if (vectorSpaces.Count > 0)
@@ -1728,6 +1737,88 @@ namespace HvacDuctPlugin
         // يزيل خطوط التهشير المفككة داخل الجدران الخرسانية -> يلحم الفجوات الدقيقة -> يقسم التقاطعات بدقة
         // -> يزيل الذيول السائبة -> يتتبع الحلقات المغلقة الصغرى CCW -> يرفض تجاويف الجدران 200-350مم!
         // =====================================================================
+        private static List<DetectedArchSpace> ExtractSpacesWithArchCore(
+            List<Seg2D> barrierSegs,
+            List<(Point2d A, Point2d B)> doorSeals,
+            int knownDoorsCount,
+            ArchPlanScanResult scanResultOut,
+            out DetectedArchSpace outerFloorOut)
+        {
+            outerFloorOut = null;
+            var result = new List<DetectedArchSpace>();
+            try
+            {
+                var cands = new List<AgSeg>(barrierSegs.Count);
+                foreach (var s in barrierSegs)
+                    cands.Add(new AgSeg(new AgPt(s.A.X, s.A.Y), new AgPt(s.B.X, s.B.Y), s.Layer));
+
+                var forced = new List<AgSeg>(doorSeals.Count + 16);
+                foreach (var ds in doorSeals)
+                    forced.Add(new AgSeg(new AgPt(ds.A.X, ds.A.Y), new AgPt(ds.B.X, ds.B.Y), "DOORSEAL"));
+                if (knownDoorsCount == 0)
+                {
+                    foreach (var gb in FindCollinearDoorwayGaps(barrierSegs))
+                        forced.Add(new AgSeg(new AgPt(gb.A.X, gb.A.Y), new AgPt(gb.B.X, gb.B.Y), "DOORGAP"));
+                }
+
+                var rep = new AgReport();
+                var faces = AgPlanar.ExtractRooms(cands, forced, new AgOptions(), rep, out AgFace outer);
+                System.Diagnostics.Debug.WriteLine("[ArchCore] " + rep);
+                if (faces.Count == 0) return result;
+
+                // جدران الملاحة (للموجّه وكشف فتحات الأبواب): جدران حقيقية فقط بدون درجات السلم/الأثاث/التهشير
+                if (scanResultOut != null && rep.KeptWalls != null && rep.KeptWalls.Count > 0)
+                {
+                    var keptSegs = new List<Seg2D>(rep.KeptWalls.Count);
+                    foreach (var w in rep.KeptWalls)
+                        keptSegs.Add(new Seg2D { A = new Point2d(w.A.X, w.A.Y), B = new Point2d(w.B.X, w.B.Y), Length = w.Length, IsWallLayer = true, Layer = w.Layer ?? "" });
+                    var merged = MergeCollinearWallSegments(keptSegs);
+                    scanResultOut.WallSegments.Clear();
+                    foreach (var mw in merged) scanResultOut.WallSegments.Add((mw.A, mw.B));
+                }
+
+                foreach (var f in faces)
+                {
+                    var poly = new List<Point2d>(f.Poly.Count);
+                    foreach (var p in f.Poly) poly.Add(new Point2d(p.X, p.Y));
+                    result.Add(new DetectedArchSpace
+                    {
+                        PolylineId = ObjectId.Null,
+                        Polygon = poly,
+                        Centroid = new Point3d(f.Pole.X, f.Pole.Y, 0.0),
+                        MinX = f.MinX, MinY = f.MinY, MaxX = f.MaxX, MaxY = f.MaxY,
+                        AreaM2 = f.AreaM2,
+                        LayerName = "ARCH-CORE",
+                        IsAutoExtracted = true
+                    });
+                }
+
+                if (outer != null && outer.Poly.Count >= 3)
+                {
+                    var op = new List<Point2d>(outer.Poly.Count);
+                    foreach (var p in outer.Poly) op.Add(new Point2d(p.X, p.Y));
+                    outerFloorOut = new DetectedArchSpace
+                    {
+                        Polygon = op,
+                        Centroid = new Point3d((outer.MinX + outer.MaxX) * 0.5, (outer.MinY + outer.MaxY) * 0.5, 0.0),
+                        MinX = outer.MinX, MinY = outer.MinY, MaxX = outer.MaxX, MaxY = outer.MaxY,
+                        AreaM2 = outer.AreaM2,
+                        Kind = ArchSpaceKind.OuterFloorBoundary,
+                        CleanTitle = "FLOOR BOUNDARY",
+                        IsAutoExtracted = true
+                    };
+                }
+                return result;
+            }
+            catch (System.Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine("[ArchCore] failed, falling back: " + ex.Message);
+                outerFloorOut = null;
+                result.Clear();
+                return result;
+            }
+        }
+
         private static List<DetectedArchSpace> ExtractSpacesExactVectorPlanar(
             List<Seg2D> barrierSegs,
             List<(Point2d A, Point2d B)> doorSeals,
@@ -1762,7 +1853,7 @@ namespace HvacDuctPlugin
                 foreach (var gb in gapBridges) segs.Add((gb.A, gb.B));
             }
 
-            if (segs.Count < 4 || segs.Count > 18000)
+            if (segs.Count < 4 || segs.Count > 250000)
                 return result;
 
             // 3. لحام الفجوات الدقيقة (T-Junction Extension حتى 125مم) لتقوية إغلاق الغرف في اللوحات غير الدقيقة
@@ -1780,7 +1871,7 @@ namespace HvacDuctPlugin
                 int x2 = (int)Math.Floor(Math.Max(a.X, b.X) / BucketMm);
                 int y1 = (int)Math.Floor(Math.Min(a.Y, b.Y) / BucketMm);
                 int y2 = (int)Math.Floor(Math.Max(a.Y, b.Y) / BucketMm);
-                if ((long)(x2 - x1 + 1) * (y2 - y1 + 1) > 400) continue;
+                if ((long)(x2 - x1 + 1) * (y2 - y1 + 1) > 60000) continue;
                 for (int gx = x1; gx <= x2; gx++)
                 {
                     for (int gy = y1; gy <= y2; gy++)
@@ -2124,7 +2215,7 @@ namespace HvacDuctPlugin
 
         private static void HealSmallEndpointGaps(List<(Point2d A, Point2d B)> segs, double maxExtendMm)
         {
-            if (segs.Count > 12000) return;
+            if (segs.Count > 250000) return;
             const double B = 1000.0;
             long Key(int x, int y) => ((long)x << 32) | (uint)y;
 
@@ -2136,7 +2227,7 @@ namespace HvacDuctPlugin
                 int x2 = (int)Math.Floor((Math.Max(a.X, b.X) + maxExtendMm) / B);
                 int y1 = (int)Math.Floor((Math.Min(a.Y, b.Y) - maxExtendMm) / B);
                 int y2 = (int)Math.Floor((Math.Max(a.Y, b.Y) + maxExtendMm) / B);
-                if ((long)(x2 - x1 + 1) * (y2 - y1 + 1) > 200) continue;
+                if ((long)(x2 - x1 + 1) * (y2 - y1 + 1) > 30000) continue;
                 for (int gx = x1; gx <= x2; gx++)
                 {
                     for (int gy = y1; gy <= y2; gy++)
@@ -2977,24 +3068,29 @@ namespace HvacDuctPlugin
             return best;
         }
 
+        // v14.13: تصنيف الممر بالشكل الفعلي (مستقل عن زاوية المبنى) + اتصال الأبواب،
+        // بدل المستطيل المحاذي للمحاور وبدل "4 أبواب = ممر".
         private static bool LooksLikeGeometricCorridor(DetectedArchSpace sp)
         {
-            double bwM = (sp.MaxX - sp.MinX) / 1000.0;
-            double bhM = (sp.MaxY - sp.MinY) / 1000.0;
-            double minSide = Math.Max(0.4, Math.Min(bwM, bhM));
-            double maxSide = Math.Max(bwM, bhM);
-            double aspect = maxSide / minSide;
-
-            double perimM = 0.0;
+            if (sp.Polygon == null || sp.Polygon.Count < 3) return false;
+            double perimMm = 0.0;
+            var pts = new List<AgPt>(sp.Polygon.Count);
             for (int i = 0; i < sp.Polygon.Count; i++)
-                perimM += sp.Polygon[i].GetDistanceTo(sp.Polygon[(i + 1) % sp.Polygon.Count]) / 1000.0;
-            double avgWidthM = perimM > 1.0 ? (2.0 * sp.AreaM2 / perimM) : minSide;
+            {
+                perimMm += sp.Polygon[i].GetDistanceTo(sp.Polygon[(i + 1) % sp.Polygon.Count]);
+                pts.Add(new AgPt(sp.Polygon[i].X, sp.Polygon[i].Y));
+            }
+            if (perimMm < 1.0) return false;
+            double areaMm2 = sp.AreaM2 * 1000000.0;
+            double hydWidthMm = 2.0 * areaMm2 / perimMm;
+            double elong = areaMm2 / Math.Max(1.0, hydWidthMm * hydWidthMm);
+            AgRect rect = AgGeom.MinAreaRect(pts);
+            double ratio = rect.WidthMm > 1.0 ? rect.LengthMm / rect.WidthMm : 1.0;
 
+            bool okWidth = hydWidthMm >= 800.0 && hydWidthMm <= 3600.0;
+            bool strip = okWidth && ((elong >= 6.0 && ratio >= 2.2) || elong >= 8.5);
             int doors = sp.ConnectedDoors.Count;
-            if (doors >= 4) return true;
-            if (doors >= 3 && (aspect >= 1.65 || avgWidthM <= 4.6)) return true;
-            if (doors >= 2 && aspect >= 2.2 && minSide >= 1.0 && minSide <= 4.2) return true;
-            return false;
+            return strip && doors >= 2;
         }
 
         private static bool TryExtractDoorBlockSeal(
@@ -3016,7 +3112,9 @@ namespace HvacDuctPlugin
                 widthMm = Math.Min(1400.0, maxDim);
                 double cx = (pMin.X + pMax.X) * 0.5;
                 double cy = (pMin.Y + pMax.Y) * 0.5;
-                double rot = blk.Rotation;
+                // الدوران العالمي = دوران البلوك + دوران البلوك الأب (كان يُستخدم دوران البلوك المحلي فقط)
+                double parentRot = Math.Atan2(parentXform.CoordinateSystem3d.Xaxis.Y, parentXform.CoordinateSystem3d.Xaxis.X);
+                double rot = blk.Rotation + parentRot;
                 Vector2d dir = new Vector2d(Math.Cos(rot), Math.Sin(rot));
                 double half = (widthMm * 0.5) + 140.0;
                 sealA = new Point2d(cx - dir.X * half, cy - dir.Y * half);
@@ -3118,12 +3216,17 @@ namespace HvacDuctPlugin
             return false;
         }
 
+        // v14.13: لا نعتبر EXIT (علامات مخرج) ولا أي اسم يبدأ بـ DR/D- (DRAIN/DRAW/DRY...) بابًا.
+        // الاسم يُقبل فقط إذا احتوى DOOR/SWING/باب أو طابق نمط ترقيم أبواب مثل D01 / D-12 / DR_3 / WD05 / FD-2.
+        private static readonly Regex DoorNameRx = new Regex(@"^(D|DR|WD|FD|MD|SD)[-_ ]?\d{1,3}[A-Z]?([-_ ].*)?$", RegexOptions.Compiled);
+
         private static bool LooksLikeDoor(string upperBlock, string upperLayer)
         {
-            return upperBlock.Contains("DOOR") || upperBlock.Contains("EXIT") || upperBlock.Contains("SWING") ||
-                   upperBlock.Contains("باب") || upperBlock.StartsWith("DR") || upperBlock.StartsWith("D-") ||
-                   upperBlock.StartsWith("D_") || upperBlock.StartsWith("WD") ||
-                   upperLayer.Contains("DOOR") || upperLayer.Contains("OPENING") || upperLayer.Contains("باب") || upperLayer.Contains("ابواب");
+            if (upperBlock.Contains("SIGN") || upperBlock.Contains("LIGHT") || upperBlock.Contains("LAMP") || upperBlock.Contains("WINDOW"))
+                return false;
+            return upperBlock.Contains("DOOR") || upperBlock.Contains("SWING") || upperBlock.Contains("باب") ||
+                   DoorNameRx.IsMatch(upperBlock) ||
+                   upperLayer.Contains("DOOR") || upperLayer.Contains("باب") || upperLayer.Contains("ابواب");
         }
 
         private static bool LooksLikeWallLayer(string upperLayer)
@@ -4548,24 +4651,26 @@ namespace HvacDuctPlugin
     {
         private struct Node
         {
-            public double Cost;
+            public double FCost;
+            public double GCost;
             public int R;
             public int C;
         }
 
         private class MinHeap
         {
-            private readonly List<Node> _a = new List<Node>();
+            private readonly List<Node> _a = new List<Node>(256);
             public int Count => _a.Count;
+            public void Clear() => _a.Clear();
 
-            public void Push(double cost, int r, int c)
+            public void Push(double fCost, double gCost, int r, int c)
             {
-                _a.Add(new Node { Cost = cost, R = r, C = c });
+                _a.Add(new Node { FCost = fCost, GCost = gCost, R = r, C = c });
                 int i = _a.Count - 1;
                 while (i > 0)
                 {
                     int p = (i - 1) >> 1;
-                    if (_a[p].Cost <= _a[i].Cost) break;
+                    if (_a[p].FCost <= _a[i].FCost) break;
                     var t = _a[p]; _a[p] = _a[i]; _a[i] = t;
                     i = p;
                 }
@@ -4581,8 +4686,8 @@ namespace HvacDuctPlugin
                 while (true)
                 {
                     int l = (i << 1) + 1, r = l + 1, s = i;
-                    if (l < _a.Count && _a[l].Cost < _a[s].Cost) s = l;
-                    if (r < _a.Count && _a[r].Cost < _a[s].Cost) s = r;
+                    if (l < _a.Count && _a[l].FCost < _a[s].FCost) s = l;
+                    if (r < _a.Count && _a[r].FCost < _a[s].FCost) s = r;
                     if (s == i) break;
                     var t = _a[i]; _a[i] = _a[s]; _a[s] = t;
                     i = s;
@@ -4592,22 +4697,66 @@ namespace HvacDuctPlugin
         }
 
         private readonly double _minX, _minY, _dx, _dy, _rotAngle;
+        private readonly double _mmPerDrwUnit;
+        private readonly double _drwPerMm;
         private readonly Point2d _pivot;
         private readonly int _nx, _ny;
-        private readonly byte[,] _blocked;     // 1 = عمود أو سلم أو منور (ممنوع المرور)
-        private readonly double[,] _weight;    // 0.55 داخل الطرقة (أولوية عالية)، 1.0 داخل الغرف، 2.8 فوق عتبة باب
+
+        // 3-Tier Obstacle Grid:
+        // 0 = Free space (corridor/room/door portal)
+        // 1 = Soft Partition Wall (STRICTLY blocked in Pass 1; penalized in Pass 2 only if sealed room)
+        // 2 = Hard Forbidden Obstacle (Columns + Clearance, Escape Stairs, Elevator/Service Shafts -> NEVER crossed!)
+        private readonly byte[,] _cellKind;
+        private readonly double[,] _weight;
         private readonly Point3d[,] _centers;
         private readonly List<DetectedArchColumn> _columns;
         private readonly List<DetectedArchSpace> _stairs;
 
-        public ObstacleAwareOrthogonalRouter(ArchPlanScanResult scan, double columnClearanceMm = 180.0, bool respectWallsAndDoors = true)
+        // Generation-stamped reusable A* buffers (zero allocation per Route() call!)
+        private readonly int[,] _stamp;
+        private readonly double[,] _gCost;
+        private readonly int[,] _pR;
+        private readonly int[,] _pC;
+        private readonly sbyte[,] _pDir;
+        private readonly MinHeap _heap = new MinHeap();
+        private int _gen = 0;
+
+        public int GridWidth => _nx;
+        public int GridHeight => _ny;
+        public double CellSizeMm => Math.Max(_dx, _dy) * _mmPerDrwUnit;
+        public bool LastRouteUsedSoftWall { get; private set; }
+        public int TotalStrictRoutes { get; private set; }
+        public int TotalSoftWallRoutes { get; private set; }
+
+        public ObstacleAwareOrthogonalRouter(
+            ArchPlanScanResult scan,
+            double columnClearanceMm = 180.0,
+            bool respectWallsAndDoors = true,
+            double mmPerDrwUnit = 0.0)
         {
             _columns = scan.Columns ?? new List<DetectedArchColumn>();
             _stairs = scan.Stairs ?? new List<DetectedArchSpace>();
             var doors = scan.Doors ?? new List<DetectedArchDoor>();
             var wallSegs = scan.WallSegments ?? new List<(Point2d A, Point2d B)>();
 
-            _rotAngle = Math.Abs(scan.DominantAngleRad) > (1.5 * Math.PI / 180.0) ? scan.DominantAngleRad : 0.0;
+            // استنتاج وحدة الرسم تلقائياً إن لم تُمرّر (mm / cm / m)
+            if (mmPerDrwUnit > 1e-6)
+            {
+                _mmPerDrwUnit = mmPerDrwUnit;
+            }
+            else
+            {
+                double rawSpan = Math.Max(scan.PlanMaxX - scan.PlanMinX, scan.PlanMaxY - scan.PlanMinY);
+                if (rawSpan > 1.5 && rawSpan < 260.0) _mmPerDrwUnit = 1000.0;
+                else if (rawSpan >= 260.0 && rawSpan < 2000.0) _mmPerDrwUnit = 10.0;
+                else _mmPerDrwUnit = 1.0;
+            }
+            _drwPerMm = 1.0 / _mmPerDrwUnit;
+            double Mm(double mm) => mm * _drwPerMm;
+
+            double colClearDrw = Mm(columnClearanceMm);
+
+            _rotAngle = Math.Abs(scan.DominantAngleRad) > (1.0 * Math.PI / 180.0) ? scan.DominantAngleRad : 0.0;
             _pivot = new Point2d((scan.PlanMinX + scan.PlanMaxX) * 0.5, (scan.PlanMinY + scan.PlanMaxY) * 0.5);
 
             double rMinX = scan.PlanMinX, rMinY = scan.PlanMinY, rMaxX = scan.PlanMaxX, rMaxY = scan.PlanMaxY;
@@ -4616,6 +4765,7 @@ namespace HvacDuctPlugin
                 rMinX = double.MaxValue; rMinY = double.MaxValue; rMaxX = double.MinValue; rMaxY = double.MinValue;
                 foreach (var sp in scan.AllSpaces)
                 {
+                    if (sp.Polygon == null) continue;
                     foreach (var v in sp.Polygon)
                     {
                         Point2d rv = ToLocal(v);
@@ -4625,21 +4775,31 @@ namespace HvacDuctPlugin
                 }
             }
 
-            double pad = 800.0;
+            double pad = Mm(850.0);
             _minX = rMinX - pad;
             _minY = rMinY - pad;
-            double w = Math.Max(2000.0, (rMaxX - rMinX) + 2.0 * pad);
-            double h = Math.Max(2000.0, (rMaxY - rMinY) + 2.0 * pad);
+            double w = Math.Max(Mm(2000.0), (rMaxX - rMinX) + 2.0 * pad);
+            double h = Math.Max(Mm(2000.0), (rMaxY - rMinY) + 2.0 * pad);
 
-            double step = Math.Max(160.0, Math.Max(w, h) / 96.0);
-            _nx = Math.Max(16, Math.Min(115, (int)Math.Ceiling(w / step)));
-            _ny = Math.Max(16, Math.Min(115, (int)Math.Ceiling(h / step)));
+            // إزالة سقف 115×115 القديم: دقة متكيفة (~170مم للخلية، وحتى 360×360 للمباني الضخمة 120م+)!
+            double targetStep = Math.Max(Mm(150.0), Math.Max(w, h) / 320.0);
+            _nx = Math.Max(20, Math.Min(360, (int)Math.Ceiling(w / targetStep)));
+            _ny = Math.Max(20, Math.Min(360, (int)Math.Ceiling(h / targetStep)));
             _dx = w / _nx;
             _dy = h / _ny;
 
-            _blocked = new byte[_ny, _nx];
+            _cellKind = new byte[_ny, _nx];
             _weight = new double[_ny, _nx];
             _centers = new Point3d[_ny, _nx];
+
+            _stamp = new int[_ny, _nx];
+            _gCost = new double[_ny, _nx];
+            _pR = new int[_ny, _nx];
+            _pC = new int[_ny, _nx];
+            _pDir = new sbyte[_ny, _nx];
+
+            double hardInset = Mm(110.0);
+            double doorWeightBox = Mm(340.0);
 
             for (int r = 0; r < _ny; r++)
             {
@@ -4650,56 +4810,58 @@ namespace HvacDuctPlugin
                     Point2d wp2 = ToWorld(new Point2d(lx, ly));
                     double cx = wp2.X, cy = wp2.Y;
                     _centers[r, c] = new Point3d(cx, cy, 0.0);
-                    Point2d p2 = wp2;
 
-                    bool isBlocked = false;
+                    bool isHardBlocked = false;
                     foreach (var col in _columns)
                     {
-                        if (cx >= col.MinX - columnClearanceMm && cx <= col.MaxX + columnClearanceMm &&
-                            cy >= col.MinY - columnClearanceMm && cy <= col.MaxY + columnClearanceMm)
+                        if (cx >= col.MinX - colClearDrw && cx <= col.MaxX + colClearDrw &&
+                            cy >= col.MinY - colClearDrw && cy <= col.MaxY + colClearDrw)
                         {
-                            isBlocked = true;
+                            isHardBlocked = true;
                             break;
                         }
                     }
 
-                    if (!isBlocked)
+                    if (!isHardBlocked)
                     {
                         foreach (var st in _stairs)
                         {
-                            if (cx >= st.MinX && cx <= st.MaxX && cy >= st.MinY && cy <= st.MaxY &&
-                                SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(p2, st.Polygon) &&
-                                SprinklerPolygonCalculator.DistanceToEdgesMm(p2, st.Polygon) > 120.0)
+                            if (st.Polygon != null && st.Polygon.Count >= 3 &&
+                                cx >= st.MinX && cx <= st.MaxX && cy >= st.MinY && cy <= st.MaxY &&
+                                SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(wp2, st.Polygon) &&
+                                SprinklerPolygonCalculator.DistanceToEdgesMm(wp2, st.Polygon) > hardInset)
                             {
-                                isBlocked = true;
+                                isHardBlocked = true;
                                 break;
                             }
                         }
                     }
 
-                    if (!isBlocked && scan.Shafts != null)
+                    if (!isHardBlocked && scan.Shafts != null)
                     {
                         foreach (var sh in scan.Shafts)
                         {
-                            if (cx >= sh.MinX && cx <= sh.MaxX && cy >= sh.MinY && cy <= sh.MaxY &&
-                                SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(p2, sh.Polygon) &&
-                                SprinklerPolygonCalculator.DistanceToEdgesMm(p2, sh.Polygon) > 120.0)
+                            if (sh.Polygon != null && sh.Polygon.Count >= 3 &&
+                                cx >= sh.MinX && cx <= sh.MaxX && cy >= sh.MinY && cy <= sh.MaxY &&
+                                SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(wp2, sh.Polygon) &&
+                                SprinklerPolygonCalculator.DistanceToEdgesMm(wp2, sh.Polygon) > hardInset)
                             {
-                                isBlocked = true;
+                                isHardBlocked = true;
                                 break;
                             }
                         }
                     }
 
-                    _blocked[r, c] = isBlocked ? (byte)1 : (byte)0;
+                    _cellKind[r, c] = isHardBlocked ? (byte)2 : (byte)0;
 
                     bool inCorr = false;
-                    if (!isBlocked && scan.Corridors != null)
+                    if (!isHardBlocked && scan.Corridors != null)
                     {
                         foreach (var corr in scan.Corridors)
                         {
-                            if (cx >= corr.MinX && cx <= corr.MaxX && cy >= corr.MinY && cy <= corr.MaxY &&
-                                SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(p2, corr.Polygon))
+                            if (corr.Polygon != null && corr.Polygon.Count >= 3 &&
+                                cx >= corr.MinX && cx <= corr.MaxX && cy >= corr.MinY && cy <= corr.MaxY &&
+                                SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(wp2, corr.Polygon))
                             {
                                 inCorr = true;
                                 break;
@@ -4708,11 +4870,11 @@ namespace HvacDuctPlugin
                     }
 
                     bool nearDoor = false;
-                    if (!isBlocked)
+                    if (!isHardBlocked)
                     {
                         foreach (var d in doors)
                         {
-                            if (Math.Abs(cx - d.Position.X) <= 320.0 && Math.Abs(cy - d.Position.Y) <= 320.0)
+                            if (Math.Abs(cx - d.Position.X) <= doorWeightBox && Math.Abs(cy - d.Position.Y) <= doorWeightBox)
                             {
                                 nearDoor = true;
                                 break;
@@ -4720,36 +4882,40 @@ namespace HvacDuctPlugin
                         }
                     }
 
-                    _weight[r, c] = nearDoor ? 1.85 : (inCorr ? 0.50 : 1.0);
+                    // أولوية قصوى للممرات (0.45) ثم الغرف (1.0) ثم عتبات الأبواب (1.20)
+                    _weight[r, c] = inCorr ? 0.45 : (nearDoor ? 1.20 : 1.0);
                 }
             }
 
-            // حظر جميع الجدران المعمارية (حتى لا تخترق المواسير أو الصاج أو مسارات الهروب الغرف) وفتح ممرات عند الأبواب فقط!
+            // حظر الجدران المعمارية كعوائق جدارية (Tier 1) مع الحفاظ على العوائق الصلبة (Tier 2) وفتح بوابات الأبواب فقط!
             if (respectWallsAndDoors && wallSegs.Count > 0)
             {
+                double minWallLen = Mm(70.0);
+                double rastStep = Math.Max(Mm(45.0), Math.Min(_dx, _dy) * 0.42);
                 foreach (var ws in wallSegs)
                 {
                     double wdx = ws.B.X - ws.A.X;
                     double wdy = ws.B.Y - ws.A.Y;
                     double wL = Math.Sqrt(wdx * wdx + wdy * wdy);
-                    if (wL < 80.0) continue;
-                    int steps = Math.Max(1, (int)Math.Ceiling(wL / (Math.Min(_dx, _dy) * 0.45)));
+                    if (wL < minWallLen) continue;
+                    int steps = Math.Max(1, (int)Math.Ceiling(wL / rastStep));
                     for (int k = 0; k <= steps; k++)
                     {
                         double t = (double)k / steps;
                         Point2d lw = ToLocal(new Point2d(ws.A.X + wdx * t, ws.A.Y + wdy * t));
                         int cc = (int)((lw.X - _minX) / _dx);
                         int rr = (int)((lw.Y - _minY) / _dy);
-                        if (rr >= 0 && rr < _ny && cc >= 0 && cc < _nx)
-                            _blocked[rr, cc] = 1;
+                        if (rr >= 0 && rr < _ny && cc >= 0 && cc < _nx && _cellKind[rr, cc] == 0)
+                            _cellKind[rr, cc] = 1;
                     }
                 }
 
-                // فتح بوابات عبور عند كل باب مكتشف (عرض 520مم) ليمر الإنسان أو الفرع من الباب فقط!
+                // فتح بوابات عبور صافية عند كل باب مكتشف (مع مراعاة عدم فتح خلية عمود أو سلم!)
                 foreach (var d in doors)
                 {
                     Point2d ld = ToLocal(new Point2d(d.Position.X, d.Position.Y));
-                    double portalR = Math.Max(340.0, d.WidthMm * 0.48);
+                    double doorWDrw = d.WidthMm > 300.0 ? Mm(d.WidthMm) : Mm(900.0);
+                    double portalR = Math.Max(Mm(380.0), Math.Max(doorWDrw * 0.50, Math.Max(_dx, _dy) * 1.15));
                     int cMin = Math.Max(0, (int)((ld.X - portalR - _minX) / _dx));
                     int cMax = Math.Min(_nx - 1, (int)((ld.X + portalR - _minX) / _dx));
                     int rMin = Math.Max(0, (int)((ld.Y - portalR - _minY) / _dy));
@@ -4758,8 +4924,8 @@ namespace HvacDuctPlugin
                     {
                         for (int cc = cMin; cc <= cMax; cc++)
                         {
-                            if (_centers[rr, cc].DistanceTo(d.Position) <= portalR)
-                                _blocked[rr, cc] = 0;
+                            if (_cellKind[rr, cc] == 1 && _centers[rr, cc].DistanceTo(d.Position) <= portalR)
+                                _cellKind[rr, cc] = 0;
                         }
                     }
                 }
@@ -4768,17 +4934,19 @@ namespace HvacDuctPlugin
 
         public Point2d NudgePointAwayFromColumns(Point2d pt, List<Point2d> roomPoly, double clearanceMm = 380.0)
         {
+            double clr = clearanceMm * _drwPerMm;
+            double extra = 50.0 * _drwPerMm;
             foreach (var col in _columns)
             {
-                if (pt.X >= col.MinX - clearanceMm && pt.X <= col.MaxX + clearanceMm &&
-                    pt.Y >= col.MinY - clearanceMm && pt.Y <= col.MaxY + clearanceMm)
+                if (pt.X >= col.MinX - clr && pt.X <= col.MaxX + clr &&
+                    pt.Y >= col.MinY - clr && pt.Y <= col.MaxY + clr)
                 {
                     Point2d[] cands =
                     {
-                        new Point2d(col.MaxX + clearanceMm + 50.0, pt.Y),
-                        new Point2d(col.MinX - clearanceMm - 50.0, pt.Y),
-                        new Point2d(pt.X, col.MaxY + clearanceMm + 50.0),
-                        new Point2d(pt.X, col.MinY - clearanceMm - 50.0)
+                        new Point2d(col.MaxX + clr + extra, pt.Y),
+                        new Point2d(col.MinX - clr - extra, pt.Y),
+                        new Point2d(pt.X, col.MaxY + clr + extra),
+                        new Point2d(pt.X, col.MinY - clr - extra)
                     };
                     Point2d best = pt;
                     double bestD = double.MaxValue;
@@ -4795,90 +4963,276 @@ namespace HvacDuctPlugin
             return pt;
         }
 
-        public List<Point3d> Route(Point3d startPt, Point3d endPt)
+        /// <summary>
+        /// يفحص هل مسار متعدد النقاط خالٍ تماماً من الأعمدة والسلالم والمناور (والجدران إذا كان allowSoftWalls=false)
+        /// </summary>
+        public bool IsOrthogonalPathClear(List<Point3d> worldPts, bool allowSoftWalls = false)
         {
-            if (startPt.DistanceTo(endPt) < 120.0)
+            if (worldPts == null || worldPts.Count < 2) return true;
+            for (int i = 0; i < worldPts.Count - 1; i++)
+            {
+                Point2d a = ToLocal(new Point2d(worldPts[i].X, worldPts[i].Y));
+                Point2d b = ToLocal(new Point2d(worldPts[i + 1].X, worldPts[i + 1].Y));
+                if (!IsLocalSegmentClear(a, b, allowSoftWalls))
+                    return false;
+            }
+            return true;
+        }
+
+        public List<Point3d> Route(Point3d startPt, Point3d endPt) =>
+            Route(startPt, endPt, allowWallFallback: true);
+
+        /// <summary>
+        /// موجّه A* متعامد ثلاثي المستويات بدون أي تراجع أعمى عبر الجدران أو الأعمدة:
+        /// - Pass 1: مرور صارم عبر الممرات والأبواب فقط (0 اختراق جدران، 0 أعمدة/سلالم/مناور)
+        /// - Pass 2 (عند انغلاق غرفة بلا باب فقط): عبور محكوم لأقل عدد ممكن من القواطع مع حظر تام للأعمدة والسلالم والمناور!
+        /// </summary>
+        public List<Point3d> Route(Point3d startPt, Point3d endPt, bool allowWallFallback)
+        {
+            LastRouteUsedSoftWall = false;
+            if (startPt.DistanceTo(endPt) < 100.0 * _drwPerMm)
                 return new List<Point3d> { startPt, endPt };
 
-            var sCell = NearestFreeCell(startPt);
-            var eCell = NearestFreeCell(endPt);
+            var sCell = NearestFreeCell(startPt, allowSoftWallStart: false);
+            var eCell = NearestFreeCell(endPt, allowSoftWallStart: false);
+            if (sCell.R < 0) sCell = NearestFreeCell(startPt, allowSoftWallStart: true);
+            if (eCell.R < 0) eCell = NearestFreeCell(endPt, allowSoftWallStart: true);
+
             if (sCell.R < 0 || eCell.R < 0)
-                return DirectOrthogonal(startPt, endPt);
+                return DirectLocalOrthogonal(startPt, endPt);
 
-            var dist = new double[_ny, _nx];
-            var pR = new int[_ny, _nx];
-            var pC = new int[_ny, _nx];
-            for (int r = 0; r < _ny; r++)
-                for (int c = 0; c < _nx; c++)
-                { dist[r, c] = double.MaxValue; pR[r, c] = -1; pC[r, c] = -1; }
+            // المرحلة 1: توجيه صارم عبر الممرات والأبواب فقط (لا يعبر أي جدار ولا عمود ولا سلم ولا منور)
+            List<Point3d> rawCenters = RunAStar(sCell.R, sCell.C, eCell.R, eCell.C, allowSoftWalls: false);
+            bool usedSoftWall = false;
 
-            var heap = new MinHeap();
-            dist[sCell.R, sCell.C] = 0.0;
-            heap.Push(0.0, sCell.R, sCell.C);
+            // المرحلة 2: إذا لم يوجد باب مفتوح للغرفة -> عبور محكوم بأقل اختراق جداري ممكن مع استمرار الحظر التام للأعمدة والسلالم والمناور!
+            if (rawCenters == null && allowWallFallback)
+            {
+                rawCenters = RunAStar(sCell.R, sCell.C, eCell.R, eCell.C, allowSoftWalls: true);
+                usedSoftWall = true;
+            }
+
+            if (rawCenters == null)
+                return DirectLocalOrthogonal(startPt, endPt);
+
+            LastRouteUsedSoftWall = usedSoftWall;
+            if (usedSoftWall) TotalSoftWallRoutes++;
+            else TotalStrictRoutes++;
+
+            // بناء المسار المتعامد في الإحداثيات المحلية للمبنى (يدعم المباني المائلة 1°–180° بنظافة تامة!)
+            var localPts = new List<Point2d>(rawCenters.Count + 4) { ToLocal(new Point2d(startPt.X, startPt.Y)) };
+            double jogTol = 18.0 * _drwPerMm;
+
+            void AppendOrthoLocal(Point2d target)
+            {
+                Point2d prev = localPts[localPts.Count - 1];
+                if (Math.Abs(target.X - prev.X) > jogTol && Math.Abs(target.Y - prev.Y) > jogTol)
+                {
+                    Point2d c1 = new Point2d(target.X, prev.Y);
+                    Point2d c2 = new Point2d(prev.X, target.Y);
+                    bool ok1 = IsLocalSegmentClear(prev, c1, usedSoftWall) && IsLocalSegmentClear(c1, target, usedSoftWall);
+                    localPts.Add(ok1 ? c1 : c2);
+                }
+                localPts.Add(target);
+            }
+
+            foreach (var p in rawCenters)
+                AppendOrthoLocal(ToLocal(new Point2d(p.X, p.Y)));
+            AppendOrthoLocal(ToLocal(new Point2d(endPt.X, endPt.Y)));
+
+            var simplifiedLocal = SimplifyLocalOrthogonalWithShortcuts(localPts, usedSoftWall);
+            var worldPts = new List<Point3d>(simplifiedLocal.Count);
+            foreach (var lp in simplifiedLocal)
+            {
+                Point2d wp = ToWorld(lp);
+                worldPts.Add(new Point3d(wp.X, wp.Y, 0.0));
+            }
+            return worldPts;
+        }
+
+        private List<Point3d> RunAStar(int sr, int sc, int er, int ec, bool allowSoftWalls)
+        {
+            _gen++;
+            if (_gen == int.MaxValue)
+            {
+                Array.Clear(_stamp, 0, _stamp.Length);
+                _gen = 1;
+            }
+            int gId = _gen;
+
+            _heap.Clear();
+            _stamp[sr, sc] = gId;
+            _gCost[sr, sc] = 0.0;
+            _pR[sr, sc] = -1;
+            _pC[sr, sc] = -1;
+            _pDir[sr, sc] = -1;
+
+            double hWeight = 0.44; // <= min(_weight) = 0.45 لضمان مثالية A* (Admissible Heuristic)
+            double h0 = (Math.Abs(sr - er) * _dy + Math.Abs(sc - ec) * _dx) * hWeight;
+            _heap.Push(h0, 0.0, sr, sc);
 
             int[] drs = { -1, 1, 0, 0 };
             int[] dcs = { 0, 0, -1, 1 };
             double[] stepLens = { _dy, _dy, _dx, _dx };
+            double turnPenalty = 180.0 * _drwPerMm;
+            double softWallPenalty = 16000.0 * _drwPerMm;
 
-            while (heap.Count > 0)
+            bool reached = false;
+            while (_heap.Count > 0)
             {
-                var cur = heap.Pop();
-                if (cur.R == eCell.R && cur.C == eCell.C) break;
-                if (cur.Cost > dist[cur.R, cur.C] + 1e-4) continue;
+                var cur = _heap.Pop();
+                if (cur.R == er && cur.C == ec)
+                {
+                    reached = true;
+                    break;
+                }
+                if (cur.GCost > _gCost[cur.R, cur.C] + 1e-5) continue;
+
+                sbyte prevDir = _pDir[cur.R, cur.C];
 
                 for (int m = 0; m < 4; m++)
                 {
                     int nr = cur.R + drs[m], nc = cur.C + dcs[m];
                     if (nr < 0 || nr >= _ny || nc < 0 || nc >= _nx) continue;
-                    if (_blocked[nr, nc] != 0 && !(nr == eCell.R && nc == eCell.C)) continue;
 
-                    double turnPenalty = 0.0;
-                    int pr = pR[cur.R, cur.C], pc = pC[cur.R, cur.C];
-                    if (pr >= 0 && ((cur.R - pr) != drs[m] || (cur.C - pc) != dcs[m]))
-                        turnPenalty = 160.0;
+                    byte ck = _cellKind[nr, nc];
+                    bool isGoal = (nr == er && nc == ec);
+                    if (ck == 2 && !isGoal) continue;               // الأعمدة والسلالم والمناور محظورة 100% دائماً!
+                    if (ck == 1 && !allowSoftWalls && !isGoal) continue;
 
-                    double nd = cur.Cost + stepLens[m] * _weight[nr, nc] + turnPenalty;
-                    if (nd < dist[nr, nc])
+                    double cost = stepLens[m] * _weight[nr, nc];
+                    if (ck == 1) cost += softWallPenalty;
+                    if (prevDir >= 0 && prevDir != (sbyte)m) cost += turnPenalty;
+
+                    double ng = cur.GCost + cost;
+                    if (_stamp[nr, nc] != gId || ng < _gCost[nr, nc])
                     {
-                        dist[nr, nc] = nd;
-                        pR[nr, nc] = cur.R;
-                        pC[nr, nc] = cur.C;
-                        heap.Push(nd, nr, nc);
+                        _stamp[nr, nc] = gId;
+                        _gCost[nr, nc] = ng;
+                        _pR[nr, nc] = cur.R;
+                        _pC[nr, nc] = cur.C;
+                        _pDir[nr, nc] = (sbyte)m;
+                        double h = (Math.Abs(nr - er) * _dy + Math.Abs(nc - ec) * _dx) * hWeight;
+                        _heap.Push(ng + h, ng, nr, nc);
                     }
                 }
             }
 
-            if (dist[eCell.R, eCell.C] > 1e20)
-                return DirectOrthogonal(startPt, endPt);
+            if (!reached) return null;
 
             var rev = new List<Point3d>();
-            int cr = eCell.R, cc = eCell.C;
+            int cr = er, cc = ec;
             int guard = _nx * _ny + 10;
             while (cr >= 0 && cc >= 0 && guard-- > 0)
             {
                 rev.Add(_centers[cr, cc]);
-                int nr = pR[cr, cc], nc = pC[cr, cc];
+                int nr = _pR[cr, cc], nc = _pC[cr, cc];
                 cr = nr; cc = nc;
             }
             rev.Reverse();
+            return rev;
+        }
 
-            var localFull = new List<Point2d> { ToLocal(new Point2d(startPt.X, startPt.Y)) };
-            foreach (var p in rev)
+        private bool IsLocalSegmentClear(Point2d a, Point2d b, bool allowSoftWalls)
+        {
+            double len = a.GetDistanceTo(b);
+            if (len < 15.0 * _drwPerMm) return true;
+            double sampleStep = Math.Max(30.0 * _drwPerMm, Math.Min(_dx, _dy) * 0.45);
+            int n = Math.Max(2, (int)Math.Ceiling(len / sampleStep));
+            for (int k = 1; k < n; k++)
             {
-                Point2d lp = ToLocal(new Point2d(p.X, p.Y));
-                Point2d prev = localFull[localFull.Count - 1];
-                if (Math.Abs(lp.X - prev.X) > 20.0 && Math.Abs(lp.Y - prev.Y) > 20.0)
-                    localFull.Add(new Point2d(lp.X, prev.Y));
-                localFull.Add(lp);
+                double t = (double)k / n;
+                double lx = a.X + (b.X - a.X) * t;
+                double ly = a.Y + (b.Y - a.Y) * t;
+                int cc = (int)((lx - _minX) / _dx);
+                int rr = (int)((ly - _minY) / _dy);
+                if (rr < 0 || rr >= _ny || cc < 0 || cc >= _nx) return false;
+                byte ck = _cellKind[rr, cc];
+                if (ck == 2) return false;
+                if (ck == 1 && !allowSoftWalls) return false;
             }
-            Point2d lEnd = ToLocal(new Point2d(endPt.X, endPt.Y));
-            Point2d lLast = localFull[localFull.Count - 1];
-            if (Math.Abs(lEnd.X - lLast.X) > 20.0 && Math.Abs(lEnd.Y - lLast.Y) > 20.0)
-                localFull.Add(new Point2d(lEnd.X, lLast.Y));
-            localFull.Add(lEnd);
+            return true;
+        }
 
-            var worldFull = localFull.Select(lp => { var wp = ToWorld(lp); return new Point3d(wp.X, wp.Y, 0.0); }).ToList();
-            return SimplifyOrthogonal(worldFull);
+        private List<Point2d> SimplifyLocalOrthogonalWithShortcuts(List<Point2d> raw, bool allowSoftWalls)
+        {
+            double colTol = 25.0 * _drwPerMm;
+            List<Point2d> MergeCollinear(List<Point2d> pts)
+            {
+                if (pts.Count <= 2) return pts;
+                var simp = new List<Point2d> { pts[0] };
+                for (int i = 1; i < pts.Count; i++)
+                {
+                    Point2d p = pts[i];
+                    if (p.GetDistanceTo(simp[simp.Count - 1]) < colTol) continue;
+                    if (simp.Count >= 2)
+                    {
+                        Point2d a = simp[simp.Count - 2];
+                        Point2d b = simp[simp.Count - 1];
+                        bool colX = Math.Abs(a.X - b.X) < colTol && Math.Abs(b.X - p.X) < colTol;
+                        bool colY = Math.Abs(a.Y - b.Y) < colTol && Math.Abs(b.Y - p.Y) < colTol;
+                        if (colX || colY)
+                        {
+                            simp[simp.Count - 1] = p;
+                            continue;
+                        }
+                    }
+                    simp.Add(p);
+                }
+                if (simp.Count == 1 && pts.Count >= 2) simp.Add(pts[pts.Count - 1]);
+                return simp;
+            }
+
+            var cur = MergeCollinear(raw);
+            if (cur.Count <= 3) return cur;
+
+            // اختصار الانكسارات الدرجية الزائدة (L-Shape Orthogonal Shortcut) بشرط خلو المسار البديل 100% من العوائق!
+            var smooth = new List<Point2d> { cur[0] };
+            int idx = 0;
+            while (idx < cur.Count - 1)
+            {
+                int bestJump = idx + 1;
+                Point2d? bestCorner = null;
+                int maxLook = Math.Min(cur.Count - 1, idx + 8);
+
+                for (int j = maxLook; j > idx + 1; j--)
+                {
+                    Point2d a = cur[idx], b = cur[j];
+                    if (Math.Abs(a.X - b.X) < colTol || Math.Abs(a.Y - b.Y) < colTol)
+                    {
+                        if (IsLocalSegmentClear(a, b, allowSoftWalls))
+                        {
+                            bestJump = j;
+                            bestCorner = null;
+                            break;
+                        }
+                    }
+                    else
+                    {
+                        Point2d c1 = new Point2d(b.X, a.Y);
+                        if (IsLocalSegmentClear(a, c1, allowSoftWalls) && IsLocalSegmentClear(c1, b, allowSoftWalls))
+                        {
+                            bestJump = j;
+                            bestCorner = c1;
+                            break;
+                        }
+                        Point2d c2 = new Point2d(a.X, b.Y);
+                        if (IsLocalSegmentClear(a, c2, allowSoftWalls) && IsLocalSegmentClear(c2, b, allowSoftWalls))
+                        {
+                            bestJump = j;
+                            bestCorner = c2;
+                            break;
+                        }
+                    }
+                }
+
+                if (bestCorner.HasValue)
+                    smooth.Add(bestCorner.Value);
+                smooth.Add(cur[bestJump]);
+                idx = bestJump;
+            }
+
+            return MergeCollinear(smooth);
         }
 
         private Point2d ToLocal(Point2d wp)
@@ -4897,59 +5251,48 @@ namespace HvacDuctPlugin
             return new Point2d(_pivot.X + dx * c - dy * s, _pivot.Y + dx * s + dy * c);
         }
 
-        private (int R, int C) NearestFreeCell(Point3d pt)
+        private (int R, int C) NearestFreeCell(Point3d pt, bool allowSoftWallStart)
         {
             Point2d lp = ToLocal(new Point2d(pt.X, pt.Y));
             int c0 = Math.Max(0, Math.Min(_nx - 1, (int)((lp.X - _minX) / _dx)));
             int r0 = Math.Max(0, Math.Min(_ny - 1, (int)((lp.Y - _minY) / _dy)));
-            if (_blocked[r0, c0] == 0) return (r0, c0);
+            byte maxAllowed = allowSoftWallStart ? (byte)1 : (byte)0;
+            if (_cellKind[r0, c0] <= maxAllowed) return (r0, c0);
 
-            int bestR = -1, bestC = -1;
-            double bestD = double.MaxValue;
-            for (int r = Math.Max(0, r0 - 6); r <= Math.Min(_ny - 1, r0 + 6); r++)
+            int maxRad = Math.Max(_nx, _ny);
+            for (int rad = 1; rad <= maxRad; rad = (rad < 12 ? rad + 1 : rad * 2))
             {
-                for (int c = Math.Max(0, c0 - 6); c <= Math.Min(_nx - 1, c0 + 6); c++)
+                int bestR = -1, bestC = -1;
+                double bestD = double.MaxValue;
+                int rMin = Math.Max(0, r0 - rad), rMax = Math.Min(_ny - 1, r0 + rad);
+                int cMin = Math.Max(0, c0 - rad), cMax = Math.Min(_nx - 1, c0 + rad);
+                for (int r = rMin; r <= rMax; r++)
                 {
-                    if (_blocked[r, c] != 0) continue;
-                    double d = _centers[r, c].DistanceTo(pt);
-                    if (d < bestD) { bestD = d; bestR = r; bestC = c; }
-                }
-            }
-            return (bestR, bestC);
-        }
-
-        private static List<Point3d> DirectOrthogonal(Point3d a, Point3d b)
-        {
-            var pts = new List<Point3d> { a };
-            if (Math.Abs(b.X - a.X) > 40.0 && Math.Abs(b.Y - a.Y) > 40.0)
-                pts.Add(new Point3d(b.X, a.Y, 0.0));
-            pts.Add(b);
-            return pts;
-        }
-
-        private static List<Point3d> SimplifyOrthogonal(List<Point3d> raw)
-        {
-            if (raw.Count <= 2) return raw;
-            var simp = new List<Point3d> { raw[0] };
-            for (int i = 1; i < raw.Count; i++)
-            {
-                Point3d p = raw[i];
-                if (p.DistanceTo(simp[simp.Count - 1]) < 25.0) continue;
-                if (simp.Count >= 2)
-                {
-                    Point3d a = simp[simp.Count - 2];
-                    Point3d b = simp[simp.Count - 1];
-                    bool colX = Math.Abs(a.X - b.X) < 25.0 && Math.Abs(b.X - p.X) < 25.0;
-                    bool colY = Math.Abs(a.Y - b.Y) < 25.0 && Math.Abs(b.Y - p.Y) < 25.0;
-                    if (colX || colY)
+                    for (int c = cMin; c <= cMax; c++)
                     {
-                        simp[simp.Count - 1] = p;
-                        continue;
+                        if (_cellKind[r, c] > maxAllowed) continue;
+                        double d = _centers[r, c].DistanceTo(pt);
+                        if (d < bestD) { bestD = d; bestR = r; bestC = c; }
                     }
                 }
-                simp.Add(p);
+                if (bestR >= 0) return (bestR, bestC);
             }
-            return simp;
+            return (-1, -1);
+        }
+
+        private List<Point3d> DirectLocalOrthogonal(Point3d a, Point3d b)
+        {
+            Point2d la = ToLocal(new Point2d(a.X, a.Y));
+            Point2d lb = ToLocal(new Point2d(b.X, b.Y));
+            var pts = new List<Point3d> { a };
+            double tol = 40.0 * _drwPerMm;
+            if (Math.Abs(lb.X - la.X) > tol && Math.Abs(lb.Y - la.Y) > tol)
+            {
+                Point2d cornerW = ToWorld(new Point2d(lb.X, la.Y));
+                pts.Add(new Point3d(cornerW.X, cornerW.Y, 0.0));
+            }
+            pts.Add(b);
+            return pts;
         }
     }
 }

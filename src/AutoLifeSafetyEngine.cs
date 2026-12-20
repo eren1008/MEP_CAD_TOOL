@@ -335,9 +335,14 @@ namespace HvacDuctPlugin
                                 : NearestEdgePoint(scan.Corridors[0].Centroid, st.Polygon)
                         }).ToList();
 
+                        var doorPortals = scan.Doors.Select(d => d.Position).ToList();
+                        var units = DrawingUnitContext.Resolve(db, RevitRoomSettings.Current.UnitOverride);
                         var sol = WorstCaseTravelSolver.SolveCorridorAndRoomsNetwork(
                             scan.OuterFloor?.Polygon ?? scan.Corridors[0].Polygon,
-                            roomInfos, corrInfos, stairInfos, 1000.0);
+                            roomInfos, corrInfos, stairInfos, 1000.0,
+                            wallSegments: scan.WallSegments,
+                            doorPassThroughPts: doorPortals,
+                            mmPerDrwUnit: units.MmPerDrawingUnit);
 
                         for (int ri = 0; ri < sol.Routes.Count; ri++)
                         {
@@ -461,17 +466,9 @@ namespace HvacDuctPlugin
 
         private static double GetDefaultLoadFactorForProfile(string groupCode)
         {
-            switch (groupCode)
-            {
-                case "A": return 1.40;
-                case "I-2": return 11.10;
-                case "E": return 1.90;
-                case "M": return 5.60;
-                case "R": return 18.60;
-                case "S": return 18.60;
-                case "F-H": return 9.30;
-                default: return 14.00;
-            }
+            var match = LifeSafetyCatalog.ProtectionProfiles.FirstOrDefault(p =>
+                string.Equals(p.GroupCode, groupCode, StringComparison.OrdinalIgnoreCase));
+            return match != null && match.DefaultOccLoadFactorM2 > 0.1 ? match.DefaultOccLoadFactorM2 : 14.00;
         }
 
         private static void DrawFireRatedBoundaryCopy(

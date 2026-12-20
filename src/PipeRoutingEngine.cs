@@ -423,6 +423,18 @@ namespace HvacDuctPlugin
         public double BranchOutletDist; // المسافة من محور الماسورة الرئيسية حتى مخرج المشترك
     }
 
+    public struct PipeCrossMetrics
+    {
+        public double MainHalf;
+        public double BranchHalfPos;
+        public double BranchHalfNeg;
+        public double FilletRadiusPos;
+        public double FilletRadiusNeg;
+        public double BodyHalfLen;
+        public double OutletDistPos;
+        public double OutletDistNeg;
+    }
+
     public static class PipeGeometryBuilder
     {
         public static double NormalizeAngle(double angle)
@@ -457,13 +469,14 @@ namespace HvacDuctPlugin
 
         public static PipeTeeMetrics ComputeTeeMetrics(double mainOd, double branchOd)
         {
+            double uScale = mainOd < 2.0 ? 0.001 : (mainOd < 12.0 ? 0.1 : 1.0);
             double mh = mainOd / 2.0;
             double bh = branchOd / 2.0;
-            double fr = Math.Min(Math.Min(bh * 0.45, mh * 0.45), 26.0);
-            fr = Math.Max(fr, 6.0);
+            double fr = Math.Min(Math.Min(bh * 0.45, mh * 0.45), 26.0 * uScale);
+            fr = Math.Max(fr, 6.0 * uScale);
 
-            double bodyHalf = bh + fr + Math.Max(mainOd * 0.22, 22.0);
-            double stubLen = fr + Math.Max(branchOd * 0.48, 32.0);
+            double bodyHalf = bh + fr + Math.Max(mainOd * 0.22, 22.0 * uScale);
+            double stubLen = fr + Math.Max(branchOd * 0.48, 32.0 * uScale);
 
             return new PipeTeeMetrics
             {
@@ -492,15 +505,16 @@ namespace HvacDuctPlugin
             Vector3d dir = axisDir.GetNormal();
             Vector3d perp = DuctGeometryBuilder.Perp2D(dir);
 
+            double uScale = od < 2.0 ? 0.001 : (od < 12.0 ? 0.1 : 1.0);
             if (!isDoubleLine)
             {
-                double tick = Math.Max(od * 0.42, 28.0);
+                double tick = Math.Max(od * 0.42, 28.0 * uScale);
                 ents.Add(MakeLine(centerPt - perp * tick, centerPt + perp * tick, layer, isPreview, previewColor));
                 return;
             }
 
-            double halfCross = (od / 2.0) + Math.Max(od * 0.14, 9.0);
-            double halfAxial = Math.Max(od * 0.08, 7.0);
+            double halfCross = (od / 2.0) + Math.Max(od * 0.14, 9.0 * uScale);
+            double halfAxial = Math.Max(od * 0.08, 7.0 * uScale);
 
             Point3d p1 = centerPt - dir * halfAxial + perp * halfCross;
             Point3d p2 = centerPt + dir * halfAxial + perp * halfCross;
@@ -623,12 +637,34 @@ namespace HvacDuctPlugin
 
             if (isDoubleLine)
             {
-                double rIn = Math.Max(4.0, rc - (od / 2.0));
-                double rOut = rc + (od / 2.0);
+                if (rc >= od * 0.56)
+                {
+                    double rIn = Math.Max(3.0, rc - (od / 2.0));
+                    double rOut = rc + (od / 2.0);
 
-                ents.Add(MakeArc(center, rIn, startAng, endAng, pipeLayer, isPreview, previewColor));
-                ents.Add(MakeArc(center, rOut, startAng, endAng, pipeLayer, isPreview, previewColor));
-                ents.Add(MakeArc(center, rc, startAng, endAng, PipeCatalog.PipeCenterLayer, isPreview, 8));
+                    ents.Add(MakeArc(center, rIn, startAng, endAng, pipeLayer, isPreview, previewColor));
+                    ents.Add(MakeArc(center, rOut, startAng, endAng, pipeLayer, isPreview, previewColor));
+                    ents.Add(MakeArc(center, rc, startAng, endAng, PipeCatalog.PipeCenterLayer, isPreview, 8));
+                }
+                else
+                {
+                    // كوع مشطوف نظيف عند المسافات الضيقة جداً بدلاً من قوس داخلي مشوّه أو مقلوب!
+                    Vector3d u1 = dir1.GetNormal();
+                    Vector3d u2 = dir2.GetNormal();
+                    Vector3d p1n = DuctGeometryBuilder.Perp2D(u1);
+                    Vector3d p2n = DuctGeometryBuilder.Perp2D(u2);
+                    double hw = od * 0.5;
+                    Point3d corner = IntersectLines2D(t1, u1, t2, u2, (t1 + (t2 - t1) * 0.5));
+                    Point3d cL = IntersectLines2D(t1 + p1n * hw, u1, t2 + p2n * hw, u2, corner + p1n * hw);
+                    Point3d cR = IntersectLines2D(t1 - p1n * hw, u1, t2 - p2n * hw, u2, corner - p1n * hw);
+                    ents.Add(MakeLine(t1 + p1n * hw, cL, pipeLayer, isPreview, previewColor));
+                    ents.Add(MakeLine(cL, t2 + p2n * hw, pipeLayer, isPreview, previewColor));
+                    ents.Add(MakeLine(t1 - p1n * hw, cR, pipeLayer, isPreview, previewColor));
+                    ents.Add(MakeLine(cR, t2 - p2n * hw, pipeLayer, isPreview, previewColor));
+                    ents.Add(MakeLine(cL, cR, pipeLayer, isPreview, previewColor));
+                    ents.Add(MakeLine(t1, corner, PipeCatalog.PipeCenterLayer, isPreview, 8));
+                    ents.Add(MakeLine(corner, t2, PipeCatalog.PipeCenterLayer, isPreview, 8));
+                }
 
                 // كوبلنج جروفد/فلانشة حقيقي على مدخل ومخرج الكوع
                 AddCouplingHub(ents, t1, dir1, od, pipeLayer, true, isPreview, previewColor);
@@ -890,6 +926,270 @@ namespace HvacDuctPlugin
             }
         }
 
+        private static Point3d IntersectLines2D(Point3d p1, Vector3d d1, Point3d p2, Vector3d d2, Point3d fallback)
+        {
+            double det = d1.X * d2.Y - d1.Y * d2.X;
+            if (Math.Abs(det) < 1e-6) return fallback;
+            double rx = p2.X - p1.X, ry = p2.Y - p1.Y;
+            double t = (rx * d2.Y - ry * d2.X) / det;
+            return new Point3d(p1.X + d1.X * t, p1.Y + d1.Y * t, 0.0);
+        }
+
+        private static DbPolyline MakeBoldPolylineSeg(Point3d a, Point3d b, double width, string layer, short colorIdx)
+        {
+            var pl = new DbPolyline(2);
+            pl.AddVertexAt(0, new Point2d(a.X, a.Y), 0.0, width, width);
+            pl.AddVertexAt(1, new Point2d(b.X, b.Y), 0.0, width, width);
+            pl.Layer = layer;
+            if (colorIdx > 0) pl.ColorIndex = colorIdx;
+            return pl;
+        }
+
+        private static DbPolyline MakeBoldArcPolyline(Point3d p1, Point3d p2, double bulge, double width, string layer, short colorIdx)
+        {
+            var pl = new DbPolyline(2);
+            pl.AddVertexAt(0, new Point2d(p1.X, p1.Y), bulge, width, width);
+            pl.AddVertexAt(1, new Point2d(p2.X, p2.Y), 0.0, width, width);
+            pl.Layer = layer;
+            if (colorIdx > 0) pl.ColorIndex = colorIdx;
+            return pl;
+        }
+
+        private static void AddStyledSingleTick(List<Entity> ents, Point3d centerPt, Vector3d axisDir, double od, double lineW, string layer, short colorIdx)
+        {
+            Vector3d perp = DuctGeometryBuilder.Perp2D(axisDir.GetNormal());
+            double tickHalf = Math.Max(od * 0.42, lineW * 1.15);
+            var ln = new Line(centerPt - perp * tickHalf, centerPt + perp * tickHalf) { Layer = layer };
+            if (colorIdx > 0) ln.ColorIndex = colorIdx;
+            ents.Add(ln);
+        }
+
+        public static PipeCrossMetrics ComputeCrossMetrics(double mainOd, double brOdPos, double brOdNeg)
+        {
+            PipeTeeMetrics mp = ComputeTeeMetrics(mainOd, brOdPos);
+            PipeTeeMetrics mn = ComputeTeeMetrics(mainOd, brOdNeg);
+            return new PipeCrossMetrics
+            {
+                MainHalf = mp.MainHalf,
+                BranchHalfPos = mp.BranchHalf,
+                BranchHalfNeg = mn.BranchHalf,
+                FilletRadiusPos = mp.FilletRadius,
+                FilletRadiusNeg = mn.FilletRadius,
+                BodyHalfLen = Math.Max(mp.BodyHalfLen, mn.BodyHalfLen),
+                OutletDistPos = mp.BranchOutletDist,
+                OutletDistNeg = mn.BranchOutletDist
+            };
+        }
+
+        /// <summary>
+        /// مشترك 90° احترافي متطابق السماكة واللون في وضع Single-Line (MODON) ووضع Double-Line (BIM)!
+        /// </summary>
+        public static PipeTeeMetrics BuildPipeTee90Styled(
+            List<Entity> ents,
+            Point3d axisPt,
+            Vector3d mainDir,
+            Vector3d branchDir,
+            double mainOd,
+            double branchOd,
+            string pipeLayer,
+            bool isDoubleLine,
+            double mainLineW,
+            double branchLineW,
+            short singleLineColor = 10)
+        {
+            if (isDoubleLine || mainLineW <= 0.1)
+                return BuildPipeTee90(ents, axisPt, mainDir, branchDir, mainOd, branchOd, pipeLayer, isDoubleLine, false, 1);
+
+            Vector3d mDir = mainDir.GetNormal();
+            Vector3d bDir = branchDir.GetNormal();
+            PipeTeeMetrics m = ComputeTeeMetrics(mainOd, branchOd);
+            Point3d mainStart = axisPt - mDir * m.BodyHalfLen;
+            Point3d mainEnd = axisPt + mDir * m.BodyHalfLen;
+            Point3d branchOutlet = axisPt + bDir * m.BranchOutletDist;
+
+            ents.Add(MakeBoldPolylineSeg(mainStart, mainEnd, mainLineW, pipeLayer, singleLineColor));
+            ents.Add(MakeBoldPolylineSeg(axisPt, branchOutlet, branchLineW, pipeLayer, singleLineColor));
+            AddStyledSingleTick(ents, mainStart, mDir, mainOd, mainLineW, pipeLayer, singleLineColor);
+            AddStyledSingleTick(ents, mainEnd, mDir, mainOd, mainLineW, pipeLayer, singleLineColor);
+            AddStyledSingleTick(ents, branchOutlet, bDir, branchOd, branchLineW, pipeLayer, singleLineColor);
+            return m;
+        }
+
+        /// <summary>
+        /// مشترك رباعي (4-Way Cross 90°) هندسي متماثل للفرعين المتقابلين على الخط الرئيسي (NFPA 13 Cross-Main)!
+        /// </summary>
+        public static PipeCrossMetrics BuildPipeCross90Styled(
+            List<Entity> ents,
+            Point3d axisPt,
+            Vector3d mainDir,
+            Vector3d posBranchDir,
+            double mainOd,
+            double brOdPos,
+            double brOdNeg,
+            string pipeLayer,
+            bool isDoubleLine,
+            double mainLineW,
+            double brLineWPos,
+            double brLineWNeg,
+            short singleLineColor = 10)
+        {
+            Vector3d mDir = mainDir.GetNormal();
+            Vector3d bPos = posBranchDir.GetNormal();
+            Vector3d bNeg = -bPos;
+            PipeCrossMetrics cm = ComputeCrossMetrics(mainOd, brOdPos, brOdNeg);
+
+            Point3d mainStart = axisPt - mDir * cm.BodyHalfLen;
+            Point3d mainEnd = axisPt + mDir * cm.BodyHalfLen;
+            Point3d outPos = axisPt + bPos * cm.OutletDistPos;
+            Point3d outNeg = axisPt + bNeg * cm.OutletDistNeg;
+
+            if (!isDoubleLine)
+            {
+                if (mainLineW > 0.1)
+                {
+                    ents.Add(MakeBoldPolylineSeg(mainStart, mainEnd, mainLineW, pipeLayer, singleLineColor));
+                    ents.Add(MakeBoldPolylineSeg(axisPt, outPos, brLineWPos, pipeLayer, singleLineColor));
+                    ents.Add(MakeBoldPolylineSeg(axisPt, outNeg, brLineWNeg, pipeLayer, singleLineColor));
+                    AddStyledSingleTick(ents, mainStart, mDir, mainOd, mainLineW, pipeLayer, singleLineColor);
+                    AddStyledSingleTick(ents, mainEnd, mDir, mainOd, mainLineW, pipeLayer, singleLineColor);
+                    AddStyledSingleTick(ents, outPos, bPos, brOdPos, brLineWPos, pipeLayer, singleLineColor);
+                    AddStyledSingleTick(ents, outNeg, bNeg, brOdNeg, brLineWNeg, pipeLayer, singleLineColor);
+                }
+                else
+                {
+                    ents.Add(MakeLine(mainStart, mainEnd, pipeLayer, false, 1));
+                    ents.Add(MakeLine(outNeg, outPos, pipeLayer, false, 1));
+                    AddCouplingHub(ents, mainStart, mDir, mainOd, pipeLayer, false, false, 1);
+                    AddCouplingHub(ents, mainEnd, mDir, mainOd, pipeLayer, false, false, 1);
+                    AddCouplingHub(ents, outPos, bPos, brOdPos, pipeLayer, false, false, 1);
+                    AddCouplingHub(ents, outNeg, bNeg, brOdNeg, pipeLayer, false, false, 1);
+                }
+                return cm;
+            }
+
+            // Double-Line 4-Way Cross: 4 أقواس انتقال ناعمة + 4 جدران فروع + 4 كوبلنج جروفد!
+            void AddSideBranchWalls(Vector3d bDir, double bHalf, double fr, Point3d brOut)
+            {
+                Point3d nw1a = mainStart + bDir * cm.MainHalf;
+                Point3d nw1b = axisPt - mDir * (bHalf + fr) + bDir * cm.MainHalf;
+                Point3d nw2a = axisPt + mDir * (bHalf + fr) + bDir * cm.MainHalf;
+                Point3d nw2b = mainEnd + bDir * cm.MainHalf;
+                if (nw1a.DistanceTo(nw1b) > 0.5) ents.Add(MakeLine(nw1a, nw1b, pipeLayer, false, 1));
+                if (nw2a.DistanceTo(nw2b) > 0.5) ents.Add(MakeLine(nw2a, nw2b, pipeLayer, false, 1));
+
+                Point3d br1a = axisPt - mDir * bHalf + bDir * (cm.MainHalf + fr);
+                Point3d br1b = brOut - mDir * bHalf;
+                Point3d c1 = axisPt - mDir * (bHalf + fr) + bDir * (cm.MainHalf + fr);
+                ComputeShortArcAngles(c1, nw1b, br1a, out double s1, out double e1);
+                ents.Add(MakeArc(c1, fr, s1, e1, pipeLayer, false, 1));
+                ents.Add(MakeLine(br1a, br1b, pipeLayer, false, 1));
+
+                Point3d br2a = axisPt + mDir * bHalf + bDir * (cm.MainHalf + fr);
+                Point3d br2b = brOut + mDir * bHalf;
+                Point3d c2 = axisPt + mDir * (bHalf + fr) + bDir * (cm.MainHalf + fr);
+                ComputeShortArcAngles(c2, nw2a, br2a, out double s2, out double e2);
+                ents.Add(MakeArc(c2, fr, s2, e2, pipeLayer, false, 1));
+                ents.Add(MakeLine(br2a, br2b, pipeLayer, false, 1));
+            }
+
+            AddSideBranchWalls(bPos, cm.BranchHalfPos, cm.FilletRadiusPos, outPos);
+            AddSideBranchWalls(bNeg, cm.BranchHalfNeg, cm.FilletRadiusNeg, outNeg);
+
+            AddCouplingHub(ents, mainStart, mDir, mainOd, pipeLayer, true, false, 1);
+            AddCouplingHub(ents, mainEnd, mDir, mainOd, pipeLayer, true, false, 1);
+            AddCouplingHub(ents, outPos, bPos, brOdPos, pipeLayer, true, false, 1);
+            AddCouplingHub(ents, outNeg, bNeg, brOdNeg, pipeLayer, true, false, 1);
+
+            ents.Add(MakeLine(mainStart, mainEnd, PipeCatalog.PipeCenterLayer, false, 8));
+            ents.Add(MakeLine(outNeg, outPos, PipeCatalog.PipeCenterLayer, false, 8));
+            return cm;
+        }
+
+        /// <summary>
+        /// كوع مقوس متطابق السماكة واللون في Single-Line (Polyline Arc بـ Bulge حقيقي) وDouble-Line!
+        /// </summary>
+        public static void BuildPipeElbowStyled(
+            List<Entity> ents,
+            Vector3d dir1,
+            Vector3d dir2,
+            Point3d t1,
+            Point3d t2,
+            double od,
+            double rc,
+            PipeMaterial mat,
+            string pipeLayer,
+            bool isDoubleLine,
+            double lineW,
+            short singleLineColor = 10)
+        {
+            if (isDoubleLine || lineW <= 0.1)
+            {
+                BuildPipeElbow(ents, dir1, dir2, t1, t2, od, rc, mat, pipeLayer, isDoubleLine, false, 1);
+                return;
+            }
+
+            Vector3d u1 = dir1.GetNormal();
+            Vector3d u2 = dir2.GetNormal();
+            double cross = (u1.X * u2.Y) - (u1.Y * u2.X);
+            double dot = Math.Max(-1.0, Math.Min(1.0, u1.DotProduct(u2)));
+            double sweep = Math.Acos(dot);
+            if (sweep < 0.03)
+            {
+                ents.Add(MakeBoldPolylineSeg(t1, t2, lineW, pipeLayer, singleLineColor));
+                return;
+            }
+
+            double bulge = Math.Tan(sweep * 0.25) * (cross >= 0.0 ? 1.0 : -1.0);
+            ents.Add(MakeBoldArcPolyline(t1, t2, bulge, lineW, pipeLayer, singleLineColor));
+            AddStyledSingleTick(ents, t1, u1, od, lineW, pipeLayer, singleLineColor);
+            AddStyledSingleTick(ents, t2, u2, od, lineW, pipeLayer, singleLineColor);
+        }
+
+        /// <summary>
+        /// مسلوب متماثل (Concentric Reducer) متطابق السماكة واللون في Single-Line (MODON) وDouble-Line!
+        /// </summary>
+        public static void BuildPipeReducerStyled(
+            List<Entity> ents,
+            Point3d pStart,
+            Point3d pEnd,
+            Vector3d dir,
+            double od1,
+            double od2,
+            string pipeLayer,
+            bool isDoubleLine,
+            double lineW1,
+            double lineW2,
+            short singleLineColor = 10)
+        {
+            if (isDoubleLine || lineW1 <= 0.1)
+            {
+                BuildPipeReducer(ents, pStart, pEnd, dir, od1, od2, pipeLayer, isDoubleLine, false, 1);
+                return;
+            }
+
+            Vector3d d = dir.GetNormal();
+            Vector3d perp = DuctGeometryBuilder.Perp2D(d);
+            double halfH = Math.Max(Math.Max(od1, od2) * 0.52, Math.Max(lineW1, lineW2) * 1.45);
+            double narrowH = Math.Max(lineW2 * 0.55, halfH * 0.35);
+
+            // رمز مسلوب واضح ونظيف (شبه منحرف من القطر الأكبر للأصغر + خط مركزي عريض + علامتا وصل)
+            Point3d sL = pStart + perp * halfH, sR = pStart - perp * halfH;
+            Point3d eL = pEnd + perp * narrowH, eR = pEnd - perp * narrowH;
+            var poly = new DbPolyline(4);
+            poly.AddVertexAt(0, new Point2d(sL.X, sL.Y), 0.0, lineW2 * 0.45, lineW2 * 0.45);
+            poly.AddVertexAt(1, new Point2d(eL.X, eL.Y), 0.0, lineW2 * 0.45, lineW2 * 0.45);
+            poly.AddVertexAt(2, new Point2d(eR.X, eR.Y), 0.0, lineW2 * 0.45, lineW2 * 0.45);
+            poly.AddVertexAt(3, new Point2d(sR.X, sR.Y), 0.0, lineW2 * 0.45, lineW2 * 0.45);
+            poly.Closed = true;
+            poly.Layer = pipeLayer;
+            if (singleLineColor > 0) poly.ColorIndex = singleLineColor;
+            ents.Add(poly);
+
+            ents.Add(MakeBoldPolylineSeg(pStart, pEnd, (lineW1 + lineW2) * 0.5, pipeLayer, singleLineColor));
+            AddStyledSingleTick(ents, pStart, d, od1, lineW1, pipeLayer, singleLineColor);
+            AddStyledSingleTick(ents, pEnd, d, od2, lineW2, pipeLayer, singleLineColor);
+        }
+
         public static Line MakeLine(Point3d p1, Point3d p2, string layer, bool isPreview, short previewColor)
         {
             var l = new Line(p1, p2);
@@ -1008,7 +1308,8 @@ namespace HvacDuctPlugin
 
         [CommandMethod("DRAW_PIPE_FIRE")]
         public void DrawSteelFirePipe()
-        {
+        {
+
             if (!LicenseGuard.EnsureAuthorized()) return;
             var st = State[PipeMaterial.SteelFire];
             st.Sub = "FF";
@@ -1018,7 +1319,8 @@ namespace HvacDuctPlugin
 
         [CommandMethod("DRAW_PIPE_STEEL")]
         public void DrawChilledSteelPipe()
-        {
+        {
+
             if (!LicenseGuard.EnsureAuthorized()) return;
             var st = State[PipeMaterial.SteelFire];
             if (st.Sub == "FF") st.Sub = "CHWS";

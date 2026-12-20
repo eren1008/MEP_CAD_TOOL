@@ -243,6 +243,116 @@ namespace HvacDuctPlugin
         }
 
         /// <summary>
+        /// التوزيع الهندسي الدقيق للرشاشات (Exact User Sx × Sy) بمحاذاة زاوية المبنى الفعلية (1°–180°)
+        /// وبوعي كامل بوحدة الرسم (mm / cm / m) حتى تنتظم صفوف الرشاشات مع محاور الممر والجدران!
+        /// </summary>
+        public static SprinklerGridCalculation ComputeGridExactSpacingAligned(
+            List<Point2d> poly,
+            double userSxM,
+            double userSyM,
+            double angleRad,
+            double mmPerDrwUnit = 1.0)
+        {
+            if (poly == null || poly.Count < 3)
+                return new SprinklerGridCalculation();
+
+            double scale = mmPerDrwUnit > 1e-6 ? (1.0 / mmPerDrwUnit) : 1.0; // mm -> drawing units
+            if (Math.Abs(angleRad) < (0.8 * Math.PI / 180.0) && Math.Abs(mmPerDrwUnit - 1.0) < 1e-4)
+                return ComputeGridExactSpacing(poly, userSxM, userSyM);
+
+            // تدوير المضلع إلى إحداثيات المبنى المحلية (-angleRad)
+            double cx = poly.Average(p => p.X);
+            double cy = poly.Average(p => p.Y);
+            double cosM = Math.Cos(-angleRad), sinM = Math.Sin(-angleRad);
+            double cosP = Math.Cos(angleRad), sinP = Math.Sin(angleRad);
+
+            var localPoly = new List<Point2d>(poly.Count);
+            foreach (var p in poly)
+            {
+                double dx = p.X - cx, dy = p.Y - cy;
+                localPoly.Add(new Point2d(dx * cosM - dy * sinM, dx * sinM + dy * cosM));
+            }
+
+            GetBounds(localPoly, out double minX, out double minY, out double maxX, out double maxY);
+            double widthDrw = Math.Max(200.0 * scale, maxX - minX);
+            double heightDrw = Math.Max(200.0 * scale, maxY - minY);
+            double widthMm = widthDrw * mmPerDrwUnit;
+            double heightMm = heightDrw * mmPerDrwUnit;
+            double areaM2 = ComputeAreaM2(localPoly) * (mmPerDrwUnit * mmPerDrwUnit);
+
+            double exactSxDrw = Math.Max(300.0, userSxM * 1000.0) * scale;
+            double exactSyDrw = Math.Max(300.0, userSyM * 1000.0) * scale;
+            double minWallDrw = 100.0 * scale;
+
+            int nx = Math.Max(1, (int)Math.Ceiling(widthDrw / exactSxDrw));
+            double wallXDrw = (widthDrw - (nx - 1) * exactSxDrw) * 0.5;
+            while (nx > 1 && wallXDrw < minWallDrw)
+            {
+                nx--;
+                wallXDrw = (widthDrw - (nx - 1) * exactSxDrw) * 0.5;
+            }
+            if (nx == 1) wallXDrw = widthDrw * 0.5;
+
+            int ny = Math.Max(1, (int)Math.Ceiling(heightDrw / exactSyDrw));
+            double wallYDrw = (heightDrw - (ny - 1) * exactSyDrw) * 0.5;
+            while (ny > 1 && wallYDrw < minWallDrw)
+            {
+                ny--;
+                wallYDrw = (heightDrw - (ny - 1) * exactSyDrw) * 0.5;
+            }
+            if (ny == 1) wallYDrw = heightDrw * 0.5;
+
+            var calc = new SprinklerGridCalculation
+            {
+                RoomAreaM2 = areaM2,
+                BoxWidthM = widthMm / 1000.0,
+                BoxHeightM = heightMm / 1000.0,
+                WallOffsetXCm = (wallXDrw * mmPerDrwUnit) / 10.0,
+                WallOffsetYCm = (wallYDrw * mmPerDrwUnit) / 10.0,
+                WallOffsetCm = Math.Max(wallXDrw, wallYDrw) * mmPerDrwUnit / 10.0,
+                Cols = nx,
+                Rows = ny,
+                ActualSxM = nx > 1 ? (exactSxDrw * mmPerDrwUnit) / 1000.0 : widthMm / 1000.0,
+                ActualSyM = ny > 1 ? (exactSyDrw * mmPerDrwUnit) / 1000.0 : heightMm / 1000.0
+            };
+
+            Point2d ToWorld(double lx, double ly) =>
+                new Point2d(cx + lx * cosP - ly * sinP, cy + lx * sinP + ly * cosP);
+
+            for (int r = 0; r < ny; r++)
+            {
+                double ly = minY + wallYDrw + (r * exactSyDrw);
+                var rowPts = new List<Point2d>();
+                for (int c = 0; c < nx; c++)
+                {
+                    double lx = minX + wallXDrw + (c * exactSxDrw);
+                    var lpt = new Point2d(lx, ly);
+                    if (IsPointInsideOrNearBoundary(lpt, localPoly))
+                    {
+                        Point2d wpt = ToWorld(lx, ly);
+                        calc.Points.Add(wpt);
+                        rowPts.Add(wpt);
+                    }
+                }
+                if (rowPts.Count > 0)
+                    calc.RowGroups.Add(rowPts);
+            }
+
+            if (calc.Points.Count == 0)
+            {
+                Point2d center = ToWorld((minX + maxX) * 0.5, (minY + maxY) * 0.5);
+                if (!IsPointInsideOrNearBoundary(center, poly))
+                    center = new Point2d(cx, cy);
+                calc.Points.Add(center);
+                calc.RowGroups.Add(new List<Point2d> { center });
+                calc.Cols = 1;
+                calc.Rows = 1;
+            }
+
+            return calc;
+        }
+
+        /// <summary>
         /// حساب شبكة الرشاشات من مسافتي Sx و Sy فقط مع حساب مسافة الجدار تلقائياً (<= Sx/2 و Sy/2) وضمان أعداد صحيحة بدون كسور
         /// </summary>
         public static SprinklerGridCalculation ComputeGridAutoOffset(
