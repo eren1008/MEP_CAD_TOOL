@@ -1194,7 +1194,8 @@ namespace HvacDuctPlugin
                     }
 
                     // 2) تركيب مجموعة محبس التحكم بالزون ZCV بعد تفريعة الصناديق بمسافة آمنة
-                    Point3d zcvPt = preZcvPt + uSpine * Math.Max(Mm(850.0), preM.BodyHalfLen + Mm(520.0));
+                    Vector3d spineAxis = uSpine;
+                    Point3d zcvPt = preZcvPt + spineAxis * Math.Max(Mm(850.0), preM.BodyHalfLen + Mm(520.0));
                     Point3d zcvInlet = zcvPt - uSpine * Mm(180.0);
                     if (zcvEntryStart.DistanceTo(zcvInlet) > Mm(40.0) && (zcvInlet - zcvEntryStart).DotProduct(uSpine) > 0.0)
                     {
