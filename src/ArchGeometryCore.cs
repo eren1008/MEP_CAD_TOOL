@@ -40,6 +40,9 @@ namespace HvacDuctPlugin.ArchCore
         public double UX, UY;          // اتجاه الضلع الطويل
         public double LengthMm, WidthMm;
         public double AngleDeg { get { return Math.Atan2(UY, UX) * 180.0 / Math.PI; } }
+        public double AngleRad { get { return Math.Atan2(UY, UX); } }
+        public double Length { get { return LengthMm; } }
+        public double Width { get { return WidthMm; } }
     }
 
     public sealed class AgFace
