@@ -178,7 +178,7 @@ namespace HvacDuctPlugin.DesignMode.LifeSafety
             }
 
             // 3. المسافة من المركز إلى الباب (Dead End check)
-            double distToDoor = originRoom.Centroid.DistanceTo(nearestDoor.Location);
+            double distToDoor = originRoom.Centroid.GetDistanceTo(nearestDoor.Location);
             var doorPt = new EgressPathPoint
             {
                 Location = nearestDoor.Location,
@@ -233,7 +233,7 @@ namespace HvacDuctPlugin.DesignMode.LifeSafety
         {
             if (room.Doors != null && room.Doors.Any())
             {
-                var nearestLoc = room.Doors.OrderBy(d => d.Center.DistanceTo(room.Centroid)).FirstOrDefault();
+                var nearestLoc = room.Doors.OrderBy(d => d.Center.GetDistanceTo(room.Centroid)).FirstOrDefault();
                 if (nearestLoc != null)
                 {
                     return new ExtractedDoor
@@ -249,7 +249,7 @@ namespace HvacDuctPlugin.DesignMode.LifeSafety
                 }
             }
             if (doors == null || !doors.Any()) return null;
-            return doors.OrderBy(d => d.Location.DistanceTo(room.Centroid)).FirstOrDefault();
+            return doors.OrderBy(d => d.Location.GetDistanceTo(room.Centroid)).FirstOrDefault();
         }
 
         /// <summary>
@@ -291,7 +291,7 @@ namespace HvacDuctPlugin.DesignMode.LifeSafety
             double maxDist = 0;
             foreach (var room in rooms)
             {
-                double dist = room.Centroid.DistanceTo(exitPoint);
+                double dist = room.Centroid.GetDistanceTo(exitPoint);
                 maxDist = Math.Max(maxDist, dist);
             }
             return maxDist;

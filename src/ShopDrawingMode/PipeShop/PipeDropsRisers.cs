@@ -8,7 +8,8 @@ using System.Collections.Generic;
 using System.Linq;
 using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.DatabaseServices;
-using Autodesk.AutoCAD.EditorInput;
+using Autodesk.AutoCAD.EditorInput;
+
 using Autodesk.AutoCAD.Geometry;
 using AcadApp = Autodesk.AutoCAD.ApplicationServices.Application;
 
@@ -132,7 +133,7 @@ namespace HvacDuctPlugin.ShopDrawingMode.PipeShop
                     // Tag
                     if (options.ShowTag)
                     {
-                        string tagText = $"{options.Type}\nØ{options.DiameterMm:0}\nBOP {options.StartElevationMm:0}→{options.EndElevMm:0}";
+                        string tagText = $"{options.Type}\nØ{options.DiameterMm:0}\nBOP {options.StartElevationMm:0}→{data.EndElevMm:0}";
                         var tag = new DBText
                         {
                             Position = new Point3d(data.StartPoint.X + 200, data.StartPoint.Y, data.StartPoint.Z),

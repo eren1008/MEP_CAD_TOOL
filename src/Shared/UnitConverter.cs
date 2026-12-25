@@ -337,7 +337,8 @@ namespace HvacDuctPlugin
             string pressureClass = "±1 in.wg (250 Pa)",
             string material = "Galvanized Steel")
         {
-            return SmacnaGaugeCalculator.Calculate(wMm, hMm, shape, pressureClass, material);
+            var r = SmacnaGaugeCalculator.Calculate(wMm, hMm, shape, pressureClass, material);
+            return new SmacnaGaugeResult { GaugeNumber = r.GaugeNumber, ThicknessMm = r.ThicknessMm, WeightKgPerM2 = r.WeightKgPerM2 };
         }
     }
 

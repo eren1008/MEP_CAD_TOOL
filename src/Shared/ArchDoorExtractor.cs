@@ -231,7 +231,7 @@ namespace HvacDuctPlugin
             RoomExtractionResult rooms, DoorExtractionOptions options)
         {
             var doors = new List<ExtractedDoor>();
-            var processed = new HashSet<int>();
+            var processed = new HashSet<long>();
 
             // البحث عن أزواج خطوط متوازية (فتحة باب بين جدارين)
             for (int i = 0; i < lines.Count; i++)

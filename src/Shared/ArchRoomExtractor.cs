@@ -212,7 +212,7 @@ namespace HvacDuctPlugin
                 {
                     Start = v1,
                     End = v2,
-                    Length = v1.DistanceTo(v2),
+                    Length = v1.GetDistanceTo(v2),
                     AngleDeg = RadToDeg(v1.GetVectorTo(v2).Angle)
                 };
                 room.Edges.Add(edge);
@@ -424,7 +424,7 @@ namespace HvacDuctPlugin
             double maxDist = 0;
             for (int i = 0; i < boundary.Count; i++)
                 for (int j = i + 1; j < boundary.Count; j++)
-                    maxDist = Math.Max(maxDist, boundary[i].DistanceTo(boundary[j]));
+                    maxDist = Math.Max(maxDist, boundary[i].GetDistanceTo(boundary[j]));
             return maxDist / 2.0;
         }
 
@@ -459,7 +459,7 @@ namespace HvacDuctPlugin
             double t = ap.DotProduct(ab) / (ab.Length * ab.Length);
             t = Math.Max(0, Math.Min(1, t));
             Point2d closest = a + ab * t;
-            return p.DistanceTo(closest);
+            return p.GetDistanceTo(closest);
         }
 
         /// <summary>

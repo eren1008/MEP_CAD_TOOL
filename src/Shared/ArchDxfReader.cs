@@ -61,7 +61,8 @@ namespace HvacDuctPlugin
         public string Layer { get; set; }
         public Point2d StartPoint { get; set; }
         public Point2d EndPoint { get; set; }
-        public double Length => StartPoint.DistanceTo(EndPoint);
+        public double Length => StartPoint.GetDistanceTo(EndPoint);
+        public double AngleDeg => Angle * 180.0 / Math.PI;
         public double Angle => StartPoint.GetVectorTo(EndPoint).Angle;
     }
 
@@ -177,11 +178,11 @@ namespace HvacDuctPlugin
                     }
 
                     // قراءة حدود الرسم
-                    var ext = db.Extensibility;
-                    result.DrawingMinX = ext.MinPoint.X;
-                    result.DrawingMinY = ext.MinPoint.Y;
-                    result.DrawingMaxX = ext.MaxPoint.X;
-                    result.DrawingMaxY = ext.MaxPoint.Y;
+                    // Drawing extents from Database
+                    result.DrawingMinX = db.Extmin.X;
+                    result.DrawingMinY = db.Extmin.Y;
+                    result.DrawingMaxX = db.Extmax.X;
+                    result.DrawingMaxY = db.Extmax.Y;
 
                     // قراءة Layers
                     var lt = (LayerTable)tx.Transaction.GetObject(db.LayerTableId, OpenMode.ForRead);
