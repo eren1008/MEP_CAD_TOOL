@@ -1,25 +1,15 @@
-# NEVER commit private keys or Owner KeyGen tools to GitHub!
-Owner_KeyGen_Tool/
-Online_Admin_KeyGen_Script/
-*.pem
-*.key
-Issued_Licenses_Log.csv
-
-# Build artifacts
+# Build outputs
 bin/
 obj/
-Installer/Output/
-Installer/HvacDuctTool.bundle/Contents/2020_2024/*.dll
-Installer/HvacDuctTool.bundle/Contents/2025_2026/*.dll
-Installer/HvacDuctTool.bundle/Contents/2027/*.dll
-.vs/
 *.user
 *.suo
 *.cache
+*.dll
 *.exe
 *.pdb
 
 # IDE
+.vs/
 .idea/
 *.swp
 *.sln.docstates
@@ -43,10 +33,13 @@ project.assets.json
 Thumbs.db
 .DS_Store
 
-# Credentials & License (additional)
+# Credentials & License
 *.lic
 license.key
 *.licx
+
+# GitHub Actions
+.github/workflows/*.log
 
 # Test outputs
 TestResults/

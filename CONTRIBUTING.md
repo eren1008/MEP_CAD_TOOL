@@ -1,47 +1,46 @@
 # Contributing to MEP CAD Tool
 
-Thank you for your interest in contributing to this project!
+## Development Setup
 
-## Code Standards
+### Prerequisites
+- **Visual Studio 2022** or **Rider** with:
+  - .NET Desktop Development workload
+  - AutoCAD .NET API references (accoremgd, acdbmgd, acmgd, AdWindows)
+- **AutoCAD 2020–2027** installed on Windows
+- **Git** for version control
 
-### C# Version Compatibility
-- **AutoCAD 2020-2024**: C# 7.3 only (no `^1`, `switch expressions`, `using var`)
-- **AutoCAD 2025-2026**: C# 8.0
-- **AutoCAD 2027**: C# 10.0
-
-### WPF Only
-- No `System.Windows.Forms` or `System.Drawing`
-- All dialogs must use WPF (`Window`, `Button`, etc.)
-
-### Transaction Safety
-- Always use `TxHelper` for database operations
-- Always handle `PromptStatus.Cancel`
-- Never leave transactions open
-
-### Workspace Mode
-- All Design commands: `DES_*` prefix
-- All Shop Drawing commands: `SD_*` prefix
-- All shared commands: `MEPFLOW_*` prefix
-- Never show Auto-Design commands in Shop Drawing mode
-
-## Commit Message Convention
+### Branch Strategy
 ```
-feat: Add SD_CLASH_CHECK command for pipe/duct clash detection
-fix: Fix pipe offset crash when selecting non-pipe objects
-docs: Update README with GitHub setup instructions
-refactor: Extract TxHelper into separate file
-test: Add unit tests for WorkspaceModeManager
-chore: Update .gitignore for AutoCAD 2027
+main       → Production-ready code (protected)
+develop    → Integration branch (feature branches merge here)
+feature/*  → New features (e.g., feature/sd-clash-checker)
+fix/*      → Bug fixes (e.g., fix/pipe-offset-crash)
 ```
 
-## Testing Checklist
+### Commit Convention
+```
+feat:     New feature
+fix:      Bug fix
+docs:     Documentation only
+refactor: Code refactoring (no functional changes)
+test:     Adding/updating tests
+chore:    Build, CI, dependencies
+```
+
+### Workspace Mode Rules
+- **DES_*** commands: Design Consultant Mode only
+- **SD_*** commands: Contractor Shop Drawing Mode only
+- **MEPFLOW_*** commands: Shared (both modes)
+- **AUTO_*** commands: Design Consultant Mode only (forbidden in Shop Drawing)
+
+### Code Quality Checklist
 Before submitting a PR:
-- [ ] Tested on AutoCAD 2020 (.NET Framework 4.7.2)
-- [ ] Tested on AutoCAD 2025-2026 (.NET 8.0)
-- [ ] Tested on AutoCAD 2027 (.NET 10.0)
-- [ ] Workspace mode guards verified
+- [ ] Code compiles with 0 errors on all 3 `.csproj` files
+- [ ] All new commands have `[CommandMethod]` attribute
+- [ ] All `SD_*` commands check `WorkspaceModeManager.IsShopDrawingMode()`
+- [ ] All `DES_*` commands check `WorkspaceModeManager.IsDesignMode()`
+- [ ] All commands check `LicenseGuard.EnsureAuthorized()`
 - [ ] No C# 8+ features in AutoCAD 2020-2024 project
-- [ ] WPF only (no System.Windows.Forms)
-
-## Questions?
-Contact: eng.ahmed.reda@gmail.com
+- [ ] WPF only (no `System.Windows.Forms` or `System.Drawing`)
+- [ ] Transactions wrapped in `TxHelper`
+- [ ] `PromptStatus.Cancel` handled gracefully

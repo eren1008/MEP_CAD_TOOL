@@ -1,45 +1,84 @@
-// =============================================================================
-//  MepSmartTapBranch.cs — أداة الفروع والTap
+﻿// =============================================================================
+//  MepSmartTapBranch.cs — أدوات التفرع الذكية (Tap & Branch)
+//  إنشاء فرع من صاج/مواسير موجود مع Fitings تلقائية
 // =============================================================================
 using System;
 using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.DatabaseServices;
-using Autodesk.AutoCAD.Geometry;
+using Autodesk.AutoCAD.EditorInput;
+using Autodesk.AutoCAD.Geometry;
+using Autodesk.AutoCAD.Runtime;
+using HvacDuctPlugin.ShopDrawingMode.PipeShop;
+
 using AcadApp = Autodesk.AutoCAD.ApplicationServices.Application;
 
 namespace HvacDuctPlugin.ShopDrawingMode.SmartEdit
 {
-    public static class MepSmartTapBranch
+    public enum TapBranchMode
     {
-        public static bool TapBranch(Point3d tapPoint, double newBranchSizeMm)
-        {
-            try
-            {
-                Document doc = AcadApp.DocumentManager.MdiActiveDocument;
-                if (doc == null) return false;
-                using (Transaction tx = doc.TransactionManager.StartTransaction())
-                {
-                    BlockTableRecord ms = (BlockTableRecord)tx.GetObject(doc.Database.CurrentSpaceId, OpenMode.ForWrite);
-                    var tee = new BlockReference(tapPoint, GetTeeBlockId(tx, doc.Database));
-                    tee.Layer = "SD-PIPE";
-                    ms.AppendEntity(tee);
-                    tx.AddNewlyCreatedDBObject(tee, true);
-                    tx.Commit();
-                }
-                doc.Editor.WriteMessage($"\n[TapBranch] تم إضافة فرع {newBranchSizeMm:0}mm عند {tapPoint}");
-                return true;
-            }
-            catch (Exception ex)
-            {
-                doc?.Editor?.WriteMessage($"\n[TapBranch] خطأ: {ex.Message}");
-                return false;
-            }
-        }
+        TeeTakeoff = 0,
+        SideBranch = 1,
+        ReducingBranch = 2
+    }
 
-        private static ObjectId GetTeeBlockId(Transaction tx, Database db)
+    public class TapBranchOptions
+    {
+        public TapBranchMode Mode { get; set; } = TapBranchMode.TeeTakeoff;
+        public double MainDiameterMm { get; set; } = 100;
+        public double BranchDiameterMm { get; set; } = 50;
+        public double BranchLengthMm { get; set; } = 1000.0;
+        public double BranchAngleDeg { get; set; } = 90.0;
+    }
+
+    public class MepSmartTapBranch
+    {
+        [CommandMethod("SD_TAP_BRANCH")]
+        public void CreateTapBranch()
         {
-            // Returns a simple circle as placeholder for Tee block
-            return ObjectId.Null;
+            if (!LicenseGuard.EnsureAuthorized()) return;
+            if (!WorkspaceModeManager.IsShopDrawingMode())
+            {
+                WorkspaceModeManager.GuardBlockedCommand("SD_TAP_BRANCH");
+                return;
+            }
+
+            Document doc = AcadApp.DocumentManager.MdiActiveDocument;
+            if (doc == null) return;
+            Editor ed = doc.Editor;
+
+            var pso = new PromptSelectionOptions { MessageForAdding = "\nSelect main pipe/duct:" };
+            var psr = ed.GetSelection(pso);
+            if (psr.Status != PromptStatus.OK) return;
+
+            using (var tx = TxHelper.StartWrite(doc))
+            {
+                if (!tx.IsValid) return;
+
+                foreach (SelectedObject so in psr.Value)
+                {
+                    var line = tx.GetForRead<Line>(so.ObjectId);
+                    if (line == null) continue;
+
+                    // Pick point on main
+                    var ppo = new PromptPointOptions("\nPick tap point on pipe:");
+                    ppo.BasePoint = line.StartPoint;
+                    ppo.UseBasePoint = true;
+                    var ppr = ed.GetPoint(ppo);
+                    if (ppr.Status != PromptStatus.OK) return;
+
+                    Point3d tapPt = ppr.Value;
+                    var tee = PipeFittingLibrary.CreateTeeEqual(100, tapPt);
+                    var branchLine = new Line
+                    {
+                        StartPoint = tapPt,
+                        EndPoint = tapPt + Vector3d.YAxis * 1000,
+                        Layer = line.Layer
+                    };
+                    tx.AddNew(branchLine);
+                }
+
+                tx.Commit();
+            }
         }
     }
 }

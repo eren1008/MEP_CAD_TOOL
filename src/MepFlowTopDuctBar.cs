@@ -105,6 +105,7 @@ namespace HvacDuctPlugin
     public class MepSlimRevitBarWindow : WpfWindow
     {
         private readonly Border _outerBorder;
+        private readonly Button _btnModeBadge;
         private readonly Button _btnDuct;
         private readonly Button _btnPipe;
 
@@ -222,6 +223,34 @@ namespace HvacDuctPlugin
                 try { _userDragged = true; DragMove(); } catch { }
             };
             row.Children.Add(grip);
+
+            // مؤشر وضع العمل (Design / Shop Drawing) — نقرة واحدة للتبديل
+            _btnModeBadge = new Button
+            {
+                Content = "DES",
+                Height = 20,
+                Padding = new Thickness(6, 0, 6, 0),
+                Margin = new Thickness(0, 0, 4, 0),
+                FontSize = 9.5,
+                FontWeight = FontWeights.Bold,
+                Foreground = WpfBrushes.White,
+                Background = new WpfSolidColorBrush(WpfColor.FromRgb(30, 117, 184)),
+                BorderThickness = new Thickness(0),
+                Cursor = Cursors.Hand,
+                ToolTip = "Workspace Mode — انقر للتبديل بين وضع التصميم ووضع الشوب دروينج"
+            };
+            _btnModeBadge.Click += (s, e) =>
+            {
+                try
+                {
+                    Document doc = AcadApp.DocumentManager?.MdiActiveDocument;
+                    doc?.SendStringToExecute("\x03\x03MEP_MODE_SWITCH ", true, false, true);
+                }
+                catch { }
+            };
+            row.Children.Add(_btnModeBadge);
+            row.Children.Add(MakeSep());
+            UpdateWorkspaceModeBadge();
 
             // تبديل بسيط وصغير: Duct | Pipe
             _btnDuct = MakeMiniTab("Duct", true, () => ManualModeSwitched?.Invoke(true));
@@ -358,6 +387,19 @@ namespace HvacDuctPlugin
         }
 
         public bool IsUserHidden => _userHidden;
+
+        public void UpdateWorkspaceModeBadge()
+        {
+            if (_btnModeBadge == null) return;
+            bool isDesign = WorkspaceModeManager.IsDesignMode();
+            _btnModeBadge.Content = isDesign ? "DESIGN" : "SHOP";
+            _btnModeBadge.Background = new WpfSolidColorBrush(isDesign
+                ? WpfColor.FromRgb(30, 117, 184)
+                : WpfColor.FromRgb(35, 150, 95));
+            _btnModeBadge.ToolTip = isDesign
+                ? "وضع التصميم الاستشاري (DESIGN) — انقر للتبديل"
+                : "وضع الشوب دروينج التنفيذي (SHOP DRAWING) — انقر للتبديل";
+        }
 
         public void ForceShowUnderTools()
         {
@@ -844,6 +886,11 @@ namespace HvacDuctPlugin
             _barWin.DuctValuesCommitted += OnDuctValuesCommitted;
             _barWin.PipeValuesCommitted += OnPipeValuesCommitted;
             _barWin.ReducerValuesCommitted += OnReducerValuesCommitted;
+            WorkspaceModeManager.ModeChanged += _ =>
+            {
+                try { _barWin?.Dispatcher.BeginInvoke(new Action(() => _barWin?.UpdateWorkspaceModeBadge())); }
+                catch { }
+            };
         }
 
         private static void OnManualModeSwitched(bool toDuct)

@@ -1,80 +1,124 @@
-﻿<Window x:Class="HvacDuctPlugin.UI.EngineeringChecklistWindow"
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Window x:Class="HvacDuctPlugin.UI.EngineeringChecklistWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="قائمة التدقيق الهندسي" Height="600" Width="800"
+        Title="قائمة التدقيق الهندسي"
+        Height="700" Width="900"
         WindowStartupLocation="CenterScreen"
-        Background="#FF1E1E2E"
-        FontFamily="Segoe UI">
-    <Grid Margin="20">
+        Background="#1E1E2E"
+        FontFamily="Segoe UI"
+        FontSize="13">
+    <Grid Margin="15">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
-        <TextBlock Grid.Row="0" Text="📋 قائمة التدقيق الهندسي" FontSize="20" FontWeight="Bold"
-                   HorizontalAlignment="Center" Margin="0,0,0,20"/>
+        <!-- Header -->
+        <Border Grid.Row="0" Background="#313244" CornerRadius="8" Padding="15" Margin="0,0,0,15">
+            <Grid>
+                <TextBlock Text="✓ قائمة التدقيق الهندسي" Foreground="#CDD6F4" FontSize="18" FontWeight="Bold"/>
+                <TextBlock Text="Engineering Review Checklist" Foreground="#A6ADC8" FontSize="11" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+            </Grid>
+        </Border>
 
-        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+        <!-- Checklist Items -->
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Margin="0,0,0,15">
             <StackPanel>
                 <!-- Fire Fighting -->
-                <Border Background="#FF313244" CornerRadius="8" Margin="0,0,0,10" Padding="15">
+                <Border Background="#313244" CornerRadius="8" Padding="15" Margin="0,0,0,10">
                     <StackPanel>
-                        <TextBlock Text="🔥 مكافحة الحريق (NFPA 13/14/20 &amp; SBC 801)" 
-                                   FontSize="14" FontWeight="Bold" Margin="0,0,0,10"/>
-                        <CheckBox Content="مسافات الرشاشات ضمن الحدود المسموحة" Foreground="#FFCDD6F4"/>
-                        <CheckBox Content="شبكة هيدروليكية صحيحة (Riser → ZCV → Branch)" Foreground="#FFCDD6F4"/>
-                        <CheckBox Content="Cold Soldering Check" Foreground="#FFCDD6F4"/>
-                        <CheckBox Content="حماية غرف الكهرباء بغاز نظيف" Foreground="#FFCDD6F4"/>
-                        <CheckBox Content="حساب الضغط الهيدروليكي Hazen-Williams" Foreground="#FFCDD6F4"/>
+                        <TextBlock Text="🔥 مكافحة الحريق (NFPA 13 / 14 / 20 — SBC 801)" Foreground="#F38BA8" FontWeight="Bold" FontSize="14" Margin="0,0,0,10"/>
+                        <CheckBox Content="شبكة هيدروليكية كاملة: Riser → ZCV → Branch → TDV" Tag="Fire01" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="مسافات الرشاشات حسب المستخدم الفعلي (NFPA 13 Table 10.2.1)" Tag="Fire02" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="Cold Soldering Check: مسافات كافية بين الرشاشات" Tag="Fire03" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="محاذاة الشبكة مع زاوية المبنى (Rotated Buildings)" Tag="Fire04" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="تفادي الأعمدة والحوائط في مسار المواسير" Tag="Fire05" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="حماية غرف الكهرباء/السيرفرات بغاز نظيف (FM-200 / Novec)" Tag="Fire06" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="منع مرور مواسير المياه في السلالم والمناور وغرف الكهرباء" Tag="Fire07" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="جدول مطابق وحصر جاهز للاعتماد" Tag="Fire08" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
                     </StackPanel>
                 </Border>
 
                 <!-- HVAC -->
-                <Border Background="#FF313244" CornerRadius="8" Margin="0,0,0,10" Padding="15">
+                <Border Background="#313244" CornerRadius="8" Padding="15" Margin="0,0,0,10">
                     <StackPanel>
-                        <TextBlock Text="❄️ التكييف والتهوية (SBC 501 / ASHRAE / NFPA 90A)" 
-                                   FontSize="14" FontWeight="Bold" Margin="0,0,0,10"/>
-                        <CheckBox Content="حساب الأحمال الهوائية CFM" Foreground="#FFCDD6F4"/>
-                        <CheckBox Content="تدرج مقاسات الصاج Equal Friction" Foreground="#FFCDD6F4"/>
-                        <CheckBox Content="VCD على الفروع + FSD عند اختراق الجدران" Foreground="#FFCDD6F4"/>
-                        <CheckBox Content="عزل الصاج الخارجي/الداخلي" Foreground="#FFCDD6F4"/>
-                        <CheckBox Content="حساب ESP مع هامش الأمان" Foreground="#FFCDD6F4"/>
+                        <TextBlock Text="❄️ التكييف والتهوية (ASHRAE / SBC 501 / NFPA 90A)" Foreground="#89B4FA" FontWeight="Bold" FontSize="14" Margin="0,0,0,10"/>
+                        <CheckBox Content="حساب CFM لكل غرفة حسب نوع الإشغال" Tag="HVAC01" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="تصنيف Diffusers: SCD / RCD / ECD / SAG" Tag="HVAC02" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="فصل سحب الحمامات عن الراجع (Toilet Exhaust)" Tag="HVAC03" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="تدرج مقاسات الصاج: Equal Friction / Velocity" Tag="HVAC04" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="VCD على الفروع وFSD عند اختراق الجدران المقاومة" Tag="HVAC05" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="حساب ESP مع هامش أمان 20%" Tag="HVAC06" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="ضغط السلالم (NFPA 92 + PRD)" Tag="HVAC07" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="توجيه المسارات يحترم الأعمدة والسلالم بدون تداخل نصوص" Tag="HVAC08" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
                     </StackPanel>
                 </Border>
 
                 <!-- Life Safety -->
-                <Border Background="#FF313244" CornerRadius="8" Margin="0,0,0,10" Padding="15">
+                <Border Background="#313244" CornerRadius="8" Padding="15" Margin="0,0,0,10">
                     <StackPanel>
-                        <TextBlock Text="🛡️ السلامة المعمارية (SBC 201 / NFPA 101)" 
-                                   FontSize="14" FontWeight="Bold" Margin="0,0,0,10"/>
-                        <CheckBox Content="حساب حمل الإشغال Occupant Load" Foreground="#FFCDD6F4"/>
-                        <CheckBox Content="عدد المخارج المطلوبة" Foreground="#FFCDD6F4"/>
-                        <CheckBox Content="عرض المسالك 5.0mm/P أبواب / 7.6mm/P سلالم" Foreground="#FFCDD6F4"/>
-                        <CheckBox Content="قاعدة فقدان أكبر مخرج 50%" Foreground="#FFCDD6F4"/>
-                        <CheckBox Content="مسارات الهروب Travel Distance" Foreground="#FFCDD6F4"/>
-                        <CheckBox Content="حواجز الحريق FD30/60/90" Foreground="#FFCDD6F4"/>
+                        <TextBlock Text="🛡️ السلامة المعمارية (SBC 201 / NFPA 101)" Foreground="#A6E3A1" FontWeight="Bold" FontSize="14" Margin="0,0,0,10"/>
+                        <CheckBox Content="حساب حمل الإشغال بدوائر قياسية معتمدة" Tag="LS01" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="عدد المخارج المطلوبة حسب الإشغال" Tag="LS02" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="عرض المسالك: 5.0 mm/P أبواب/ممرات، 7.6 mm/P سلالم" Tag="LS03" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="قاعدة فقدان أكبر مخرج (50% Rule)" Tag="LS04" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="عرض الممرات الفعلي (Table 1020.2)" Tag="LS05" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="Panic Hardware للسلالم (≥50 شخص)" Tag="LS06" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="Travel Distance TD1/TD2 مطابق للكود" Tag="LS07" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="Common Path ≤ 6m (Assembly/Risk 3)" Tag="LS08" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="Dead-End Corridor ≤ 6m" Tag="LS09" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="Convex Hull Exit Spacing: 1/3 أو 1/2 القطر" Tag="LS10" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="حواجز الحريق: FD30/60/90/120 مع أبواب مناسبة" Tag="LS11" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="Exterior stairs direction of egress verified" Tag="LS12" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
                     </StackPanel>
                 </Border>
 
                 <!-- Fire Alarm -->
-                <Border Background="#FF313244" CornerRadius="8" Margin="0,0,0,10" Padding="15">
+                <Border Background="#313244" CornerRadius="8" Padding="15" Margin="0,0,0,10">
                     <StackPanel>
-                        <TextBox Text="🚨 إنذار الحريق (NFPA 72 &amp; SBC 801)" 
-                                   FontSize="14" FontWeight="Bold" Margin="0,0,0,10"/>
-                        <CheckBox Content="توزيع الكواشف SD/HD/MD" Foreground="#FFCDD6F4"/>
-                        <CheckBox Content="كواسر MCP عند المخارج" Foreground="#FFCDD6F4"/>
-                        <CheckBox Content="عوازل ISO كل 20 جهاز" Foreground="#FFCDD6F4"/>
-                        <CheckBox Content="عنونة اللوبات مع احتياطي 20%" Foreground="#FFCDD6F4"/>
-                        <CheckBox Content="ترتيب الكابل غرفة بغرفة" Foreground="#FFCDD6F4"/>
+                        <TextBlock Text="🔔 إنذار الحريق (NFPA 72 — SBC 801 Sec. 907)" Foreground="#FAB387" FontWeight="Bold" FontSize="14" Margin="0,0,0,10"/>
+                        <CheckBox Content="توزيع كواشف SD/HD/MD حسب نوع الفراغ" Tag="FA01" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="MCP عند كل مخارج الهروب" Tag="FA02" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="Srnettes في الممرات (max 15.2m spacing)" Tag="FA03" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="عوازل ISO كل 20 جهاز" Tag="FA04" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="عنونة اللوبات تلقائياً مع احتياطي 20%" Tag="FA05" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="ترتيب الكابل غرفة بغرفة عبر الممرات والأبواب" Tag="FA06" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="جدول حصر اللوب وطول الكابل" Tag="FA07" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Shop Drawing Quality -->
+                <Border Background="#313244" CornerRadius="8" Padding="15" Margin="0,0,0,10">
+                    <StackPanel>
+                        <TextBlock Text="🔧 جودة الشوب دروينج التنفيذي" Foreground="#F9E2AF" FontWeight="Bold" FontSize="14" Margin="0,0,0,10"/>
+                        <CheckBox Content="جميع الفيتنجات مطابقة للأبعاد الحقيقية (True-OD)" Tag="SD01" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="Short/Long Radius elbows حسب التصميم" Tag="SD02" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="90° Tees / 4-Way Crosses مناسبة السماكة" Tag="SD03" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="Concentric/Eccentric Reducers في الأماكن الصحيحة" Tag="SD04" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="Hangers: مسافات مطابقة NFPA 13 / SMACNA" Tag="SD05" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="Clash Check: لا توجد تعارضات غير محلولة" Tag="SD06" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="TAGS: مقاس + منسوب + ميل + مسافة من الجدار" Tag="SD07" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="Legend يحتوي فقط على العناصر المستخدمة فعلياً" Tag="SD08" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="BOQ: أمتار مواسير + مساحة صاج + عدد فيتنجات" Tag="SD09" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
+                        <CheckBox Content="الطبقات والمعايير مطابقة لمواصفات المكتب الفني" Tag="SD10" Foreground="#CDD6F4" Margin="0,4,0,4" Checked="CheckBox_Changed" Unchecked="CheckBox_Changed"/>
                     </StackPanel>
                 </Border>
             </StackPanel>
         </ScrollViewer>
 
-        <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,20,0,0">
-            <Button Content="تصدير CSV" Width="120" Margin="0,0,10,0" Click="ExportCsv_Click"/>
-            <Button Content="إغلاق" Width="120" Click="CloseButton_Click"/>
-        </StackPanel>
+        <!-- Footer -->
+        <Border Grid.Row="2" Background="#313244" CornerRadius="8" Padding="10">
+            <Grid>
+                <TextBlock x:Name="ProgressText" Text="0 / 0 مكتمل" Foreground="#A6ADC8" VerticalAlignment="Center"/>
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                    <Button Content="✓ تحديد الكل" Click="SelectAll_Click" Margin="0,0,5,0" Background="#89B4FA" Foreground="#1E1E2E" BorderThickness="0" Padding="15,5"/>
+                    <Button Content="إلغاء الكل" Click="ClearAll_Click" Margin="0,0,5,0" Background="#45475A" Foreground="#CDD6F4" BorderThickness="0" Padding="15,5"/>
+                    <Button Content="تصدير CSV" Click="ExportCsv_Click" Background="#A6E3A1" Foreground="#1E1E2E" BorderThickness="0" Padding="15,5"/>
+                    <Button Content="إغلاق" Click="Close_Click" Background="#F38BA8" Foreground="#1E1E2E" BorderThickness="0" Padding="15,5"/>
+                </StackPanel>
+            </Grid>
+        </Border>
     </Grid>
 </Window>

@@ -1,67 +1,76 @@
-<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+<?xml version="1.0" encoding="utf-8"?>
+<Ribbon xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="MEP CAD Tool — وضع التصميم الاستشاري">
+    <RibbonTab Header="🏗️ التصميم الاستشاري" IsSelected="True">
+        <!-- Fire Fighting Design -->
+        <RibbonGroup Header="🔥 مكافحة الحريق">
+            <RibbonButton Label="توليد شبكة الحريق"
+                         LargeImageSource="pack://application:,,,/Images/fire_network.png"
+                         CommandParameter="DES_FIRE_NETWORK"
+                         ToolTip="إنشاء شبكة هيدروليكية كاملة (Riser → ZCV → Branch → TDV)"/>
+            <RibbonButton Label="توزيع الرشاشات"
+                         CommandParameter="DES_SPRINKLER_LAYOUT"
+                         ToolTip="توزيع الرشاشات حسب مسافات NFPA 13"/>
+            <RibbonButton Label="حساب الحمولة الهيدروليكية"
+                         CommandParameter="DES_HYDRAULIC_CALC"
+                         ToolTip="حساب الضغط والجريان Hazen-Williams"/>
+        </RibbonGroup>
 
-    <!-- Design Mode Ribbon -->
-    <Ribbon x:Key="DesignModeRibbon" Title="📐 وضع التصميم الاستشاري">
-        <RibbonTab Header="التصميم الاستشاري">
-            <!-- Fire Fighting Group -->
-            <RibbonGroup Header="🔥 مكافحة الحريق">
-                <RibbonButton SmallImageSource="/Images/fire_network.png" 
-                              Label="شبكة الحريق" 
-                              Command="DES_FIRE_NETWORK"/>
-                <RibbonButton SmallImageSource="/Images/fire_network.png" 
-                              Label="توزيع الرشاشات" 
-                              Command="DES_SPRINKLER_LAYOUT"/>
-                <RibbonButton SmallImageSource="/Images/fire_network.png" 
-                              Label="حساب الهيدروليك" 
-                              Command="DES_HYDRAULIC_CALC"/>
-            </RibbonGroup>
+        <!-- HVAC Design -->
+        <RibbonGroup Header="❄️ التكييف والتهوية">
+            <RibbonButton Label="حساب الأحمال الهوائية"
+                         CommandParameter="DES_HVAC_LOAD"
+                         ToolTip="حساب CFM لكل غرفة ASHRAE/SBC 501"/>
+            <RibbonButton Label="توزيع مخارج الهواء"
+                         CommandParameter="DES_DIFFUSERS"
+                         ToolTip="توزيع SCD/RCD/ECD/SAG"/>
+            <RibbonButton Label="توجيه الصاج تلقائي"
+                         CommandParameter="DES_DUCT_ROUTING"
+                         ToolTip="توجيه مسارات الصاج تلقائياً"/>
+        </RibbonGroup>
 
-            <!-- HVAC Group -->
-            <RibbonGroup Header="❄️ التكييف">
-                <RibbonButton SmallImageSource="/Images/fire_network.png" 
-                              Label="حساب الأحمال" 
-                              Command="DES_HVAC_LOAD"/>
-                <RibbonButton SmallImageSource="/Images/fire_network.png" 
-                              Label="توزيع المخارج" 
-                              Command="DES_DIFFUSERS"/>
-                <RibbonButton SmallImageSource="/Images/fire_network.png" 
-                              Label="توجيه الصاج" 
-                              Command="DES_DUCT_ROUTING"/>
-            </RibbonGroup>
+        <!-- Life Safety Design -->
+        <RibbonGroup Header="🛡️ السلامة المعمارية">
+            <RibbonButton Label="حساب الإشغال"
+                         CommandParameter="DES_OCCUPANT_LOAD"
+                         ToolTip="حساب حمل الإشغال SBC 201"/>
+            <RibbonButton Label="مسارات الهروب"
+                         CommandParameter="DES_EGRESS_PATHS"
+                         ToolTip="حساب ورسم مسارات الهروب"/>
+            <RibbonButton Label="حواجز الحريق"
+                         CommandParameter="DES_FIRE_WALLS"
+                         ToolTip="تصنيف وفحص حواجز الحريق FD30/60/90"/>
+        </RibbonGroup>
 
-            <!-- Life Safety Group -->
-            <RibbonGroup Header="🛡️ السلامة">
-                <RibbonButton SmallImageSource="/Images/fire_network.png" 
-                              Label="حمل الإشغال" 
-                              Command="DES_OCCUPANT_LOAD"/>
-                <RibbonButton SmallImageSource="/Images/fire_network.png" 
-                              Label="مسارات الهروب" 
-                              Command="DES_EGRESS_PATHS"/>
-                <RibbonButton SmallImageSource="/Images/fire_network.png" 
-                              Label="حواجز الحريق" 
-                              Command="DES_FIRE_WALLS"/>
-            </RibbonGroup>
+        <!-- Fire Alarm Design -->
+        <RibbonGroup Header="🔔 إنذار الحريق">
+            <RibbonButton Label="توزيع الكواشف"
+                         CommandParameter="DES_DETECTORS"
+                         ToolTip="توزيع SD/HD/MD حسب نوع الفراغ"/>
+            <RibbonButton Label="عنونة اللوبات"
+                         CommandParameter="DES_LOOP_ADDRESSING"
+                         ToolTip="تقسيم تلقائي للوبات مع احتياطي 20%"/>
+        </RibbonGroup>
 
-            <!-- Fire Alarm Group -->
-            <RibbonGroup Header="🚨 إنذار الحريق">
-                <RibbonButton SmallImageSource="/Images/fire_network.png" 
-                              Label="الكواشف" 
-                              Command="DES_DETECTORS"/>
-                <RibbonButton SmallImageSource="/Images/fire_network.png" 
-                              Label="عنونة اللوبات" 
-                              Command="DES_LOOP_ADDRESSING"/>
-            </RibbonGroup>
+        <!-- Arch Tools -->
+        <RibbonGroup Header="📐 أدوات معمارية">
+            <RibbonButton Label="قراءة المعماري"
+                         CommandParameter="DES_READ_ARCH"
+                         ToolTip="قراءة المخطط المعماري من DXF/XREF"/>
+            <RibbonButton Label="معاينة الغرف"
+                         CommandParameter="DES_ROOM_REVIEW"
+                         ToolTip="معاينة وتعديل حدود الغرف"/>
+        </RibbonGroup>
 
-            <!-- Code Check Group -->
-            <RibbonGroup Header="✓ فحص الكود">
-                <RibbonButton SmallImageSource="/Images/fire_network.png" 
-                              Label="فحص الأكواد" 
-                              Command="DES_CODE_CHECK"/>
-                <RibbonButton SmallImageSource="/Images/fire_network.png" 
-                              Label="قائمة التدقيق" 
-                              Command="DES_CHECKLIST"/>
-            </RibbonGroup>
-        </RibbonTab>
-    </Ribbon>
-</ResourceDictionary>
+        <!-- Review -->
+        <RibbonGroup Header="✓ المراجعة الهندسية">
+            <RibbonButton Label="قائمة التدقيق"
+                         CommandParameter="DES_CHECKLIST"
+                         ToolTip="عرض قائمة التدقيق الهندسي"/>
+            <RibbonButton Label="فحص الكود"
+                         CommandParameter="DES_CODE_CHECK"
+                         ToolTip="فحص توافق التصميم مع الأكواد"/>
+        </RibbonGroup>
+    </RibbonTab>
+</Ribbon>

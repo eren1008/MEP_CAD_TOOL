@@ -8,11 +8,15 @@ using System.Windows.Threading;
 using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.Runtime;
 using Autodesk.Windows;
+using HvacDuctPlugin.UI;
 using AcadApp = Autodesk.AutoCAD.ApplicationServices.Application;
+using SysException = System.Exception;
 
+// ==========================================================================
+//  تسجيل جميع فئات الأوامر — AutoCAD .NET API
+// ==========================================================================
 [assembly: ExtensionApplication(typeof(HvacDuctPlugin.PluginInit))]
 [assembly: CommandClass(typeof(HvacDuctPlugin.LicenseCommands))]
-
 [assembly: CommandClass(typeof(HvacDuctPlugin.AutoUpdaterCommands))]
 [assembly: CommandClass(typeof(HvacDuctPlugin.MepFlowPaletteCommands))]
 [assembly: CommandClass(typeof(HvacDuctPlugin.MepFlowDuctPipeCommands))]
@@ -36,16 +40,33 @@ using AcadApp = Autodesk.AutoCAD.ApplicationServices.Application;
 [assembly: CommandClass(typeof(HvacDuctPlugin.LifeSafetyCommands))]
 [assembly: CommandClass(typeof(HvacDuctPlugin.AutoDuctDesignCommands))]
 [assembly: CommandClass(typeof(HvacDuctPlugin.ArchPlanScannerCommands))]
-
 [assembly: CommandClass(typeof(HvacDuctPlugin.ArchDxfAutoDesignCommands))]
 [assembly: CommandClass(typeof(HvacDuctPlugin.AiRebuildAndDesignCommands))]
 [assembly: CommandClass(typeof(HvacDuctPlugin.RevitRoomBoundaryCommands))]
 [assembly: CommandClass(typeof(HvacDuctPlugin.RevitRoomPlacementCommands))]
-
 [assembly: CommandClass(typeof(HvacDuctPlugin.AutoLifeSafetyCommands))]
 [assembly: CommandClass(typeof(HvacDuctPlugin.AutoFireFightingPlanCommands))]
 [assembly: CommandClass(typeof(HvacDuctPlugin.MepLegendCommands))]
 [assembly: CommandClass(typeof(HvacDuctPlugin.DeveloperInfoCommands))]
+
+// أوامر الشوب دروينج التنفيذي (SD_*)
+[assembly: CommandClass(typeof(HvacDuctPlugin.ShopDrawingMode.PipeShop.PipeShopDrawCommands))]
+[assembly: CommandClass(typeof(HvacDuctPlugin.ShopDrawingMode.DuctShop.DuctShopDrawCommands))]
+[assembly: CommandClass(typeof(HvacDuctPlugin.ShopDrawingMode.SmartEdit.MepContinueResizeEngine))]
+[assembly: CommandClass(typeof(HvacDuctPlugin.ShopDrawingMode.SmartEdit.MepSmartTapBranch))]
+[assembly: CommandClass(typeof(HvacDuctPlugin.ShopDrawingMode.SmartEdit.MepSwapElevation))]
+[assembly: CommandClass(typeof(HvacDuctPlugin.ShopDrawingMode.Hangers.HangerAutoPlacement))]
+[assembly: CommandClass(typeof(HvacDuctPlugin.ShopDrawingMode.ClashChecker.MepClashDetection))]
+[assembly: CommandClass(typeof(HvacDuctPlugin.ShopDrawingMode.Tagging.MepSmartTagging))]
+[assembly: CommandClass(typeof(HvacDuctPlugin.ShopDrawingMode.EquipmentDetails.PumpRoomDetailEngine))]
+[assembly: CommandClass(typeof(HvacDuctPlugin.ShopDrawingMode.BOQ.ContractorBOQ))]
+[assembly: CommandClass(typeof(HvacDuctPlugin.ShopDrawingMode.BOQ.LegendAutoGenerator))]
+
+// أوامر واجهة المحوّل والتدقيق الهندسي
+[assembly: CommandClass(typeof(HvacDuctPlugin.UI.WorkspaceSwitcherCommands))]
+
+// أوامر وضع التصميم الاستشاري (DES_*)
+[assembly: CommandClass(typeof(HvacDuctPlugin.DesignMode.DesignModeCommands))]
 
 namespace HvacDuctPlugin
 {
@@ -56,6 +77,9 @@ namespace HvacDuctPlugin
             "HVAC_MEP_COMBINED_TAB"
         };
 
+        private static bool _initialized = false;
+        private static readonly object _initLock = new object();
+
         private DispatcherTimer _tabWatcher;
         private string _lastActiveTabId = "";
         private bool _startupAuthShown = false;
@@ -64,8 +88,13 @@ namespace HvacDuctPlugin
 
         public void Initialize()
         {
-            _instance = this;
-            AcadApp.Idle += OnAutoCadIdle;
+            lock (_initLock)
+            {
+                if (_initialized) return;
+                _instance = this;
+                AcadApp.Idle += OnAutoCadIdle;
+                _initialized = true;
+            }
         }
 
         private void OnAutoCadIdle(object sender, EventArgs e)
@@ -73,13 +102,13 @@ namespace HvacDuctPlugin
             if (ComponentManager.Ribbon != null)
             {
                 AcadApp.Idle -= OnAutoCadIdle;
-                EnsureAllRibbonTabs();
-                MepSmartOverruleAndHoverHost.Register();
-                MepFlowDuctContextMenuManager.Register();
-                MepTopDuctBarManager.Register();
-                MepDuctTabSelectManager.Register();
+                try { EnsureAllRibbonTabs(); } catch { }
+                try { MepSmartOverruleAndHoverHost.Register(); } catch { }
+                try { MepFlowDuctContextMenuManager.Register(); } catch { }
+                try { MepTopDuctBarManager.Register(); } catch { }
+                try { MepDuctTabSelectManager.Register(); } catch { }
+                try { StatusBarModeIndicator.Initialize(); } catch { }
                 StartTabAndStartupAuthWatcher();
-                OnlineUpdateService.CheckQuietlyOnStartupAsync();
             }
         }
 
@@ -92,63 +121,54 @@ namespace HvacDuctPlugin
         {
             if (ComponentManager.Ribbon == null) return;
             CreateHvacAndMepTab();
+            WorkspaceModeManager.ApplyModeToRibbon();
         }
 
-        /// <summary>
-        /// يفتح شاشة تسجيل الدخول/التفعيل تلقائياً عند فتح البرنامج لأول مرة، وكذلك عند الضغط على أي تبويب من تبويبات الإضافة
-        /// </summary>
         private void StartTabAndStartupAuthWatcher()
         {
-            _tabWatcher = new DispatcherTimer
-            {
-                Interval = TimeSpan.FromMilliseconds(600)
-            };
-
-            _tabWatcher.Tick += (s, e) =>
-            {
-                try
-                {
-                    // استعادة تلقائية للتبويبات الخمسة إذا أعاد أوتوكاد 2027 تحميل الـ Ribbon أو بدّل الـ Workspace
-                    var curRibbon = ComponentManager.Ribbon;
-                    if (curRibbon != null && curRibbon.FindTab("HVAC_MEP_COMBINED_TAB") == null)
-                    {
-                        EnsureAllRibbonTabs();
-                    }
-
-                    if (!_startupAuthShown)
-                    {
-                        _startupAuthShown = true;
-                        if (!LicenseGuard.IsSessionAuthorized())
-                        {
-                            _tabWatcher.Stop();
-                            LicenseGuard.EnsureAuthorized();
-                            _lastActiveTabId = ComponentManager.Ribbon?.ActiveTab?.Id ?? "";
-                            _tabWatcher.Start();
-                            return;
-                        }
-                    }
-
-                    string activeId = ComponentManager.Ribbon?.ActiveTab?.Id ?? "";
-                    if (activeId != _lastActiveTabId)
-                    {
-                        _lastActiveTabId = activeId;
-                        if (ProtectedTabIds.Contains(activeId) && !LicenseGuard.IsSessionAuthorized())
-                        {
-                            _tabWatcher.Stop();
-                            LicenseGuard.EnsureAuthorized();
-                            _tabWatcher.Start();
-                        }
-                    }
-                }
-                catch { }
-            };
-
+            _tabWatcher = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(900) };
+            _tabWatcher.Tick += OnTabWatcherTick;
             _tabWatcher.Start();
         }
 
-        // =====================================================================
-        // التابة الأولى: HVAC & MEP
-        // =====================================================================
+        private void OnTabWatcherTick(object sender, EventArgs e)
+        {
+            try
+            {
+                var curRibbon = ComponentManager.Ribbon;
+                if (curRibbon != null && curRibbon.FindTab("HVAC_MEP_COMBINED_TAB") == null)
+                {
+                    EnsureAllRibbonTabs();
+                }
+
+                if (!_startupAuthShown)
+                {
+                    _startupAuthShown = true;
+                    if (!LicenseGuard.IsSessionAuthorized())
+                    {
+                        LicenseGuard.EnsureAuthorized();
+                        _lastActiveTabId = ComponentManager.Ribbon?.ActiveTab?.Id ?? "";
+                        return;
+                    }
+                    else if (LicenseGuard.IsLicenseExpiringSoon())
+                    {
+                        LicenseGuard.ShowLicenseWarningIfNeeded();
+                    }
+                }
+
+                string activeId = ComponentManager.Ribbon?.ActiveTab?.Id ?? "";
+                if (activeId != _lastActiveTabId)
+                {
+                    _lastActiveTabId = activeId;
+                    if (ProtectedTabIds.Contains(activeId) && !LicenseGuard.IsSessionAuthorized())
+                    {
+                        LicenseGuard.EnsureAuthorized();
+                    }
+                }
+            }
+            catch { }
+        }
+
         private void CreateHvacAndMepTab()
         {
             RibbonControl ribbon = ComponentManager.Ribbon;
@@ -157,27 +177,75 @@ namespace HvacDuctPlugin
 
             var tab = new RibbonTab
             {
-                Title = "HVAC & MEP",
+                Title = WorkspaceModeManager.IsDesignMode()
+                    ? "HVAC & MEP [DESIGN]"
+                    : "HVAC & MEP [SHOP DRAWING]",
                 Id = tabId
             };
             ribbon.Tabs.Add(tab);
 
-            var flowPanel = new RibbonPanelSource { Title = "MEP FLOW BIM" };
-            tab.Panels.Add(new RibbonPanel { Source = flowPanel });
-            flowPanel.Items.Add(CreateRibbonButton("MEP FLOW\nSide Panel", "MEP_FLOW_PANEL "));
-            flowPanel.Items.Add(CreateRibbonButton("Top Live\nBar", "MEPFLOW_TOP_BAR "));
-            flowPanel.Items.Add(CreateRibbonButton("AI Rebuild Arch\n& Auto-Design", "AI_REBUILD_AND_AUTODESIGN "));
+            // 1. Common Workspace & Side Panel
+            var commonPanel = new RibbonPanelSource { Id = "PANEL_COMMON_FLOW", Title = "MEP FLOW & Mode" };
+            tab.Panels.Add(new RibbonPanel { Source = commonPanel });
+            commonPanel.Items.Add(CreateRibbonButton("MEP FLOW\nSide Panel", "MEP_FLOW_PANEL "));
+            commonPanel.Items.Add(CreateRibbonButton("Top Live\nBar", "MEPFLOW_TOP_BAR "));
+            commonPanel.Items.Add(CreateRibbonButton("Switch\nMode", "MEP_MODE_SWITCH "));
+            commonPanel.Items.Add(CreateRibbonButton("Mode\nStatus", "MEP_MODE_STATUS "));
 
-            var ductPanel = new RibbonPanelSource { Title = "Duct Routing" };
-            tab.Panels.Add(new RibbonPanel { Source = ductPanel });
-            ductPanel.Items.Add(CreateRibbonButton("Auto HVAC\nFrom Arch DXF", "AUTO_HVAC_FROM_ARCH "));
-            ductPanel.Items.Add(CreateRibbonButton("Auto Duct\nDesign", "AUTO_DUCT_DESIGN "));
+            // 2. Design Consultant Panels (Hidden in Shop Drawing Mode!)
+            var desArchPanel = new RibbonPanelSource { Id = "PANEL_DESIGN_ARCH", Title = "Design: Arch & Auto" };
+            tab.Panels.Add(new RibbonPanel { Source = desArchPanel });
+            desArchPanel.Items.Add(CreateRibbonButton("AI Rebuild\n& Auto-Design", "AI_REBUILD_AND_AUTODESIGN "));
+            desArchPanel.Items.Add(CreateRibbonButton("Read Arch\nPlan", "DES_READ_ARCH "));
+            desArchPanel.Items.Add(CreateRibbonButton("Room\nReview", "DES_ROOM_REVIEW "));
 
-            var aboutPanel = new RibbonPanelSource { Title = "About & License" };
+            var desMepPanel = new RibbonPanelSource { Id = "PANEL_DESIGN_MEP", Title = "Design: Fire & HVAC" };
+            tab.Panels.Add(new RibbonPanel { Source = desMepPanel });
+            desMepPanel.Items.Add(CreateRibbonButton("Auto Fire\nNetwork", "DES_FIRE_NETWORK "));
+            desMepPanel.Items.Add(CreateRibbonButton("Fire Pump\nCalc", "DES_HYDRAULIC_CALC "));
+            desMepPanel.Items.Add(CreateRibbonButton("HVAC Load\nCFM", "DES_HVAC_LOAD "));
+            desMepPanel.Items.Add(CreateRibbonButton("Auto Duct\nDesign", "DES_DUCT_ROUTING "));
+
+            var desSafetyPanel = new RibbonPanelSource { Id = "PANEL_DESIGN_SAFETY", Title = "Design: Safety & QA" };
+            tab.Panels.Add(new RibbonPanel { Source = desSafetyPanel });
+            desSafetyPanel.Items.Add(CreateRibbonButton("Auto Life\nSafety", "DES_LS_FULL "));
+            desSafetyPanel.Items.Add(CreateRibbonButton("Auto Fire\nAlarm", "DES_DETECTORS "));
+            desSafetyPanel.Items.Add(CreateRibbonButton("SBC Code\nCheck", "DES_CODE_CHECK "));
+            desSafetyPanel.Items.Add(CreateRibbonButton("QA\nChecklist", "DES_CHECKLIST "));
+
+            // 3. Contractor Shop Drawing Panels (Visible ONLY in Shop Drawing Mode!)
+            var sdPipePanel = new RibbonPanelSource { Id = "PANEL_SHOP_PIPE", Title = "Shop: Pipe Detailing" };
+            tab.Panels.Add(new RibbonPanel { Source = sdPipePanel });
+            sdPipePanel.Items.Add(CreateRibbonButton("Draw Pipe\nTrue-OD", "SD_DRAW_PIPE "));
+            sdPipePanel.Items.Add(CreateRibbonButton("Pipe\nOffset", "SD_PIPE_OFFSET "));
+            sdPipePanel.Items.Add(CreateRibbonButton("Jump /\nRoll", "SD_JUMP_ROLL "));
+            sdPipePanel.Items.Add(CreateRibbonButton("Drops &\nRisers", "SD_DROPS_RISERS "));
+            sdPipePanel.Items.Add(CreateRibbonButton("Sprinkler\nArm-Over", "SD_SPRINKLER_ARM "));
+            sdPipePanel.Items.Add(CreateRibbonButton("Pump Room\nDetail", "SD_PUMP_ROOM "));
+
+            var sdDuctPanel = new RibbonPanelSource { Id = "PANEL_SHOP_DUCT", Title = "Shop: Duct & Smart Edit" };
+            tab.Panels.Add(new RibbonPanel { Source = sdDuctPanel });
+            sdDuctPanel.Items.Add(CreateRibbonButton("Draw Duct\nShop", "SD_DRAW_DUCT "));
+            sdDuctPanel.Items.Add(CreateRibbonButton("Duct Fit\n& Damper", "SD_DUCT_FITTING "));
+            sdDuctPanel.Items.Add(CreateRibbonButton("Duct\nInsulation", "SD_INSULATION "));
+            sdDuctPanel.Items.Add(CreateRibbonButton("Continue\nDuct", "SD_CONTINUE_DUCT "));
+            sdDuctPanel.Items.Add(CreateRibbonButton("Tap\nBranch", "SD_TAP_BRANCH "));
+            sdDuctPanel.Items.Add(CreateRibbonButton("Swap\nElevation", "SD_SWAP_ELEVATION "));
+
+            var sdCoordPanel = new RibbonPanelSource { Id = "PANEL_SHOP_COORD", Title = "Shop: Coord & BOQ" };
+            tab.Panels.Add(new RibbonPanel { Source = sdCoordPanel });
+            sdCoordPanel.Items.Add(CreateRibbonButton("Place\nHangers", "SD_PLACE_HANGERS "));
+            sdCoordPanel.Items.Add(CreateRibbonButton("Clash\nCheck", "SD_CLASH_CHECK "));
+            sdCoordPanel.Items.Add(CreateRibbonButton("Clash\nFix Elev", "SD_CLASH_FIX "));
+            sdCoordPanel.Items.Add(CreateRibbonButton("Smart\nTagging", "SD_TAG_PIPE "));
+            sdCoordPanel.Items.Add(CreateRibbonButton("Contractor\nBOQ CSV", "SD_BOQ_EXPORT "));
+            sdCoordPanel.Items.Add(CreateRibbonButton("Auto\nLegend", "SD_LEGEND_AUTO "));
+
+            // 4. Common Account & License
+            var aboutPanel = new RibbonPanelSource { Id = "PANEL_COMMON_ACCOUNT", Title = "About & License" };
             tab.Panels.Add(new RibbonPanel { Source = aboutPanel });
             aboutPanel.Items.Add(CreateRibbonButton("Account\n& License", "MEP_LICENSE_LOGIN "));
             aboutPanel.Items.Add(CreateRibbonButton("تحديث\nUpdate", "MEP_CHECK_UPDATE "));
-
             aboutPanel.Items.Add(CreateRibbonButton("Show\nCard", "ABOUT_MEP_DEV "));
         }
 
@@ -190,62 +258,97 @@ namespace HvacDuctPlugin
                 Size = RibbonItemSize.Large,
                 Orientation = Orientation.Vertical,
                 CommandParameter = command,
-                CommandHandler = new RibbonCommandHandler()
+                CommandHandler = new GuardedRibbonCommandHandler(command.Trim())
             };
         }
 
         public void Terminate()
         {
-            MepSmartOverruleAndHoverHost.Unregister();
-            MepFlowDuctContextMenuManager.Unregister();
-            MepTopDuctBarManager.Unregister();
-            MepDuctTabSelectManager.Unregister();
-            if (_tabWatcher != null)
+            try
             {
-                _tabWatcher.Stop();
-                _tabWatcher = null;
+                AcadApp.Idle -= OnAutoCadIdle;
+                if (_tabWatcher != null)
+                {
+                    _tabWatcher.Stop();
+                    _tabWatcher.Tick -= OnTabWatcherTick;
+                    _tabWatcher = null;
+                }
+            }
+            catch { }
+
+            try { StatusBarModeIndicator.Shutdown(); } catch { }
+            try { MepSmartOverruleAndHoverHost.Unregister(); } catch { }
+            try { MepFlowDuctContextMenuManager.Unregister(); } catch { }
+            try { MepTopDuctBarManager.Unregister(); } catch { }
+            try { MepDuctTabSelectManager.Unregister(); } catch { }
+        }
+
+        private class GuardedRibbonCommandHandler : ICommand
+        {
+            private readonly string _command;
+
+            public GuardedRibbonCommandHandler(string command)
+            {
+                _command = (command ?? "").Trim();
+            }
+
+            public bool CanExecute(object parameter) { return true; }
+            public event EventHandler CanExecuteChanged { add { } remove { } }
+
+            public void Execute(object parameter)
+            {
+                string cmd = _command;
+                if (parameter is RibbonCommandItem item && item.CommandParameter is string paramCmd)
+                    cmd = paramCmd.Trim();
+
+                if (string.IsNullOrWhiteSpace(cmd)) return;
+
+                bool bypass = cmd.StartsWith("ABOUT_MEP_DEV", StringComparison.OrdinalIgnoreCase)
+                    || cmd.StartsWith("MEP_LICENSE_LOGIN", StringComparison.OrdinalIgnoreCase)
+                    || cmd.StartsWith("MEP_CHECK_UPDATE", StringComparison.OrdinalIgnoreCase)
+                    || cmd.StartsWith("MEP_MODE_", StringComparison.OrdinalIgnoreCase)
+                    || cmd.StartsWith("MEPFLOW_SWITCH_MODE", StringComparison.OrdinalIgnoreCase)
+                    || cmd.StartsWith("MEPFLOW_STATUS", StringComparison.OrdinalIgnoreCase);
+
+                if (!bypass)
+                {
+                    if (!LicenseGuard.EnsureAuthorized()) return;
+                    if (WorkspaceModeManager.GuardBlockedCommand(cmd)) return;
+                }
+
+                Document doc = AcadApp.DocumentManager?.MdiActiveDocument;
+                if (doc != null)
+                {
+                    doc.SendStringToExecute("\x03\x03" + cmd + " ", true, false, true);
+                }
             }
         }
     }
 
     public class RibbonCommandHandler : ICommand
     {
-        public bool CanExecute(object parameter) => true;
-
-        public event EventHandler CanExecuteChanged
-        {
-            add { }
-            remove { }
-        }
+        public bool CanExecute(object parameter) { return true; }
+        public event EventHandler CanExecuteChanged { add { } remove { } }
 
         public void Execute(object parameter)
         {
-            string cmd = null;
-
-            if (parameter is RibbonCommandItem item && item.CommandParameter is string paramCmd)
-                cmd = paramCmd;
-            else if (parameter is string directCmd)
-                cmd = directCmd;
-
-            if (string.IsNullOrWhiteSpace(cmd))
-                return;
-
-            string trimmed = cmd.Trim();
-
-            // السماح لزر About وزر License بالفتح مباشرة، وفرض تسجيل الدخول والتفعيل على كل الأزرار الأخرى
-            if (!string.Equals(trimmed, "ABOUT_MEP_DEV", StringComparison.OrdinalIgnoreCase) &&
-                !string.Equals(trimmed, "MEP_LICENSE_LOGIN", StringComparison.OrdinalIgnoreCase) &&
-
-                !string.Equals(trimmed, "MEP_CHECK_UPDATE", StringComparison.OrdinalIgnoreCase))
+            if (parameter is RibbonCommandItem item && item.CommandParameter is string cmd)
             {
-                if (!LicenseGuard.EnsureAuthorized())
-                    return;
-            }
+                string trimmed = cmd.Trim();
+                bool allowDirect = trimmed.StartsWith("ABOUT_MEP_DEV", StringComparison.OrdinalIgnoreCase)
+                    || trimmed.StartsWith("MEP_LICENSE_LOGIN", StringComparison.OrdinalIgnoreCase)
+                    || trimmed.StartsWith("MEP_CHECK_UPDATE", StringComparison.OrdinalIgnoreCase)
+                    || trimmed.StartsWith("MEP_MODE_", StringComparison.OrdinalIgnoreCase);
 
-            Document doc = AcadApp.DocumentManager.MdiActiveDocument;
-            if (doc != null)
-            {
-                doc.SendStringToExecute("\x03\x03" + trimmed + " ", true, false, true);
+                if (!allowDirect)
+                {
+                    if (!LicenseGuard.EnsureAuthorized()) return;
+                    if (WorkspaceModeManager.GuardBlockedCommand(trimmed)) return;
+                }
+
+                Document doc = AcadApp.DocumentManager?.MdiActiveDocument;
+                if (doc != null)
+                    doc.SendStringToExecute("\x03\x03" + trimmed + " ", true, false, true);
             }
         }
     }

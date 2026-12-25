@@ -156,6 +156,9 @@ namespace HvacDuctPlugin
         private bool _isEditingRoomCell;
 
         private bool _loading;
+        private Border _modeBanner;
+        private TextBlock _lblModeBanner;
+        private Border _autoDesignRoomsCard;
 
         private static readonly (string Disc, string Code, string Name, double DefSize)[] BlockCatalog =
         {
@@ -286,9 +289,62 @@ namespace HvacDuctPlugin
             _tabPages[11] = Build3DClashPage();
             _loading = false;
 
-            Content = mainGrid;
+            // Workspace Mode Top Banner (Strict Design vs Shop Drawing Switcher)
+            var shellGrid = new Grid();
+            shellGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            shellGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+            var bannerDock = new DockPanel();
+            var btnSwitchMode = new Button
+            {
+                Content = "تبديل / Switch",
+                Height = 24,
+                Padding = new Thickness(8, 0, 8, 0),
+                Background = new WpfSolidColorBrush(WpfColor.FromRgb(42, 50, 64)),
+                BorderBrush = new WpfSolidColorBrush(WpfColor.FromRgb(110, 130, 160)),
+                BorderThickness = new Thickness(1),
+                Foreground = WpfBrushes.White,
+                FontSize = 10.5,
+                FontWeight = FontWeights.Bold,
+                Cursor = System.Windows.Input.Cursors.Hand
+            };
+            btnSwitchMode.Click += (s, e) => RunCadCmd("MEP_MODE_SWITCH");
+            DockPanel.SetDock(btnSwitchMode, Dock.Right);
+            bannerDock.Children.Add(btnSwitchMode);
+
+            _lblModeBanner = new TextBlock
+            {
+                Text = "🏗️ DESIGN MODE",
+                FontSize = 11.2,
+                FontWeight = FontWeights.Bold,
+                Foreground = WpfBrushes.White,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            bannerDock.Children.Add(_lblModeBanner);
+
+            _modeBanner = new Border
+            {
+                Background = new WpfSolidColorBrush(WpfColor.FromRgb(25, 92, 150)),
+                Padding = new Thickness(8, 5, 8, 5),
+                BorderBrush = new WpfSolidColorBrush(WpfColor.FromRgb(55, 70, 92)),
+                BorderThickness = new Thickness(0, 0, 0, 1),
+                Child = bannerDock
+            };
+            Grid.SetRow(_modeBanner, 0);
+            shellGrid.Children.Add(_modeBanner);
+
+            Grid.SetRow(mainGrid, 1);
+            shellGrid.Children.Add(mainGrid);
+
+            Content = shellGrid;
             SwitchTab(0);
             UpdateSmacnaLiveLabel();
+            ApplyWorkspaceModeVisibility();
+
+            WorkspaceModeManager.ModeChanged += _ =>
+            {
+                Dispatcher.BeginInvoke(new Action(ApplyWorkspaceModeVisibility));
+            };
 
             MepFlowLiveResultsStore.ResultsUpdated += () =>
             {
@@ -442,6 +498,11 @@ namespace HvacDuctPlugin
             actStack.Children.Add(NeutralBtn("Draw Flexible Connection", "MEPFLOW_DRAW_FLEX"));
             actStack.Children.Add(NeutralBtn("Select Network (تحديد الشبكة كاملة)", "MEPFLOW_SELECT_NETWORK"));
             actStack.Children.Add(NeutralBtn("Select Similar Ducts", "MEPFLOW_SELECT_SIMILAR"));
+            actStack.Children.Add(PrimaryBtn("▶  Shop Draw Duct (SD_DRAW_DUCT)", "SD_DRAW_DUCT"));
+            actStack.Children.Add(NeutralBtn("Insert Duct Fitting / Damper (SD_DUCT_FITTING)", "SD_DUCT_FITTING"));
+            actStack.Children.Add(NeutralBtn("Draw Duct Insulation (SD_INSULATION)", "SD_INSULATION"));
+            actStack.Children.Add(NeutralBtn("Continue / Resize Duct (SD_CONTINUE_DUCT)", "SD_CONTINUE_DUCT"));
+            actStack.Children.Add(NeutralBtn("Swap Elevation (SD_SWAP_ELEVATION)", "SD_SWAP_ELEVATION"));
             root.Children.Add(WrapCard("Draw & Network Tools", actStack));
 
             return root;
@@ -550,6 +611,15 @@ namespace HvacDuctPlugin
             actStack.Children.Add(NeutralBtn("Pipe Riser (Up / Down)", "INSERT_PIPE_RISER"));
             actStack.Children.Add(NeutralBtn("Place Sprinkler on Pipe (Armover/Drop)", "MEPFLOW_PLACE_SPK_ARMOVER"));
             actStack.Children.Add(NeutralBtn("Select Pipe Network (تحديد الشبكة)", "MEPFLOW_SELECT_NETWORK"));
+            actStack.Children.Add(PrimaryBtn("▶  Shop Draw Pipe True-OD (SD_DRAW_PIPE)", "SD_DRAW_PIPE"));
+            actStack.Children.Add(NeutralBtn("Pipe Offset (SD_PIPE_OFFSET)", "SD_PIPE_OFFSET"));
+            actStack.Children.Add(NeutralBtn("Pipe Jump / Roll (SD_JUMP_ROLL)", "SD_JUMP_ROLL"));
+            actStack.Children.Add(NeutralBtn("Drops & Risers (SD_DROPS_RISERS)", "SD_DROPS_RISERS"));
+            actStack.Children.Add(NeutralBtn("Sprinkler Arm-over (SD_SPRINKLER_ARM)", "SD_SPRINKLER_ARM"));
+            actStack.Children.Add(NeutralBtn("Insert Tee / Elbow (SD_FITTING_TEE)", "SD_FITTING_TEE"));
+            actStack.Children.Add(NeutralBtn("Tap Branch (SD_TAP_BRANCH)", "SD_TAP_BRANCH"));
+            actStack.Children.Add(NeutralBtn("Smart Pipe Tag (SD_TAG_PIPE)", "SD_TAG_PIPE"));
+            actStack.Children.Add(NeutralBtn("Pump Room Shop Detail (SD_PUMP_ROOM)", "SD_PUMP_ROOM"));
             root.Children.Add(WrapCard("Water, Drainage & Valve Tools", actStack));
 
             RefreshPipeSystemDropdown();
@@ -748,7 +818,8 @@ namespace HvacDuctPlugin
             mepStack.Children.Add(NeutralBtn("Run Auto Fire Fighting on Rooms", "AUTO_FIRE_FROM_ARCH"));
             mepStack.Children.Add(NeutralBtn("Run Auto Fire Alarm on Rooms", "AUTO_FA_FROM_ARCH"));
             mepStack.Children.Add(NeutralBtn("Run Auto Life Safety on Rooms", "AUTO_LS_FROM_ARCH"));
-            root.Children.Add(WrapCard("Auto-Design MEP & Safety From Rooms", mepStack));
+            _autoDesignRoomsCard = WrapCard("Auto-Design MEP & Safety From Rooms (Design Mode Only)", mepStack);
+            root.Children.Add(_autoDesignRoomsCard);
 
             return root;
         }
@@ -1023,7 +1094,8 @@ namespace HvacDuctPlugin
                 ("Fire Alarm Legend", "INSERT_LEGEND_FA"),
                 ("CO System Legend", "INSERT_LEGEND_CO"),
                 ("Life Safety Legend", "INSERT_LEGEND_LS"),
-                ("Full Project Legend", "INSERT_LEGEND_ALL")
+                ("Full Project Legend", "INSERT_LEGEND_ALL"),
+                ("Shop Drawing Auto Legend (SD_LEGEND_AUTO)", "SD_LEGEND_AUTO")
             });
         }
 
@@ -1046,6 +1118,7 @@ namespace HvacDuctPlugin
 
             root.Children.Add(PrimaryBtn("▶  Run Takeoff & Insert CAD Table", "MEPFLOW_TAKEOFF"));
             root.Children.Add(NeutralBtn("Export Takeoff BOQ to Excel (CSV)", "MEPFLOW_EXPORT_TAKEOFF_CSV"));
+            root.Children.Add(NeutralBtn("Contractor Shop BOQ CSV (SD_BOQ_EXPORT)", "SD_BOQ_EXPORT"));
 
             _lblTakeoffLive = new TextBlock
             {
@@ -1076,6 +1149,8 @@ namespace HvacDuctPlugin
             root.Children.Add(WrapCard("SMACNA / NFPA Support Spacing", g));
 
             root.Children.Add(PrimaryBtn("▶  Place Hangers on Selected Runs", "MEPFLOW_PLACE_HANGERS"));
+            root.Children.Add(NeutralBtn("Shop Auto Hangers (SD_PLACE_HANGERS)", "SD_PLACE_HANGERS"));
+            root.Children.Add(NeutralBtn("Hanger Spec Library (SD_HANGER_TYPES)", "SD_HANGER_TYPES"));
             return root;
         }
 
@@ -1099,6 +1174,8 @@ namespace HvacDuctPlugin
             root.Children.Add(PrimaryBtn("▶  Generate 3D Model View (w/ Fittings)", "MEPFLOW_3D_VIEW"));
             root.Children.Add(NeutralBtn("⚠  Run 3D Clash Detection", "MEPFLOW_CLASH_CHECK"));
             root.Children.Add(NeutralBtn("Clear 3D Model & Clash Markers", "MEPFLOW_CLEAR_3D"));
+            root.Children.Add(NeutralBtn("Shop Clash Check (SD_CLASH_CHECK)", "SD_CLASH_CHECK"));
+            root.Children.Add(NeutralBtn("Quick Clash Elevation Fix (SD_CLASH_FIX)", "SD_CLASH_FIX"));
 
             root.Children.Add(new TextBlock
             {
@@ -1261,9 +1338,57 @@ namespace HvacDuctPlugin
             }
         }
 
+        public void ApplyWorkspaceModeVisibility()
+        {
+            try
+            {
+                bool isDesign = WorkspaceModeManager.IsDesignMode();
+                if (_lblModeBanner != null)
+                {
+                    _lblModeBanner.Text = isDesign
+                        ? "🏗️ DESIGN CONSULTANT MODE"
+                        : "🔧 SHOP DRAWING MODE (NO AUTO)";
+                }
+                if (_modeBanner != null)
+                {
+                    _modeBanner.Background = new WpfSolidColorBrush(isDesign
+                        ? WpfColor.FromRgb(25, 92, 150)
+                        : WpfColor.FromRgb(28, 122, 78));
+                }
+                if (_autoDesignRoomsCard != null)
+                {
+                    _autoDesignRoomsCard.Visibility = isDesign ? Visibility.Visible : Visibility.Collapsed;
+                }
+
+                for (int i = 0; i < _tabPages.Length; i++)
+                {
+                    if (_tabPages[i] != null)
+                        ApplyModeToSubtree(_tabPages[i]);
+                }
+            }
+            catch { }
+        }
+
+        private static void ApplyModeToSubtree(DependencyObject node)
+        {
+            if (node == null) return;
+            if (node is Button btn && btn.Tag is string cmd && !string.IsNullOrWhiteSpace(cmd))
+            {
+                btn.Visibility = WorkspaceModeManager.IsCommandAllowed(cmd)
+                    ? Visibility.Visible
+                    : Visibility.Collapsed;
+            }
+            foreach (object child in LogicalTreeHelper.GetChildren(node))
+            {
+                if (child is DependencyObject dep)
+                    ApplyModeToSubtree(dep);
+            }
+        }
+
         private static void RunCadCmd(string cmd)
         {
             if (!LicenseGuard.EnsureAuthorized()) return;
+            if (WorkspaceModeManager.GuardBlockedCommand(cmd)) return;
             Document doc = AcadApp.DocumentManager.MdiActiveDocument;
             if (doc != null)
                 doc.SendStringToExecute("\x03\x03" + cmd + " ", true, false, true);
@@ -1363,7 +1488,7 @@ namespace HvacDuctPlugin
         {
             var b = new Button
             {
-                Content = label, Height = 32, Margin = new Thickness(0, 3, 0, 3),
+                Content = label, Tag = cadCmd, Height = 32, Margin = new Thickness(0, 3, 0, 3),
                 Background = new WpfSolidColorBrush(PrimaryAccentBg),
                 BorderBrush = new WpfSolidColorBrush(WpfColor.FromRgb(65, 155, 225)),
                 BorderThickness = new Thickness(1),
@@ -1379,7 +1504,7 @@ namespace HvacDuctPlugin
         {
             var b = new Button
             {
-                Content = label, Height = 30, Margin = new Thickness(0, 2.5, 0, 2.5),
+                Content = label, Tag = cadCmd, Height = 30, Margin = new Thickness(0, 2.5, 0, 2.5),
                 Background = new WpfSolidColorBrush(NeutralBtnBg),
                 BorderBrush = new WpfSolidColorBrush(NeutralBtnBorder),
                 BorderThickness = new Thickness(1),

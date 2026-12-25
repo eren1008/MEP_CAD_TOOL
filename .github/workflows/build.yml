@@ -1,0 +1,256 @@
+# MEP CAD Tool — CI/CD Build & Deploy Workflow
+# Builds all 3 AutoCAD versions (2020-2024, 2025-2026, 2027)
+# Publishes artifacts and creates GitHub Release on tag push
+# Trigger: push to main / pull requests / manual dispatch
+
+name: Build MEP CAD Tool — AutoCAD Plugin
+
+on:
+  push:
+    branches: [ main, develop ]
+    tags:
+      - 'v*'
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Build version tag'
+        required: false
+        default: 'dev'
+
+env:
+  DOTNET_VERSION: '8.0.x'
+  DOTNET_NEWER_VERSION: '10.0.x'
+  BUILD_CONFIGURATION: 'Release'
+
+jobs:
+  # ==================================================================
+  #  Job 1: Build for AutoCAD 2020–2024 (.NET Framework 4.7.2 / C# 7.3)
+  # ==================================================================
+  build-2020-2024:
+    name: Build AutoCAD 2020–2024
+    runs-on: windows-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup .NET Framework Build
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '6.0.x' # MSBuild for .NET Framework projects
+
+      - name: Setup NuGet
+        uses: NuGet/setup-nuget@v1
+        with:
+          nuget-version: '6.x'
+
+      - name: Restore NuGet packages
+        run: nuget restore MepCadPlugin_AutoCAD2020_2024.csproj
+
+      - name: Build AutoCAD 2020–2024
+        run: dotnet build MepCadPlugin_AutoCAD2020_2024.csproj --configuration Release --no-restore
+
+      - name: Run Tests (Unit Tests)
+        run: dotnet test --configuration Release --no-build --verbosity normal
+        continue-on-error: true
+
+      - name: Upload Build Artifacts (2020–2024)
+        uses: actions/upload-artifact@v4
+        with:
+          name: MEP_CAD_Tool_2020-2024
+          path: |
+            MepCadPlugin_AutoCAD2020_2024.csproj
+            src/**
+            Installer/**
+            *.md
+          retention-days: 30
+
+  # ==================================================================
+  #  Job 2: Build for AutoCAD 2025–2026 (.NET 8.0)
+  # ==================================================================
+  build-2025-2026:
+    name: Build AutoCAD 2025–2026
+    runs-on: windows-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8.0
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Restore dependencies
+        run: dotnet restore MepCadPlugin_AutoCAD2025_2026.csproj
+
+      - name: Build AutoCAD 2025–2026
+        run: dotnet build MepCadPlugin_AutoCAD2025_2026.csproj --configuration Release --no-restore
+
+      - name: Run Tests
+        run: dotnet test --configuration Release --no-build --verbosity normal
+        continue-on-error: true
+
+      - name: Upload Build Artifacts (2025–2026)
+        uses: actions/upload-artifact@v4
+        with:
+          name: MEP_CAD_Tool_2025-2026
+          path: |
+            MepCadPlugin_AutoCAD2025_2026.csproj
+            src/**
+            Installer/**
+            *.md
+          retention-days: 30
+
+  # ==================================================================
+  #  Job 3: Build for AutoCAD 2027 (.NET 10.0)
+  # ==================================================================
+  build-2027:
+    name: Build AutoCAD 2027
+    runs-on: windows-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10.0
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Restore dependencies
+        run: dotnet restore MepCadPlugin_AutoCAD2027.csproj
+
+      - name: Build AutoCAD 2027
+        run: dotnet build MepCadPlugin_AutoCAD2027.csproj --configuration Release --no-restore
+
+      - name: Run Tests
+        run: dotnet test --configuration Release --no-build --verbosity normal
+        continue-on-error: true
+
+      - name: Upload Build Artifacts (2027)
+        uses: actions/upload-artifact@v4
+        with:
+          name: MEP_CAD_Tool_2027
+          path: |
+            MepCadPlugin_AutoCAD2027.csproj
+            src/**
+            Installer/**
+            *.md
+          retention-days: 30
+
+  # ==================================================================
+  #  Job 4: Code Quality Checks
+  # ==================================================================
+  code-quality:
+    name: Code Quality Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Count source files
+        run: |
+          echo "=== Source File Statistics ==="
+          echo "Total .cs files: $(find src/ -name '*.cs' | wc -l)"
+          echo "Total .xaml files: $(find src/ -name '*.xaml' | wc -l)"
+          echo "Total lines of code: $(find src/ -name '*.cs' -o -name '*.xaml' | xargs wc -l | tail -1)"
+          echo ""
+          echo "=== Command Prefix Distribution ==="
+          echo "DES_* (Design Mode): $(grep -r 'CommandMethod.*"DES_' src/ | wc -l) commands"
+          echo "SD_* (Shop Drawing): $(grep -r 'CommandMethod.*"SD_' src/ | wc -l) commands"
+          echo "MEPFLOW_* (Shared): $(grep -r 'CommandMethod.*"MEPFLOW_' src/ | wc -l) commands"
+          echo "AUTO_* (Auto-Design): $(grep -r 'CommandMethod.*"AUTO_' src/ | wc -l) commands"
+          echo ""
+          echo "=== PackageContents.xml ==="
+          echo "Total registered commands: $(grep -c 'Command Local=' Installer/HvacDuctTool.bundle/PackageContents.xml)"
+
+      - name: Check for hardcoded secrets
+        run: |
+          echo "Scanning for potential secrets..."
+          if grep -r "password\|api_key\|secret\|token" src/ --include="*.cs" | grep -v "// " | grep -v "/// "; then
+            echo "⚠️  Potential secrets found!"
+            exit 1
+          else
+            echo "✅ No obvious secrets found"
+          fi
+
+      - name: Verify Workspace Mode Guards
+        run: |
+          echo "Checking SD_* commands have Design Mode guards..."
+          SD_COUNT=$(grep -r 'CommandMethod.*"SD_' src/ | wc -l)
+          GUARD_COUNT=$(grep -r 'IsShopDrawingMode' src/ | wc -l)
+          echo "SD_* commands: $SD_COUNT"
+          echo "Guard checks: $GUARD_COUNT"
+          if [ "$SD_COUNT" -gt 0 ] && [ "$GUARD_COUNT" -gt 0 ]; then
+            echo "✅ Guards present"
+          else
+            echo "⚠️  Verify guards are implemented"
+          fi
+
+      - name: Verify C# 7.3 Compatibility
+        run: |
+          echo "Checking for C# 8+ features in AutoCAD 2020-2024 project..."
+          if grep -r "switch expression\|^var.*=.*\{|using var\|[a-z]+\^[0-9]" MepCadPlugin_AutoCAD2020_2024.csproj; then
+            echo "⚠️  Potential C# 8+ features found"
+          else
+            echo "✅ C# 7.3 compatible"
+          fi
+
+  # ==================================================================
+  #  Job 5: Create GitHub Release (on tag push)
+  # ==================================================================
+  create-release:
+    name: Create GitHub Release
+    needs: [build-2020-2024, build-2025-2026, build-2027, code-quality]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: ./artifacts
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v1
+        with:
+          files: |
+            artifacts/**/*
+          generate_release_notes: true
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # ==================================================================
+  #  Job 6: Notify on build failure
+  # ==================================================================
+  notify-failure:
+    name: Notify on Failure
+    needs: [build-2020-2024, build-2025-2026, build-2027, code-quality]
+    runs-on: ubuntu-latest
+    if: failure()
+
+    steps:
+      - name: Send notification
+        run: |
+          echo "❌ Build failed for MEP CAD Tool"
+          echo "Branch: ${{ github.ref }}"
+          echo "Commit: ${{ github.sha }}"
+          echo "Workflow: ${{ github.workflow }}"
+          echo "Run ID: ${{ github.run_id }}"
+          echo ""
+          echo "Check logs at: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"

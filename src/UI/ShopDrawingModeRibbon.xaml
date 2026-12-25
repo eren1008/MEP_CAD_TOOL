@@ -1,91 +1,92 @@
-<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+<?xml version="1.0" encoding="utf-8"?>
+<Ribbon xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="MEP CAD Tool — وضع الشوب دروينج">
+    <RibbonTab Header="🔧 الشوب دروينج" IsSelected="True">
+        <!-- Pipe Shop Drawing -->
+        <RibbonGroup Header="🔴 مواسير الحريق والمياه">
+            <RibbonButton Label="رسم ماسورة"
+                         CommandParameter="SD_DRAW_PIPE"
+                         ToolTip="رسم تفاعلي True-OD مع الفيتنجات"/>
+            <RibbonButton Label="Offset / Jump / Roll"
+                         CommandParameter="SD_PIPE_OFFSET"
+                         ToolTip="تعديل مسار الماسورة (موازي/تعدية/ثني)"/>
+            <RibbonButton Label="Drops &amp; Risers"
+                         CommandParameter="SD_DROPS_RISERS"
+                         ToolTip="مساقط ومسارات صاعدة"/>
+            <RibbonButton Label="توصيل الرشاش"
+                         CommandParameter="SD_SPRINKLER_ARM"
+                         ToolTip="Arm-over / Return Bend"/>
+        </RibbonGroup>
 
-    <!-- Shop Drawing Mode Ribbon -->
-    <Ribbon x:Key="ShopDrawingModeRibbon" Title="🔧 وضع الشوب دروينج التنفيذي">
-        <RibbonTab Header="الشوب دروينج">
-            <!-- Pipe Shop Drawing Group -->
-            <RibbonGroup Header="🔵 مواسير الحريق/مياه">
-                <RibbonButton SmallImageSource="/Images/fire_network.png" 
-                              Label="رسم مواسير" 
-                              Command="SD_DRAW_PIPE"/>
-                <RibbonButton SmallImageSource="/Images/fire_network.png" 
-                              Label="Offset/Jump" 
-                              Command="SD_PIPE_OFFSET"/>
-                <RibbonButton SmallImageSource="/Images/fire_network.png" 
-                              Label="Fittings" 
-                              Command="SD_FITTING_TEE"/>
-                <RibbonButton SmallImageSource="/Images/fire_network.png" 
-                              Label="Drops/Risers" 
-                              Command="SD_DROPS_RISERS"/>
-            </RibbonGroup>
+        <!-- Duct Shop Drawing -->
+        <RibbonGroup Header="🔵 صاج التكييف وسحب الدخان">
+            <RibbonButton Label="رسم صاج"
+                         CommandParameter="SD_DRAW_DUCT"
+                         ToolTip="رسم Double-Line W×H تفاعلي"/>
+            <RibbonButton Label="فيتنجات الصاج"
+                         CommandParameter="SD_DUCT_FITTING"
+                         ToolTip="Takeoff / Transition / Flexible"/>
+            <RibbonButton Label="العزل"
+                         CommandParameter="SD_INSULATION"
+                         ToolTip="رسم العزل الخارجي/الداخلي"/>
+        </RibbonGroup>
 
-            <!-- Duct Shop Drawing Group -->
-            <RibbonGroup Header="🟠 صاج التكييف">
-                <RibbonButton SmallImageSource="/Images/fire_network.png" 
-                              Label="رسم صاج" 
-                              Command="SD_DRAW_DUCT"/>
-                <RibbonButton SmallImageSource="/Images/fire_network.png" 
-                              Label="Fittings" 
-                              Command="SD_DUCT_FITTING"/>
-                <RibbonButton SmallImageSource="/Images/fire_network.png" 
-                              Label="عزل" 
-                              Command="SD_INSULATION"/>
-            </RibbonGroup>
+        <!-- Smart Edit -->
+        <RibbonGroup Header="✏️ التعديل الذكي">
+            <RibbonButton Label="استمرار / تعديل مقاس"
+                         CommandParameter="SD_CONTINUE_DUCT"
+                         ToolTip="استمرار المسار أو تغيير المقاس"/>
+            <RibbonButton Label="تفرع (Tap &amp; Branch)"
+                         CommandParameter="SD_TAP_BRANCH"
+                         ToolTip="إنشاء فرع من مسار موجود"/>
+            <RibbonButton Label="تغيير المنسوب"
+                         CommandParameter="SD_SWAP_ELEVATION"
+                         ToolTip="رفع/خفض الماسورة أو الصاج"/>
+        </RibbonGroup>
 
-            <!-- Smart Edit Group -->
-            <RibbonGroup Header="✏️ تعديل ذكي">
-                <RibbonButton SmallImageSource="/Images/fire_network.png" 
-                              Label="استمرار" 
-                              Command="SD_CONTINUE_DUCT"/>
-                <RibbonButton SmallImageSource="/Images/fire_network.png" 
-                              Label="فرع" 
-                              Command="SD_TAP_BRANCH"/>
-                <RibbonButton SmallImageSource="/Images/fire_network.png" 
-                              Label="تبديل ارتفاع" 
-                              Command="SD_SWAP_ELEVATION"/>
-            </RibbonGroup>
+        <!-- Hangers & Supports -->
+        <RibbonGroup Header="⚙️ الحمّالات والسبورتات">
+            <RibbonButton Label="توزيع الحمّالات"
+                         CommandParameter="SD_PLACE_HANGERS"
+                         ToolTip="توزيع تلقائي Trapeze/Clevis/Strap"/>
+            <RibbonButton Label="أنواع الحمّالات"
+                         CommandParameter="SD_HANGER_TYPES"
+                         ToolTip="عرض مكتبة الحمّالات القياسية"/>
+        </RibbonGroup>
 
-            <!-- Hangers Group -->
-            <RibbonGroup Header="🔗 الحمّالات">
-                <RibbonButton SmallImageSource="/Images/fire_network.png" 
-                              Label="توزيع حمّالات" 
-                              Command="SD_PLACE_HANGERS"/>
-            </RibbonGroup>
+        <!-- Coordination -->
+        <RibbonGroup Header="🔍 التنسيق وفحص التعارضات">
+            <RibbonButton Label="فحص التعارضات 3D"
+                         CommandParameter="SD_CLASH_CHECK"
+                         ToolTip="فحص تعارضات Pipe/Duct/Structure"/>
+            <RibbonButton Label="حل التعارض"
+                         CommandParameter="SD_CLASH_FIX"
+                         ToolTip="حل سريع: رفع/خفض/Offset"/>
+        </RibbonGroup>
 
-            <!-- Clash Checker Group -->
-            <RibbonGroup Header="⚠️ فحص التعارضات">
-                <RibbonButton SmallImageSource="/Images/fire_network.png" 
-                              Label="فحص التعارضات" 
-                              Command="SD_CLASH_CHECK"/>
-                <RibbonButton SmallImageSource="/Images/fire_network.png" 
-                              Label="حل التعارض" 
-                              Command="SD_CLASH_FIX"/>
-            </RibbonGroup>
+        <!-- Tagging -->
+        <RibbonGroup Header="🏷️ التاجات والمناسيب">
+            <RibbonButton Label="تاج ذكي"
+                         CommandParameter="SD_TAG_PIPE"
+                         ToolTip="مقاس + منسوب + ميل + مسافة من الجدار"/>
+        </RibbonGroup>
 
-            <!-- Tagging Group -->
-            <RibbonGroup Header="🏷️ التاجات">
-                <RibbonButton SmallImageSource="/Images/fire_network.png" 
-                              Label="تاجات المواسير" 
-                              Command="SD_TAG_PIPE"/>
-            </RibbonGroup>
+        <!-- Equipment Details -->
+        <RibbonGroup Header="🏭 تفاصيل المعدات">
+            <RibbonButton Label="غرفة مضخات"
+                         CommandParameter="SD_PUMP_ROOM"
+                         ToolTip="رسم غرفة مضخات تفاعلية"/>
+        </RibbonGroup>
 
-            <!-- Equipment Group -->
-            <RibbonGroup Header="⚙️ المعدات">
-                <RibbonButton SmallImageSource="/Images/fire_network.png" 
-                              Label="غرفة المضخات" 
-                              Command="SD_PUMP_ROOM"/>
-            </RibbonGroup>
-
-            <!-- BOQ Group -->
-            <RibbonGroup Header="📊 الحصر">
-                <RibbonButton SmallImageSource="/Images/fire_network.png" 
-                              Label="تصدير BOQ" 
-                              Command="SD_BOQ_EXPORT"/>
-                <RibbonButton SmallImageSource="/Images/fire_network.png" 
-                              Label="Legend تلقائي" 
-                              Command="SD_LEGEND_AUTO"/>
-            </RibbonGroup>
-        </RibbonTab>
-    </Ribbon>
-</ResourceDictionary>
+        <!-- BOQ & Legend -->
+        <RibbonGroup Header="📊 الحصر والLegend">
+            <RibbonButton Label="حصر BOQ"
+                         CommandParameter="SD_BOQ_EXPORT"
+                         ToolTip="تصدير CSV: مواسير + صاج + فيتنجات"/>
+            <RibbonButton Label="Legend تلقائي"
+                         CommandParameter="SD_LEGEND_AUTO"
+                         ToolTip="Legend من العناصر المستخدمة فعلياً"/>
+        </RibbonGroup>
+    </RibbonTab>
+</Ribbon>
