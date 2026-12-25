@@ -1,39 +1,36 @@
-﻿// =============================================================================
+// =============================================================================
 //  RoomReviewDialog.cs — نافذة مراجعة وتعديل الغرف والأبواب المستخرجة
-//  DataGrid تفاعلي مع إمكانية تعديل الاسم والنوع وحذف/إضافة غرف
 // =============================================================================
 using System;
-using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Data;
 using System.Windows.Media;
 using System.Windows.Threading;
-using Autodesk.AutoCAD.ApplicationServices;
+using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.EditorInput;
 using AcadApp = Autodesk.AutoCAD.ApplicationServices.Application;
 
 namespace HvacDuctPlugin
 {
-    /// <summary>
-    /// نافذة مراجعة الغرف — DataGrid تفاعلي
-    /// </summary>
     public class RoomReviewDialog : Window
     {
         private readonly RoomExtractionResult _extractionResult;
         private readonly ObservableCollection<RoomReviewItem> _rooms;
-        private readonly DataGrid _dgRooms;
-        private readonly TextBlock _lblStats;
-        private readonly ListBox _lstDoors;
+        private DataGrid _dgRooms;
+        private TextBlock _lblStats;
+        private ListBox _lstDoors;
         private readonly DispatcherTimer _highlightTimer;
 
-        public RoomExtractionResult FinalResult => _extractionResult;
+        public RoomExtractionResult FinalResult { get { return _extractionResult; } }
 
         public RoomReviewDialog(RoomExtractionResult extractionResult)
         {
-            _extractionResult = extractionResult ?? throw new ArgumentNullException(nameof(extractionResult));
+            if (extractionResult == null) throw new ArgumentNullException(nameof(extractionResult));
+            _extractionResult = extractionResult;
 
             Title = $"مراجعة الغرف المستخرجة — {extractionResult.ValidRoomCount} غرفة صالحة";
             Width = 950;
@@ -45,7 +42,6 @@ namespace HvacDuctPlugin
             Background = new SolidColorBrush(Color.FromRgb(24, 28, 38));
             Foreground = Brushes.White;
 
-            // تحويل الغرف إلى ObservableCollection
             _rooms = new ObservableCollection<RoomReviewItem>(
                 _extractionResult.Rooms.Select(r => new RoomReviewItem
                 {
@@ -66,7 +62,6 @@ namespace HvacDuctPlugin
 
             BuildUI();
 
-            // Highlight timer — يحدث إحداثيات الغرفة المحددة في AutoCAD
             _highlightTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
             _highlightTimer.Tick += (s, e) => HighlightSelectedRoomInDwg();
         }
@@ -74,12 +69,19 @@ namespace HvacDuctPlugin
         private void BuildUI()
         {
             var root = new Grid { Margin = new Thickness(0) };
-            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Header
-            root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // Grid
-            root.RowDefinitions.Add(new RowDefinition { Height = new RowDefinition().Height.Value > 200 ? new GridLength(150) : GridLength.Auto }); // Doors
-            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Buttons
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-            // ===== Header =====
+            _lblStats = new TextBlock
+            {
+                FontSize = 12,
+                Foreground = new SolidColorBrush(Color.FromRgb(170, 185, 200)),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(12, 0, 0, 0)
+            };
+
             var header = new Border
             {
                 Background = new SolidColorBrush(Color.FromRgb(18, 22, 30)),
@@ -95,20 +97,12 @@ namespace HvacDuctPlugin
                             FontSize = 14, FontWeight = FontWeights.Bold,
                             Foreground = new SolidColorBrush(Color.FromRgb(115, 220, 255))
                         },
-                        new TextBlock
-                        {
-                            Text = $"   المساحة الإجمالية: {_extractionResult.TotalAreaSqm:0.0} m²",
-                            FontSize = 12,
-                            Foreground = new SolidColorBrush(Color.FromRgb(170, 185, 200)),
-                            VerticalAlignment = VerticalAlignment.Center,
-                            Margin = new Thickness(12, 0, 0, 0)
-                        }
+                        _lblStats
                     }
                 }
             };
             Grid.SetRow(header, 0);
 
-            // ===== Rooms DataGrid =====
             _dgRooms = new DataGrid
             {
                 AutoGenerateColumns = false,
@@ -129,17 +123,8 @@ namespace HvacDuctPlugin
                 ItemsSource = _rooms
             };
 
-            // أعمدة DataGrid
-            _dgRooms.Columns.Add(new DataGridTextColumn
-            {
-                Header = "الرقم", Binding = new Binding("RoomId"), Width = 60, IsReadOnly = true,
-                HeaderStyle = CreateColumnHeaderStyle()
-            });
-            _dgRooms.Columns.Add(new DataGridTextColumn
-            {
-                Header = "اسم الغرفة", Binding = new Binding("RoomName"), Width = 120,
-                HeaderStyle = CreateColumnHeaderStyle()
-            });
+            _dgRooms.Columns.Add(new DataGridTextColumn { Header = "الرقم", Binding = new Binding("RoomId"), Width = 60, IsReadOnly = true, HeaderStyle = CreateColumnHeaderStyle() });
+            _dgRooms.Columns.Add(new DataGridTextColumn { Header = "اسم الغرفة", Binding = new Binding("RoomName"), Width = 120, HeaderStyle = CreateColumnHeaderStyle() });
             _dgRooms.Columns.Add(new DataGridComboBoxColumn
             {
                 Header = "النوع", Width = 130,
@@ -147,54 +132,35 @@ namespace HvacDuctPlugin
                 ItemsSource = new[] { "Office", "Meeting", "Corridor", "WC", "Server", "MEP", "Stairwell", "Elevator", "Lobby", "Storage", "Parking", "Other" },
                 HeaderStyle = CreateColumnHeaderStyle()
             });
-            _dgRooms.Columns.Add(new DataGridTextColumn
-            {
-                Header = "المساحة (m²)", Binding = new Binding("AreaSqm"), Width = 80, IsReadOnly = true,
-                HeaderStyle = CreateColumnHeaderStyle()
-            });
-            _dgRooms.Columns.Add(new DataGridTextColumn
-            {
-                Header = "الأبعاد (W×H)", Binding = new Binding("WidthDisplay"), Width = 90, IsReadOnly = true,
-                HeaderStyle = CreateColumnHeaderStyle()
-            });
-            _dgRooms.Columns.Add(new DataGridTextColumn
-            {
-                Header = "أبواب", Binding = new Binding("NumberOfDoors"), Width = 55, IsReadOnly = true,
-                HeaderStyle = CreateColumnHeaderStyle()
-            });
-            _dgRooms.Columns.Add(new DataGridTextColumn
-            {
-                Header = "أعمدة", Binding = new Binding("HasColumnsDisplay"), Width = 55, IsReadOnly = true,
-                HeaderStyle = CreateColumnHeaderStyle()
-            });
-            _dgRooms.Columns.Add(new DataGridTextColumn
-            {
-                Header = "الحالة", Binding = new Binding("IsValidDisplay"), Width = 80, IsReadOnly = true,
-                HeaderStyle = CreateColumnHeaderStyle()
-            });
+            _dgRooms.Columns.Add(new DataGridTextColumn { Header = "المساحة (m²)", Binding = new Binding("AreaSqm"), Width = 80, IsReadOnly = true, HeaderStyle = CreateColumnHeaderStyle() });
+            _dgRooms.Columns.Add(new DataGridTextColumn { Header = "الأبعاد (W×H)", Binding = new Binding("WidthDisplay"), Width = 90, IsReadOnly = true, HeaderStyle = CreateColumnHeaderStyle() });
+            _dgRooms.Columns.Add(new DataGridTextColumn { Header = "أبواب", Binding = new Binding("NumberOfDoors"), Width = 55, IsReadOnly = true, HeaderStyle = CreateColumnHeaderStyle() });
+            _dgRooms.Columns.Add(new DataGridTextColumn { Header = "أعمدة", Binding = new Binding("HasColumnsDisplay"), Width = 55, IsReadOnly = true, HeaderStyle = CreateColumnHeaderStyle() });
+            _dgRooms.Columns.Add(new DataGridTextColumn { Header = "الحالة", Binding = new Binding("IsValidDisplay"), Width = 80, IsReadOnly = true, HeaderStyle = CreateColumnHeaderStyle() });
 
-            // Selection changed — إظهار تفاصيل الغرفة المحددة
             _dgRooms.SelectionChanged += (s, e) =>
             {
                 if (_dgRooms.SelectedItem is RoomReviewItem item)
                     ShowRoomDetails(item.OriginalRoom);
             };
-
             _dgRooms.MouseDoubleClick += (s, e) =>
             {
                 if (_dgRooms.SelectedItem is RoomReviewItem item)
                     HighlightRoomInDrawing(item.OriginalRoom);
             };
 
-            var gridHost = new Border
-            {
-                Child = _dgRooms,
-                Margin = new Thickness(0),
-                SnapsToDevicePixels = true
-            };
+            var gridHost = new Border { Child = _dgRooms, Margin = new Thickness(0), SnapsToDevicePixels = true };
             Grid.SetRow(gridHost, 1);
 
-            // ===== Doors ListBox =====
+            _lstDoors = new ListBox
+            {
+                Height = 80,
+                Background = new SolidColorBrush(Color.FromRgb(28, 33, 42)),
+                Foreground = Brushes.White,
+                BorderThickness = new Thickness(0),
+                FontSize = 11
+            };
+
             var doorsPanel = new Border
             {
                 Background = new SolidColorBrush(Color.FromRgb(18, 22, 30)),
@@ -211,27 +177,18 @@ namespace HvacDuctPlugin
                             Foreground = new SolidColorBrush(Color.FromRgb(160, 175, 195)),
                             Margin = new Thickness(0, 0, 0, 4)
                         },
-                        (_lstDoors = new ListBox
-                        {
-                            Height = 80,
-                            Background = new SolidColorBrush(Color.FromRgb(28, 33, 42)),
-                            Foreground = Brushes.White,
-                            BorderThickness = new Thickness(0),
-                            FontSize = 11
-                        })
+                        _lstDoors
                     }
                 }
             };
             Grid.SetRow(doorsPanel, 2);
 
-            // ===== Buttons =====
             var btnRow = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
                 HorizontalAlignment = HorizontalAlignment.Right,
                 Margin = new Thickness(12, 8, 12, 12)
             };
-
             btnRow.Children.Add(CreateButton("✅ تأكيد والاستمرار", Color.FromRgb(35, 150, 95), () => { DialogResult = true; Close(); }));
             btnRow.Children.Add(CreateButton("✏️ تعديل", Color.FromRgb(30, 117, 184), () => EditSelectedRoom()));
             btnRow.Children.Add(CreateButton("🗑 حذف", Color.FromRgb(180, 60, 60), () => DeleteSelectedRoom()));
@@ -252,12 +209,17 @@ namespace HvacDuctPlugin
         private void ShowRoomDetails(ExtractedRoom room)
         {
             _lstDoors.Items.Clear();
+            if (room == null || room.Doors == null || !room.Doors.Any())
+            {
+                _lstDoors.Items.Add("  (لا توجد أبواب مكتشفة)");
+                return;
+            }
             foreach (var door in room.Doors)
             {
-                _lstDoors.Items.Add($"  🚪 {door.DoorTag} | {door.WidthMm:0}mm | {door.SwingDirection} | {door.IsFireRated ? "🔥 " + door.FireRating : ""}");
+                string tag = string.IsNullOrEmpty(door.DoorTag) ? "DR" : door.DoorTag;
+                string swing = string.IsNullOrEmpty(door.SwingDirection) ? "IN" : door.SwingDirection;
+                _lstDoors.Items.Add($"  🚪 {tag} | {door.Width:0}mm | {swing} | Angle {door.AngleDeg:0}°");
             }
-            if (!room.Doors.Any())
-                _lstDoors.Items.Add("  (لا توجد أبواب مكتشفة)");
         }
 
         private void HighlightRoomInDrawing(ExtractedRoom room)
@@ -265,9 +227,9 @@ namespace HvacDuctPlugin
             try
             {
                 Document doc = AcadApp.DocumentManager.MdiActiveDocument;
-                if (doc == null) return;
+                if (doc == null || room == null) return;
                 Editor ed = doc.Editor;
-                ed.WriteMessage($"\n[Room {room.RoomId}] Centro: ({room.Centroid.X:0}, {room.Centroid.Y:0}) | Area: {room.AreaSqm:0.00} m²");
+                ed.WriteMessage($"\n[Room {room.RoomId}] Center: ({room.Centroid.X:0}, {room.Centroid.Y:0}) | Area: {room.AreaSqm:0.00} m²");
             }
             catch { }
         }
@@ -277,16 +239,14 @@ namespace HvacDuctPlugin
             try
             {
                 if (_dgRooms.SelectedItem is RoomReviewItem item)
-                {
                     HighlightRoomInDrawing(item.OriginalRoom);
-                }
             }
             catch { }
         }
 
         private void EditSelectedRoom()
         {
-            if (_dgRooms.SelectedItem is RoomReviewItem item)
+            if (_dgRooms.SelectedItem is RoomReviewItem)
             {
                 _dgRooms.CurrentCell = new DataGridCellInfo(_dgRooms.SelectedItem, _dgRooms.Columns[1]);
                 _dgRooms.BeginEdit();
@@ -314,6 +274,7 @@ namespace HvacDuctPlugin
 
         private void UpdateStats()
         {
+            if (_lblStats == null) return;
             int valid = _rooms.Count(r => r.IsValid);
             int invalid = _rooms.Count(r => !r.IsValid);
             double totalArea = _rooms.Where(r => r.IsValid).Sum(r => r.AreaSqm);
@@ -353,9 +314,6 @@ namespace HvacDuctPlugin
         }
     }
 
-    // =========================================================================
-    //  ViewModel بسيط للغرفة في DataGrid
-    // =========================================================================
     public class RoomReviewItem
     {
         public string RoomId { get; set; }
@@ -372,8 +330,8 @@ namespace HvacDuctPlugin
         public double BoundingRadius { get; set; }
         public ExtractedRoom OriginalRoom { get; set; }
 
-        public string WidthDisplay => $"{(int)Width}×{(int)Height}";
-        public string HasColumnsDisplay => HasColumns ? "✅" : "—";
-        public string IsValidDisplay => IsValid ? "✅" : "⚠️";
+        public string WidthDisplay { get { return $"{(int)Width}×{(int)Height}"; } }
+        public string HasColumnsDisplay { get { return HasColumns ? "✅" : "—"; } }
+        public string IsValidDisplay { get { return IsValid ? "✅" : "⚠️"; } }
     }
 }
