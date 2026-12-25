@@ -49,7 +49,7 @@ namespace HvacDuctPlugin.DesignMode
             if (!GuardDesignMode("DES_HVAC_LOAD")) return;
             try
             {
-                var roomRes = ArchRoomExtractor.ExtractFromActiveDocument();
+                var roomRes = ArchRoomExtractor.ExtractRoomsFromCurrentDrawing();
                 if (roomRes.Rooms.Count > 0)
                 {
                     var loadRes = HVAC.HvacLoadCalculator.CalculateLoads(roomRes.Rooms);
@@ -89,7 +89,7 @@ namespace HvacDuctPlugin.DesignMode
             if (!GuardDesignMode("DES_OCCUPANT_LOAD")) return;
             try
             {
-                var roomRes = ArchRoomExtractor.ExtractFromActiveDocument();
+                var roomRes = ArchRoomExtractor.ExtractRoomsFromCurrentDrawing();
                 if (roomRes.Rooms.Count > 0)
                 {
                     var summary = LifeSafety.OccupantLoadCalculator.CalculateForAllRooms(roomRes.Rooms);
@@ -173,7 +173,7 @@ namespace HvacDuctPlugin.DesignMode
             if (!GuardDesignMode("DES_ROOM_REVIEW")) return;
             try
             {
-                var roomRes = ArchRoomExtractor.ExtractFromActiveDocument();
+                var roomRes = ArchRoomExtractor.ExtractRoomsFromCurrentDrawing();
                 if (roomRes.Rooms.Count > 0)
                 {
                     var dlg = new RoomReviewDialog(roomRes);

@@ -2588,7 +2588,7 @@ namespace HvacDuctPlugin
             root.Children.Add(BuildStepCard(
                 stepTitle: $"Step 1: Rooms & Room Doors (الغرف وأبوابها المفتوحة على الطرقة) — [{rooms.Count} Room(s) Picked]",
                 detailText: rooms.Count > 0
-                    ? $"Registered {rooms.Count} rooms with doors ({string.Join(", ", rooms.Take(5).Select(r => r.Name))}{(rooms.Count > 5 ? "..." : "")})."
+                    ? $"Registered {rooms.Count} rooms with doors ({string.Join(", ", rooms.Take(5).Select(rm => rm.Name))}{(rooms.Count > 5 ? "..." : "")})."
                     : "Pick each room polyline (e.g., 10, 20, or 30 rooms) and click its door location opening onto the corridor.",
                 btnText: rooms.Count > 0 ? "Add / Re-Pick\nRooms & Doors" : "Pick Rooms\n& Doors",
                 btnColor: rooms.Count > 0 ? WpfColor.FromRgb(45, 125, 95) : WpfColor.FromRgb(42, 122, 205),
@@ -2775,7 +2775,7 @@ namespace HvacDuctPlugin
 
         private void RefreshPreview()
         {
-            if (_stairs.Count == 0 || !_stairs.All(s => s.HasDoor))
+            if (_stairs.Count == 0 || !_stairs.All(st => st.HasDoor))
             {
                 _lblLivePreview.Text =
                     "Complete Steps 1, 2 & 3 above (Rooms + Doors, Corridors, Stairs + Doors) to compute:\n" +
