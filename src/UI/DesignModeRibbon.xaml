@@ -1,0 +1,67 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <!-- Design Mode Ribbon -->
+    <Ribbon x:Key="DesignModeRibbon" Title="📐 وضع التصميم الاستشاري">
+        <RibbonTab Header="التصميم الاستشاري">
+            <!-- Fire Fighting Group -->
+            <RibbonGroup Header="🔥 مكافحة الحريق">
+                <RibbonButton SmallImageSource="/Images/fire_network.png" 
+                              Label="شبكة الحريق" 
+                              Command="DES_FIRE_NETWORK"/>
+                <RibbonButton SmallImageSource="/Images/fire_network.png" 
+                              Label="توزيع الرشاشات" 
+                              Command="DES_SPRINKLER_LAYOUT"/>
+                <RibbonButton SmallImageSource="/Images/fire_network.png" 
+                              Label="حساب الهيدروليك" 
+                              Command="DES_HYDRAULIC_CALC"/>
+            </RibbonGroup>
+
+            <!-- HVAC Group -->
+            <RibbonGroup Header="❄️ التكييف">
+                <RibbonButton SmallImageSource="/Images/fire_network.png" 
+                              Label="حساب الأحمال" 
+                              Command="DES_HVAC_LOAD"/>
+                <RibbonButton SmallImageSource="/Images/fire_network.png" 
+                              Label="توزيع المخارج" 
+                              Command="DES_DIFFUSERS"/>
+                <RibbonButton SmallImageSource="/Images/fire_network.png" 
+                              Label="توجيه الصاج" 
+                              Command="DES_DUCT_ROUTING"/>
+            </RibbonGroup>
+
+            <!-- Life Safety Group -->
+            <RibbonGroup Header="🛡️ السلامة">
+                <RibbonButton SmallImageSource="/Images/fire_network.png" 
+                              Label="حمل الإشغال" 
+                              Command="DES_OCCUPANT_LOAD"/>
+                <RibbonButton SmallImageSource="/Images/fire_network.png" 
+                              Label="مسارات الهروب" 
+                              Command="DES_EGRESS_PATHS"/>
+                <RibbonButton SmallImageSource="/Images/fire_network.png" 
+                              Label="حواجز الحريق" 
+                              Command="DES_FIRE_WALLS"/>
+            </RibbonGroup>
+
+            <!-- Fire Alarm Group -->
+            <RibbonGroup Header="🚨 إنذار الحريق">
+                <RibbonButton SmallImageSource="/Images/fire_network.png" 
+                              Label="الكواشف" 
+                              Command="DES_DETECTORS"/>
+                <RibbonButton SmallImageSource="/Images/fire_network.png" 
+                              Label="عنونة اللوبات" 
+                              Command="DES_LOOP_ADDRESSING"/>
+            </RibbonGroup>
+
+            <!-- Code Check Group -->
+            <RibbonGroup Header="✓ فحص الكود">
+                <RibbonButton SmallImageSource="/Images/fire_network.png" 
+                              Label="فحص الأكواد" 
+                              Command="DES_CODE_CHECK"/>
+                <RibbonButton SmallImageSource="/Images/fire_network.png" 
+                              Label="قائمة التدقيق" 
+                              Command="DES_CHECKLIST"/>
+            </RibbonGroup>
+        </RibbonTab>
+    </Ribbon>
+</ResourceDictionary>

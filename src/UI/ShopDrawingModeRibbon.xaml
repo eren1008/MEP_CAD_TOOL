@@ -1,0 +1,91 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <!-- Shop Drawing Mode Ribbon -->
+    <Ribbon x:Key="ShopDrawingModeRibbon" Title="🔧 وضع الشوب دروينج التنفيذي">
+        <RibbonTab Header="الشوب دروينج">
+            <!-- Pipe Shop Drawing Group -->
+            <RibbonGroup Header="🔵 مواسير الحريق/مياه">
+                <RibbonButton SmallImageSource="/Images/fire_network.png" 
+                              Label="رسم مواسير" 
+                              Command="SD_DRAW_PIPE"/>
+                <RibbonButton SmallImageSource="/Images/fire_network.png" 
+                              Label="Offset/Jump" 
+                              Command="SD_PIPE_OFFSET"/>
+                <RibbonButton SmallImageSource="/Images/fire_network.png" 
+                              Label="Fittings" 
+                              Command="SD_FITTING_TEE"/>
+                <RibbonButton SmallImageSource="/Images/fire_network.png" 
+                              Label="Drops/Risers" 
+                              Command="SD_DROPS_RISERS"/>
+            </RibbonGroup>
+
+            <!-- Duct Shop Drawing Group -->
+            <RibbonGroup Header="🟠 صاج التكييف">
+                <RibbonButton SmallImageSource="/Images/fire_network.png" 
+                              Label="رسم صاج" 
+                              Command="SD_DRAW_DUCT"/>
+                <RibbonButton SmallImageSource="/Images/fire_network.png" 
+                              Label="Fittings" 
+                              Command="SD_DUCT_FITTING"/>
+                <RibbonButton SmallImageSource="/Images/fire_network.png" 
+                              Label="عزل" 
+                              Command="SD_INSULATION"/>
+            </RibbonGroup>
+
+            <!-- Smart Edit Group -->
+            <RibbonGroup Header="✏️ تعديل ذكي">
+                <RibbonButton SmallImageSource="/Images/fire_network.png" 
+                              Label="استمرار" 
+                              Command="SD_CONTINUE_DUCT"/>
+                <RibbonButton SmallImageSource="/Images/fire_network.png" 
+                              Label="فرع" 
+                              Command="SD_TAP_BRANCH"/>
+                <RibbonButton SmallImageSource="/Images/fire_network.png" 
+                              Label="تبديل ارتفاع" 
+                              Command="SD_SWAP_ELEVATION"/>
+            </RibbonGroup>
+
+            <!-- Hangers Group -->
+            <RibbonGroup Header="🔗 الحمّالات">
+                <RibbonButton SmallImageSource="/Images/fire_network.png" 
+                              Label="توزيع حمّالات" 
+                              Command="SD_PLACE_HANGERS"/>
+            </RibbonGroup>
+
+            <!-- Clash Checker Group -->
+            <RibbonGroup Header="⚠️ فحص التعارضات">
+                <RibbonButton SmallImageSource="/Images/fire_network.png" 
+                              Label="فحص التعارضات" 
+                              Command="SD_CLASH_CHECK"/>
+                <RibbonButton SmallImageSource="/Images/fire_network.png" 
+                              Label="حل التعارض" 
+                              Command="SD_CLASH_FIX"/>
+            </RibbonGroup>
+
+            <!-- Tagging Group -->
+            <RibbonGroup Header="🏷️ التاجات">
+                <RibbonButton SmallImageSource="/Images/fire_network.png" 
+                              Label="تاجات المواسير" 
+                              Command="SD_TAG_PIPE"/>
+            </RibbonGroup>
+
+            <!-- Equipment Group -->
+            <RibbonGroup Header="⚙️ المعدات">
+                <RibbonButton SmallImageSource="/Images/fire_network.png" 
+                              Label="غرفة المضخات" 
+                              Command="SD_PUMP_ROOM"/>
+            </RibbonGroup>
+
+            <!-- BOQ Group -->
+            <RibbonGroup Header="📊 الحصر">
+                <RibbonButton SmallImageSource="/Images/fire_network.png" 
+                              Label="تصدير BOQ" 
+                              Command="SD_BOQ_EXPORT"/>
+                <RibbonButton SmallImageSource="/Images/fire_network.png" 
+                              Label="Legend تلقائي" 
+                              Command="SD_LEGEND_AUTO"/>
+            </RibbonGroup>
+        </RibbonTab>
+    </Ribbon>
+</ResourceDictionary>

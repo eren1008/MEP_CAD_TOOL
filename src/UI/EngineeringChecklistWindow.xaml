@@ -1,0 +1,80 @@
+<Window x:Class="HvacDuctPlugin.UI.EngineeringChecklistWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="قائمة التدقيق الهندسي" Height="600" Width="800"
+        WindowStartupLocation="CenterScreen"
+        Background="#FF1E1E2E"
+        FontFamily="Segoe UI">
+    <Grid Margin="20">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <TextBlock Grid.Row="0" Text="📋 قائمة التدقيق الهندسي" FontSize="20" FontWeight="Bold"
+                   HorizontalAlignment="Center" Margin="0,0,0,20"/>
+
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+            <StackPanel>
+                <!-- Fire Fighting -->
+                <Border Background="#FF313244" CornerRadius="8" Margin="0,0,0,10" Padding="15">
+                    <StackPanel>
+                        <TextBlock Text="🔥 مكافحة الحريق (NFPA 13/14/20 & SBC 801)" 
+                                   FontSize="14" FontWeight="Bold" Margin="0,0,0,10"/>
+                        <CheckBox Content="مسافات الرشاشات ضمن الحدود المسموحة" Foreground="#FFCDD6F4"/>
+                        <CheckBox Content="شبكة هيدروليكية صحيحة (Riser → ZCV → Branch)" Foreground="#FFCDD6F4"/>
+                        <CheckBox Content="Cold Soldering Check" Foreground="#FFCDD6F4"/>
+                        <CheckBox Content="حماية غرف الكهرباء بغاز نظيف" Foreground="#FFCDD6F4"/>
+                        <CheckBox Content="حساب الضغط الهيدروليكي Hazen-Williams" Foreground="#FFCDD6F4"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- HVAC -->
+                <Border Background="#FF313244" CornerRadius="8" Margin="0,0,0,10" Padding="15">
+                    <StackPanel>
+                        <TextBlock Text="❄️ التكييف والتهوية (SBC 501 / ASHRAE / NFPA 90A)" 
+                                   FontSize="14" FontWeight="Bold" Margin="0,0,0,10"/>
+                        <CheckBox Content="حساب الأحمال الهوائية CFM" Foreground="#FFCDD6F4"/>
+                        <CheckBox Content="تدرج مقاسات الصاج Equal Friction" Foreground="#FFCDD6F4"/>
+                        <CheckBox Content="VCD على الفروع + FSD عند اختراق الجدران" Foreground="#FFCDD6F4"/>
+                        <CheckBox Content="عزل الصاج الخارجي/الداخلي" Foreground="#FFCDD6F4"/>
+                        <CheckBox Content="حساب ESP مع هامش الأمان" Foreground="#FFCDD6F4"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Life Safety -->
+                <Border Background="#FF313244" CornerRadius="8" Margin="0,0,0,10" Padding="15">
+                    <StackPanel>
+                        <TextBlock Text="🛡️ السلامة المعمارية (SBC 201 / NFPA 101)" 
+                                   FontSize="14" FontWeight="Bold" Margin="0,0,0,10"/>
+                        <CheckBox Content="حساب حمل الإشغال Occupant Load" Foreground="#FFCDD6F4"/>
+                        <CheckBox Content="عدد المخارج المطلوبة" Foreground="#FFCDD6F4"/>
+                        <CheckBox Content="عرض المسالك 5.0mm/P أبواب / 7.6mm/P سلالم" Foreground="#FFCDD6F4"/>
+                        <CheckBox Content="قاعدة فقدان أكبر مخرج 50%" Foreground="#FFCDD6F4"/>
+                        <CheckBox Content="مسارات الهروب Travel Distance" Foreground="#FFCDD6F4"/>
+                        <CheckBox Content="حواجز الحريق FD30/60/90" Foreground="#FFCDD6F4"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Fire Alarm -->
+                <Border Background="#FF313244" CornerRadius="8" Margin="0,0,0,10" Padding="15">
+                    <StackPanel>
+                        <TextBox Text="🚨 إنذار الحريق (NFPA 72 & SBC 801)" 
+                                   FontSize="14" FontWeight="Bold" Margin="0,0,0,10"/>
+                        <CheckBox Content="توزيع الكواشف SD/HD/MD" Foreground="#FFCDD6F4"/>
+                        <CheckBox Content="كواسر MCP عند المخارج" Foreground="#FFCDD6F4"/>
+                        <CheckBox Content="عوازل ISO كل 20 جهاز" Foreground="#FFCDD6F4"/>
+                        <CheckBox Content="عنونة اللوبات مع احتياطي 20%" Foreground="#FFCDD6F4"/>
+                        <CheckBox Content="ترتيب الكابل غرفة بغرفة" Foreground="#FFCDD6F4"/>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
+
+        <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,20,0,0">
+            <Button Content="تصدير CSV" Width="120" Margin="0,0,10,0" Click="ExportCsv_Click"/>
+            <Button Content="إغلاق" Width="120" Click="CloseButton_Click"/>
+        </StackPanel>
+    </Grid>
+</Window>
