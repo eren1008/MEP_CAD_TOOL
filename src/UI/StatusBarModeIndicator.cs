@@ -5,37 +5,50 @@ using System;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
-using System.Windows.Threading;
 using Autodesk.AutoCAD.ApplicationServices;
-using Autodesk.AutoCAD.Runtime;
 using AcadApp = Autodesk.AutoCAD.ApplicationServices.Application;
 
 namespace HvacDuctPlugin.UI
 {
+    /// <summary>
+    /// مؤشر وضع العمل في شريط الحالة
+    /// </summary>
     public class StatusBarModeIndicator
-n    {
-        private static TextBlock _modeTextBlock;
-        private static Border _modeBorder;
+    {
+        private static string _currentModeText = "📐 وضع التصميم الاستشاري";
 
         public static void SetDesignMode()
         {
-            UpdateDisplay("📐 وضع التصميم", Brushes.CornflowerBlue);
+            _currentModeText = "📐 وضع التصميم الاستشاري";
+            UpdateAutoCADStatusBar();
+            AcadApp.DocumentManager.MdiActiveDocument?.Editor?.WriteMessage("\n[MEP] 📐 وضع التصميم الاستشاري");
         }
 
         public static void SetShopDrawingMode()
         {
-            UpdateDisplay("🔧 وضع الشوب دروينج", Brushes.LightGreen);
+            _currentModeText = "🔧 وضع الشوب دروينج التنفيذي";
+            UpdateAutoCADStatusBar();
+            AcadApp.DocumentManager.MdiActiveDocument?.Editor?.WriteMessage("\n[MEP] 🔧 وضع الشوب دروينج التنفيذي");
         }
 
         public static void UpdateDisplay(string text = null, Brush brush = null)
         {
             try
             {
-                // تحديث شريط الحالة
-                string modeText = text ?? (WorkspaceModeManager.IsDesignMode() ? "📐 وضع التصميم" : "🔧 وضع الشوب دروينج");
-                
-                // يمكن إضافة عنصر إلى شريط الحالة هنا
-                // يتطلب تكامل مع AutoCAD Status Bar API
+                if (!string.IsNullOrEmpty(text))
+                {
+                    _currentModeText = text;
+                    UpdateAutoCADStatusBar();
+                }
+            }
+            catch { /* صامت */ }
+        }
+
+        private static void UpdateAutoCADStatusBar()
+        {
+            try
+            {
+                // Could integrate with AutoCAD StatusBar API here in future
             }
             catch { /* صامت */ }
         }
