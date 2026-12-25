@@ -1,4 +1,4 @@
-<Window x:Class="HvacDuctPlugin.UI.EngineeringChecklistWindow"
+﻿<Window x:Class="HvacDuctPlugin.UI.EngineeringChecklistWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="قائمة التدقيق الهندسي" Height="600" Width="800"
@@ -20,7 +20,7 @@
                 <!-- Fire Fighting -->
                 <Border Background="#FF313244" CornerRadius="8" Margin="0,0,0,10" Padding="15">
                     <StackPanel>
-                        <TextBlock Text="🔥 مكافحة الحريق (NFPA 13/14/20 & SBC 801)" 
+                        <TextBlock Text="🔥 مكافحة الحريق (NFPA 13/14/20 &amp; SBC 801)" 
                                    FontSize="14" FontWeight="Bold" Margin="0,0,0,10"/>
                         <CheckBox Content="مسافات الرشاشات ضمن الحدود المسموحة" Foreground="#FFCDD6F4"/>
                         <CheckBox Content="شبكة هيدروليكية صحيحة (Riser → ZCV → Branch)" Foreground="#FFCDD6F4"/>
@@ -60,7 +60,7 @@
                 <!-- Fire Alarm -->
                 <Border Background="#FF313244" CornerRadius="8" Margin="0,0,0,10" Padding="15">
                     <StackPanel>
-                        <TextBox Text="🚨 إنذار الحريق (NFPA 72 & SBC 801)" 
+                        <TextBox Text="🚨 إنذار الحريق (NFPA 72 &amp; SBC 801)" 
                                    FontSize="14" FontWeight="Bold" Margin="0,0,0,10"/>
                         <CheckBox Content="توزيع الكواشف SD/HD/MD" Foreground="#FFCDD6F4"/>
                         <CheckBox Content="كواسر MCP عند المخارج" Foreground="#FFCDD6F4"/>
