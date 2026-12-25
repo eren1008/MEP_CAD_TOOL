@@ -14,3 +14,46 @@ Installer/HvacDuctTool.bundle/Contents/2025_2026/*.dll
 Installer/HvacDuctTool.bundle/Contents/2027/*.dll
 .vs/
 *.user
+*.suo
+*.cache
+*.exe
+*.pdb
+
+# IDE
+.idea/
+*.swp
+*.sln.docstates
+
+# NuGet
+*.nupkg
+packages/
+project.lock.json
+project.assets.json
+
+# AutoCAD
+*.bak
+*.ac$
+*.sv$
+*.err
+*.log
+*.dwl
+*.dwl2
+
+# OS
+Thumbs.db
+.DS_Store
+
+# Credentials & License (additional)
+*.lic
+license.key
+*.licx
+
+# Test outputs
+TestResults/
+coverage.*
+
+# Packaging
+*.msi
+*.msp
+*.cab
+*.zip
