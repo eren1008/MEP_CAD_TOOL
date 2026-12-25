@@ -1,4 +1,4 @@
-// =============================================================================
+﻿// =============================================================================
 //  FireHydraulicNetwork.cs — محرك الشبكة الهيدروليكية للحريق
 //  يبني الشبكة: Riser → Pre-ZCV FHC DN65 → ZCV → Cross-Main → Sub-Main → Shared Branch → TDV
 //  مطابق NFPA 13 / 14 / 20 و SBC 801
@@ -271,7 +271,7 @@ namespace HvacDuctPlugin.DesignMode.FireFighting
             }
         }
 
-        private static void DrawPipeEdge(TxHelper tx, Database db, HydraulicEdge edge, string prefix)
+        private static void DrawPipeEdge(TxHelper.WriteScope tx, Database db, HydraulicEdge edge, string prefix)
         {
             if (edge.FromNode == null || edge.ToNode == null) return;
             var line = new Line { StartPoint = edge.FromNode.Location, EndPoint = edge.ToNode.Location, Layer = edge.DiameterMm >= 65 ? $"{prefix}-MAIN" : $"{prefix}-BRANCH" };
@@ -279,7 +279,7 @@ namespace HvacDuctPlugin.DesignMode.FireFighting
             edge.AcadObjectIds.Add(line.ObjectId);
         }
 
-        private static void DrawNode(TxHelper tx, Database db, HydraulicNode node, string prefix)
+        private static void DrawNode(TxHelper.WriteScope tx, Database db, HydraulicNode node, string prefix)
         {
             double size = 100;
             var circle = new Circle { Center = node.Location, Radius = node.NodeType == HydraulicNodeType.Sprinkler ? size / 2 : size, Layer = node.NodeType == HydraulicNodeType.Sprinkler ? $"{prefix}-SPRINKLER" : $"{prefix}-VALVE" };
@@ -287,14 +287,14 @@ namespace HvacDuctPlugin.DesignMode.FireFighting
             node.AcadObjectId = circle.ObjectId;
         }
 
-        private static void DrawLabel(TxHelper tx, Database db, HydraulicNode node, string prefix)
+        private static void DrawLabel(TxHelper.WriteScope tx, Database db, HydraulicNode node, string prefix)
         {
             if (string.IsNullOrEmpty(node.Label)) return;
             var text = new DBText { Position = new Point3d(node.Location.X + 150, node.Location.Y, node.Location.Z), Height = 80, TextString = $"{node.Label} Ø{node.DiameterMm:0}", Layer = $"{prefix}-TEXT" };
             tx.AddNew(text);
         }
 
-        private static void EnsureLayer(TxHelper tx, Database db, string layerName, short colorIndex)
+        private static void EnsureLayer(TxHelper.WriteScope tx, Database db, string layerName, short colorIndex)
         {
             var lt = (LayerTable)tx.Transaction.GetObject(db.LayerTableId, OpenMode.ForRead);
             if (lt.Has(layerName)) return;

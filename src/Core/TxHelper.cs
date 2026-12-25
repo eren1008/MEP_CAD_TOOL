@@ -1,4 +1,4 @@
-// =============================================================================
+﻿// =============================================================================
 //  TxHelper.cs — مساعد آمن للمعاملات (Transactions)
 // =============================================================================
 using System;
@@ -58,5 +58,47 @@ namespace HvacDuctPlugin
             }
             catch { /* صامت */ }
         }
-    }
+    
+        public sealed class WriteScope : System.IDisposable
+        {
+            public Transaction Transaction { get; }
+            public Database Database { get; }
+            private readonly BlockTableRecord _space;
+            private bool _committed;
+
+            public WriteScope(Document doc)
+            {
+                Database = doc.Database;
+                Transaction = Database.TransactionManager.StartTransaction();
+                _space = (BlockTableRecord)Transaction.GetObject(Database.CurrentSpaceId, OpenMode.ForWrite);
+            }
+
+            public ObjectId AddNew(Entity ent)
+            {
+                if (ent == null) return ObjectId.Null;
+                ObjectId id = _space.AppendEntity(ent);
+                Transaction.AddNewlyCreatedDBObject(ent, true);
+                return id;
+            }
+
+            public void Commit()
+            {
+                if (!_committed)
+                {
+                    Transaction.Commit();
+                    _committed = true;
+                }
+            }
+
+            public void Dispose()
+            {
+                if (Transaction != null) Transaction.Dispose();
+            }
+        }
+
+        public static WriteScope StartWrite(Document doc)
+        {
+            return new WriteScope(doc);
+        }
+}
 }

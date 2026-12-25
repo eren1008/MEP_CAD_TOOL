@@ -1,4 +1,4 @@
-// =============================================================================
+﻿// =============================================================================
 //  LicenseGuard.cs — حماية الرخصة
 // =============================================================================
 using System;
@@ -9,30 +9,9 @@ using AcadApp = Autodesk.AutoCAD.ApplicationServices.Application;
 
 namespace HvacDuctPlugin
 {
-    public static class LicenseGuard
+    public static partial class LicenseGuard
     {
-        public static bool EnsureAuthorized()
-        {
-            try
-            {
-                Document doc = AcadApp.DocumentManager?.MdiActiveDocument;
-                if (doc == null) return false;
 
-                // Check license status
-                var status = GetCurrentStatus();
-                if (!status.IsValid)
-                {
-                    doc.Editor.WriteMessage("\n[MEP FLOW] ❌ الرخصة غير مفعلة. الرجاء تفعيل الرخصة.");
-                    return false;
-                }
-
-                return true;
-            }
-            catch
-            {
-                return false;
-            }
-        }
 
         public static LicenseStatus GetCurrentStatus()
         {
@@ -44,10 +23,7 @@ namespace HvacDuctPlugin
             };
         }
 
-        public static bool IsSessionAuthorized()
-        {
-            return GetCurrentStatus().IsValid;
-        }
+
     }
 
     public class LicenseStatus

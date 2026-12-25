@@ -750,7 +750,7 @@ namespace HvacDuctPlugin
     /// <summary>
     /// البوابة المركزية للحماية: تتحقق تلقائياً قبل أي أمر أو تبويب
     /// </summary>
-    public static class LicenseGuard
+    public static partial class LicenseGuard
     {
         private static bool _isDialogCurrentlyOpen = false;
 

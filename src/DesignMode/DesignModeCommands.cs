@@ -1,4 +1,4 @@
-// =============================================================================
+﻿// =============================================================================
 //  DesignModeCommands.cs — أوامر وضع التصميم الاستشاري (DES_*)
 // =============================================================================
 using System;
@@ -8,7 +8,7 @@ using AcadApp = Autodesk.AutoCAD.ApplicationServices.Application;
 
 namespace HvacDuctPlugin.DesignMode
 {
-    public static class DesignModeCommands
+    public class DesignModeCommands
     {
         [CommandMethod("DES_FIRE_NETWORK", CommandFlags.Modal)]
         public void DES_FIRE_NETWORK()
