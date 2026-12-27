@@ -1,6 +1,5 @@
-﻿// =============================================================================
+// =============================================================================
 //  StatusBarModeIndicator.cs — مؤشر وضع العمل في شريط حالة أوتوكاد
-//  يستخدم Autodesk.AutoCAD.Windows.Pane الرسمي دون أي تعارض في WorkspaceMode
 // =============================================================================
 using System;
 using Autodesk.AutoCAD.Windows;
@@ -70,8 +69,6 @@ namespace HvacDuctPlugin.UI
                 WorkspaceModeManager.ToggleMode();
                 UpdateDisplay();
             }
-            catch { }
-        }
             catch { }
         }
 
