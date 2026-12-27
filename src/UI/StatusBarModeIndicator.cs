@@ -67,9 +67,11 @@ namespace HvacDuctPlugin.UI
         {
             try
             {
-                var doc = AcadApp.DocumentManager?.MdiActiveDocument;
-                doc?.SendStringToExecute("\x03\x03MEP_MODE_SWITCH ", true, false, true);
+                WorkspaceModeManager.ToggleMode();
+                UpdateDisplay();
             }
+            catch { }
+        }
             catch { }
         }
 

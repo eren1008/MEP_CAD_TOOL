@@ -159,6 +159,8 @@ namespace HvacDuctPlugin
         private Border _modeBanner;
         private TextBlock _lblModeBanner;
         private Border _autoDesignRoomsCard;
+        private Button _btnModeDesign;
+        private Button _btnModeShop;
 
         private static readonly (string Disc, string Code, string Name, double DefSize)[] BlockCatalog =
         {
@@ -294,33 +296,64 @@ namespace HvacDuctPlugin
             shellGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             shellGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
-            var bannerDock = new DockPanel();
-            var btnSwitchMode = new Button
+            var bannerStack = new StackPanel();
+            _lblModeBanner = new TextBlock
             {
-                Content = "تبديل / Switch",
-                Height = 24,
-                Padding = new Thickness(8, 0, 8, 0),
-                Background = new WpfSolidColorBrush(WpfColor.FromRgb(42, 50, 64)),
-                BorderBrush = new WpfSolidColorBrush(WpfColor.FromRgb(110, 130, 160)),
-                BorderThickness = new Thickness(1),
+                Text = "🏗️ DESIGN CONSULTANT MODE",
+                FontSize = 11.0,
+                FontWeight = FontWeights.Bold,
                 Foreground = WpfBrushes.White,
-                FontSize = 10.5,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 0, 0, 5)
+            };
+            bannerStack.Children.Add(_lblModeBanner);
+
+            var modeBtnGrid = new Grid();
+            modeBtnGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            modeBtnGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            _btnModeDesign = new Button
+            {
+                Content = "🏗️ التصميم الاستشاري",
+                Height = 26,
+                Margin = new Thickness(0, 0, 3, 0),
+                Foreground = WpfBrushes.White,
+                BorderThickness = new Thickness(1),
+                FontSize = 10.6,
                 FontWeight = FontWeights.Bold,
                 Cursor = System.Windows.Input.Cursors.Hand
             };
-            btnSwitchMode.Click += (s, e) => RunCadCmd("MEP_MODE_SWITCH");
-            DockPanel.SetDock(btnSwitchMode, Dock.Right);
-            bannerDock.Children.Add(btnSwitchMode);
-
-            _lblModeBanner = new TextBlock
+            _btnModeDesign.Click += (s, e) =>
             {
-                Text = "🏗️ DESIGN MODE",
-                FontSize = 11.2,
-                FontWeight = FontWeights.Bold,
-                Foreground = WpfBrushes.White,
-                VerticalAlignment = VerticalAlignment.Center
+                WorkspaceModeManager.UnlockMode();
+                WorkspaceModeManager.SwitchToDesignMode();
+                HvacDuctPlugin.UI.StatusBarModeIndicator.UpdateDisplay();
+                ApplyWorkspaceModeVisibility();
             };
-            bannerDock.Children.Add(_lblModeBanner);
+            Grid.SetColumn(_btnModeDesign, 0);
+            modeBtnGrid.Children.Add(_btnModeDesign);
+
+            _btnModeShop = new Button
+            {
+                Content = "🔧 الشوب دروينج",
+                Height = 26,
+                Margin = new Thickness(3, 0, 0, 0),
+                Foreground = WpfBrushes.White,
+                BorderThickness = new Thickness(1),
+                FontSize = 10.6,
+                FontWeight = FontWeights.Bold,
+                Cursor = System.Windows.Input.Cursors.Hand
+            };
+            _btnModeShop.Click += (s, e) =>
+            {
+                WorkspaceModeManager.UnlockMode();
+                WorkspaceModeManager.SwitchToShopDrawingMode();
+                HvacDuctPlugin.UI.StatusBarModeIndicator.UpdateDisplay();
+                ApplyWorkspaceModeVisibility();
+            };
+            Grid.SetColumn(_btnModeShop, 1);
+            modeBtnGrid.Children.Add(_btnModeShop);
+            bannerStack.Children.Add(modeBtnGrid);
 
             _modeBanner = new Border
             {
@@ -328,7 +361,7 @@ namespace HvacDuctPlugin
                 Padding = new Thickness(8, 5, 8, 5),
                 BorderBrush = new WpfSolidColorBrush(WpfColor.FromRgb(55, 70, 92)),
                 BorderThickness = new Thickness(0, 0, 0, 1),
-                Child = bannerDock
+                Child = bannerStack
             };
             Grid.SetRow(_modeBanner, 0);
             shellGrid.Children.Add(_modeBanner);
@@ -1354,6 +1387,16 @@ namespace HvacDuctPlugin
                     _modeBanner.Background = new WpfSolidColorBrush(isDesign
                         ? WpfColor.FromRgb(25, 92, 150)
                         : WpfColor.FromRgb(28, 122, 78));
+                }
+                if (_btnModeDesign != null)
+                {
+                    _btnModeDesign.Background = new WpfSolidColorBrush(isDesign ? WpfColor.FromRgb(30, 117, 184) : WpfColor.FromRgb(34, 41, 52));
+                    _btnModeDesign.BorderBrush = new WpfSolidColorBrush(isDesign ? WpfColor.FromRgb(137, 180, 250) : WpfColor.FromRgb(65, 76, 94));
+                }
+                if (_btnModeShop != null)
+                {
+                    _btnModeShop.Background = new WpfSolidColorBrush(!isDesign ? WpfColor.FromRgb(35, 150, 95) : WpfColor.FromRgb(34, 41, 52));
+                    _btnModeShop.BorderBrush = new WpfSolidColorBrush(!isDesign ? WpfColor.FromRgb(166, 227, 161) : WpfColor.FromRgb(65, 76, 94));
                 }
                 if (_autoDesignRoomsCard != null)
                 {

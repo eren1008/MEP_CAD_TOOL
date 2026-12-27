@@ -85,6 +85,10 @@ namespace HvacDuctPlugin
         private bool _startupAuthShown = false;
 
         private static PluginInit _instance;
+        private RibbonPanel _commonPanel;
+        private RibbonPanel _aboutPanel;
+        private readonly List<RibbonPanel> _designPanels = new List<RibbonPanel>();
+        private readonly List<RibbonPanel> _shopPanels = new List<RibbonPanel>();
 
         public void Initialize()
         {
@@ -184,69 +188,129 @@ namespace HvacDuctPlugin
             };
             ribbon.Tabs.Add(tab);
 
-            // 1. Common Workspace & Side Panel
-            var commonPanel = new RibbonPanelSource { Id = "PANEL_COMMON_FLOW", Title = "MEP FLOW & Mode" };
-            tab.Panels.Add(new RibbonPanel { Source = commonPanel });
-            commonPanel.Items.Add(CreateRibbonButton("MEP FLOW\nSide Panel", "MEP_FLOW_PANEL "));
-            commonPanel.Items.Add(CreateRibbonButton("Top Live\nBar", "MEPFLOW_TOP_BAR "));
-            commonPanel.Items.Add(CreateRibbonButton("Switch\nMode", "MEP_MODE_SWITCH "));
-            commonPanel.Items.Add(CreateRibbonButton("Mode\nStatus", "MEP_MODE_STATUS "));
+            _designPanels.Clear();
+            _shopPanels.Clear();
 
-            // 2. Design Consultant Panels (Hidden in Shop Drawing Mode!)
+            var commonPanelSrc = new RibbonPanelSource { Id = "PANEL_COMMON_FLOW", Title = "MEP FLOW & Mode" };
+            commonPanelSrc.Items.Add(CreateRibbonButton("MEP FLOW\nSide Panel", "MEP_FLOW_PANEL "));
+            commonPanelSrc.Items.Add(CreateRibbonButton("Top Live\nBar", "MEPFLOW_TOP_BAR "));
+            commonPanelSrc.Items.Add(CreateDirectRibbonButton("Switch\nMode", () => WorkspaceSwitcherCommands.OpenSwitcherDirect()));
+            commonPanelSrc.Items.Add(CreateDirectRibbonButton("Design\nMode", () =>
+            {
+                WorkspaceModeManager.UnlockMode();
+                WorkspaceModeManager.SwitchToDesignMode();
+                StatusBarModeIndicator.UpdateDisplay();
+            }));
+            commonPanelSrc.Items.Add(CreateDirectRibbonButton("Shop\nDrawing", () =>
+            {
+                WorkspaceModeManager.UnlockMode();
+                WorkspaceModeManager.SwitchToShopDrawingMode();
+                StatusBarModeIndicator.UpdateDisplay();
+            }));
+            _commonPanel = new RibbonPanel { Source = commonPanelSrc };
+
             var desArchPanel = new RibbonPanelSource { Id = "PANEL_DESIGN_ARCH", Title = "Design: Arch & Auto" };
-            tab.Panels.Add(new RibbonPanel { Source = desArchPanel });
             desArchPanel.Items.Add(CreateRibbonButton("AI Rebuild\n& Auto-Design", "AI_REBUILD_AND_AUTODESIGN "));
             desArchPanel.Items.Add(CreateRibbonButton("Read Arch\nPlan", "DES_READ_ARCH "));
             desArchPanel.Items.Add(CreateRibbonButton("Room\nReview", "DES_ROOM_REVIEW "));
+            _designPanels.Add(new RibbonPanel { Source = desArchPanel });
 
             var desMepPanel = new RibbonPanelSource { Id = "PANEL_DESIGN_MEP", Title = "Design: Fire & HVAC" };
-            tab.Panels.Add(new RibbonPanel { Source = desMepPanel });
             desMepPanel.Items.Add(CreateRibbonButton("Auto Fire\nNetwork", "DES_FIRE_NETWORK "));
             desMepPanel.Items.Add(CreateRibbonButton("Fire Pump\nCalc", "DES_HYDRAULIC_CALC "));
             desMepPanel.Items.Add(CreateRibbonButton("HVAC Load\nCFM", "DES_HVAC_LOAD "));
             desMepPanel.Items.Add(CreateRibbonButton("Auto Duct\nDesign", "DES_DUCT_ROUTING "));
+            _designPanels.Add(new RibbonPanel { Source = desMepPanel });
 
             var desSafetyPanel = new RibbonPanelSource { Id = "PANEL_DESIGN_SAFETY", Title = "Design: Safety & QA" };
-            tab.Panels.Add(new RibbonPanel { Source = desSafetyPanel });
             desSafetyPanel.Items.Add(CreateRibbonButton("Auto Life\nSafety", "DES_LS_FULL "));
             desSafetyPanel.Items.Add(CreateRibbonButton("Auto Fire\nAlarm", "DES_DETECTORS "));
             desSafetyPanel.Items.Add(CreateRibbonButton("SBC Code\nCheck", "DES_CODE_CHECK "));
             desSafetyPanel.Items.Add(CreateRibbonButton("QA\nChecklist", "DES_CHECKLIST "));
+            _designPanels.Add(new RibbonPanel { Source = desSafetyPanel });
 
-            // 3. Contractor Shop Drawing Panels (Visible ONLY in Shop Drawing Mode!)
             var sdPipePanel = new RibbonPanelSource { Id = "PANEL_SHOP_PIPE", Title = "Shop: Pipe Detailing" };
-            tab.Panels.Add(new RibbonPanel { Source = sdPipePanel });
             sdPipePanel.Items.Add(CreateRibbonButton("Draw Pipe\nTrue-OD", "SD_DRAW_PIPE "));
             sdPipePanel.Items.Add(CreateRibbonButton("Pipe\nOffset", "SD_PIPE_OFFSET "));
             sdPipePanel.Items.Add(CreateRibbonButton("Jump /\nRoll", "SD_JUMP_ROLL "));
             sdPipePanel.Items.Add(CreateRibbonButton("Drops &\nRisers", "SD_DROPS_RISERS "));
             sdPipePanel.Items.Add(CreateRibbonButton("Sprinkler\nArm-Over", "SD_SPRINKLER_ARM "));
             sdPipePanel.Items.Add(CreateRibbonButton("Pump Room\nDetail", "SD_PUMP_ROOM "));
+            _shopPanels.Add(new RibbonPanel { Source = sdPipePanel });
 
             var sdDuctPanel = new RibbonPanelSource { Id = "PANEL_SHOP_DUCT", Title = "Shop: Duct & Smart Edit" };
-            tab.Panels.Add(new RibbonPanel { Source = sdDuctPanel });
             sdDuctPanel.Items.Add(CreateRibbonButton("Draw Duct\nShop", "SD_DRAW_DUCT "));
             sdDuctPanel.Items.Add(CreateRibbonButton("Duct Fit\n& Damper", "SD_DUCT_FITTING "));
             sdDuctPanel.Items.Add(CreateRibbonButton("Duct\nInsulation", "SD_INSULATION "));
             sdDuctPanel.Items.Add(CreateRibbonButton("Continue\nDuct", "SD_CONTINUE_DUCT "));
             sdDuctPanel.Items.Add(CreateRibbonButton("Tap\nBranch", "SD_TAP_BRANCH "));
             sdDuctPanel.Items.Add(CreateRibbonButton("Swap\nElevation", "SD_SWAP_ELEVATION "));
+            _shopPanels.Add(new RibbonPanel { Source = sdDuctPanel });
 
             var sdCoordPanel = new RibbonPanelSource { Id = "PANEL_SHOP_COORD", Title = "Shop: Coord & BOQ" };
-            tab.Panels.Add(new RibbonPanel { Source = sdCoordPanel });
             sdCoordPanel.Items.Add(CreateRibbonButton("Place\nHangers", "SD_PLACE_HANGERS "));
             sdCoordPanel.Items.Add(CreateRibbonButton("Clash\nCheck", "SD_CLASH_CHECK "));
             sdCoordPanel.Items.Add(CreateRibbonButton("Clash\nFix Elev", "SD_CLASH_FIX "));
             sdCoordPanel.Items.Add(CreateRibbonButton("Smart\nTagging", "SD_TAG_PIPE "));
             sdCoordPanel.Items.Add(CreateRibbonButton("Contractor\nBOQ CSV", "SD_BOQ_EXPORT "));
             sdCoordPanel.Items.Add(CreateRibbonButton("Auto\nLegend", "SD_LEGEND_AUTO "));
+            _shopPanels.Add(new RibbonPanel { Source = sdCoordPanel });
 
-            // 4. Common Account & License
-            var aboutPanel = new RibbonPanelSource { Id = "PANEL_COMMON_ACCOUNT", Title = "About & License" };
-            tab.Panels.Add(new RibbonPanel { Source = aboutPanel });
-            aboutPanel.Items.Add(CreateRibbonButton("Account\n& License", "MEP_LICENSE_LOGIN "));
-            aboutPanel.Items.Add(CreateRibbonButton("تحديث\nUpdate", "MEP_CHECK_UPDATE "));
-            aboutPanel.Items.Add(CreateRibbonButton("Show\nCard", "ABOUT_MEP_DEV "));
+            var aboutPanelSrc = new RibbonPanelSource { Id = "PANEL_COMMON_ACCOUNT", Title = "About & License" };
+            aboutPanelSrc.Items.Add(CreateRibbonButton("Account\n& License", "MEP_LICENSE_LOGIN "));
+            aboutPanelSrc.Items.Add(CreateRibbonButton("تحديث\nUpdate", "MEP_CHECK_UPDATE "));
+            aboutPanelSrc.Items.Add(CreateRibbonButton("Show\nCard", "ABOUT_MEP_DEV "));
+            _aboutPanel = new RibbonPanel { Source = aboutPanelSrc };
+
+            ApplyPanelsToTab(tab);
+        }
+
+        public static void RefreshRibbonForWorkspaceMode()
+        {
+            try
+            {
+                if (_instance == null || ComponentManager.Ribbon == null) return;
+                var tab = ComponentManager.Ribbon.FindTab("HVAC_MEP_COMBINED_TAB");
+                if (tab != null) _instance.ApplyPanelsToTab(tab);
+            }
+            catch { }
+        }
+
+        private void ApplyPanelsToTab(RibbonTab tab)
+        {
+            if (tab == null || _commonPanel == null) return;
+            bool isDesign = WorkspaceModeManager.IsDesignMode();
+            tab.Title = isDesign ? "HVAC & MEP [DESIGN]" : "HVAC & MEP [SHOP DRAWING]";
+
+            tab.Panels.Clear();
+            tab.Panels.Add(_commonPanel);
+            foreach (var p in (isDesign ? _designPanels : _shopPanels))
+            {
+                p.IsVisible = true;
+                tab.Panels.Add(p);
+            }
+            if (_aboutPanel != null) tab.Panels.Add(_aboutPanel);
+        }
+
+        private RibbonButton CreateDirectRibbonButton(string text, Action onClick)
+        {
+            return new RibbonButton
+            {
+                Text = text,
+                ShowText = true,
+                Size = RibbonItemSize.Large,
+                Orientation = Orientation.Vertical,
+                CommandHandler = new DirectActionCommandHandler(onClick)
+            };
+        }
+
+        private class DirectActionCommandHandler : ICommand
+        {
+            private readonly Action _action;
+            public DirectActionCommandHandler(Action action) { _action = action; }
+            public bool CanExecute(object parameter) { return true; }
+            public event EventHandler CanExecuteChanged { add { } remove { } }
+            public void Execute(object parameter) { try { _action?.Invoke(); } catch { } }
         }
 
         private RibbonButton CreateRibbonButton(string text, string command)

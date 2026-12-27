@@ -1,11 +1,7 @@
-﻿// =============================================================================
-//  WorkspaceSwitcherWindow.xaml.cs — نافذة اختيار وضع العمل
-// =============================================================================
-using System;
+﻿using System;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Media;
-using Autodesk.AutoCAD.ApplicationServices;
 using AcadApp = Autodesk.AutoCAD.ApplicationServices.Application;
 
 namespace HvacDuctPlugin.UI
@@ -23,7 +19,6 @@ namespace HvacDuctPlugin.UI
         private void UpdateCurrentModeDisplay()
         {
             if (CurrentModeText == null) return;
-
             bool isDesign = WorkspaceModeManager.IsDesignMode();
             CurrentModeText.Text = isDesign
                 ? "🏗️ وضع التصميم الاستشاري (DESIGN CONSULTANT MODE)"
@@ -38,14 +33,12 @@ namespace HvacDuctPlugin.UI
             try
             {
                 SelectedMode = WorkspaceMode.DesignConsultant;
-                if (!WorkspaceModeManager.SwitchToDesignMode()) return;
-
+                WorkspaceModeManager.UnlockMode();
+                WorkspaceModeManager.SwitchToDesignMode();
                 UpdateCurrentModeDisplay();
                 StatusBarModeIndicator.UpdateDisplay();
                 AcadApp.DocumentManager?.MdiActiveDocument?.Editor?.WriteMessage(
                     "\n[MEP] ✅ تم تفعيل وضع التصميم الاستشاري (DESIGN CONSULTANT MODE).");
-
-                DialogResult = true;
                 Close();
             }
             catch (Exception ex)
@@ -59,14 +52,12 @@ namespace HvacDuctPlugin.UI
             try
             {
                 SelectedMode = WorkspaceMode.ContractorShopDrawing;
-                if (!WorkspaceModeManager.SwitchToShopDrawingMode()) return;
-
+                WorkspaceModeManager.UnlockMode();
+                WorkspaceModeManager.SwitchToShopDrawingMode();
                 UpdateCurrentModeDisplay();
                 StatusBarModeIndicator.UpdateDisplay();
                 AcadApp.DocumentManager?.MdiActiveDocument?.Editor?.WriteMessage(
-                    "\n[MEP] ✅ تم تفعيل وضع الشوب دروينج التنفيذي (CONTRACTOR SHOP DRAWING MODE) — تم إخفاء وحظر جميع أوامر التوليد الأوتوماتيكي.");
-
-                DialogResult = true;
+                    "\n[MEP] ✅ تم تفعيل وضع الشوب دروينج التنفيذي (CONTRACTOR SHOP DRAWING MODE) — تم إخفاء وحظر أوامر الأوتوماتيك.");
                 Close();
             }
             catch (Exception ex)

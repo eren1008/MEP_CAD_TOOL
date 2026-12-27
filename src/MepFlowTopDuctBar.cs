@@ -243,8 +243,10 @@ namespace HvacDuctPlugin
             {
                 try
                 {
-                    Document doc = AcadApp.DocumentManager?.MdiActiveDocument;
-                    doc?.SendStringToExecute("\x03\x03MEP_MODE_SWITCH ", true, false, true);
+                    WorkspaceModeManager.ToggleMode();
+                    HvacDuctPlugin.UI.StatusBarModeIndicator.UpdateDisplay();
+                    UpdateWorkspaceModeBadge();
+                    NativeAcadBarWin32.ReturnFocusToAutoCad();
                 }
                 catch { }
             };

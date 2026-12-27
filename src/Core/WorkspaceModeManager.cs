@@ -167,6 +167,12 @@ namespace HvacDuctPlugin
 
         public static event Action<WorkspaceMode> ModeChanged;
 
+        public static bool ToggleMode()
+        {
+            UnlockMode();
+            return IsDesignMode() ? SwitchToShopDrawingMode() : SwitchToDesignMode();
+        }
+
         public static bool SetMode(WorkspaceMode mode)
         {
             return mode == WorkspaceMode.DesignConsultant
@@ -251,16 +257,8 @@ namespace HvacDuctPlugin
                             ? "HVAC & MEP [DESIGN]"
                             : "HVAC & MEP [SHOP DRAWING]";
 
-                        foreach (RibbonPanel panel in tab.Panels)
-                        {
-                            string pid = panel?.Source?.Id ?? "";
-                            if (pid.StartsWith("PANEL_DESIGN_", StringComparison.OrdinalIgnoreCase))
-                                panel.IsVisible = isDesign;
-                            else if (pid.StartsWith("PANEL_SHOP_", StringComparison.OrdinalIgnoreCase))
-                                panel.IsVisible = !isDesign;
-                            else
-                                panel.IsVisible = true;
-                        }
+                        PluginInit.RefreshRibbonForWorkspaceMode();
+                        ribbon.UpdateLayout();
                     }
                 }
             }

@@ -1,9 +1,4 @@
-﻿// =============================================================================
-//  WorkspaceSwitcherCommands.cs — أوامر المحول الرئيسي لوضعي العمل
-// =============================================================================
-using System;
-using Autodesk.AutoCAD.ApplicationServices;
-using Autodesk.AutoCAD.EditorInput;
+﻿using System;
 using Autodesk.AutoCAD.Runtime;
 using AcadApp = Autodesk.AutoCAD.ApplicationServices.Application;
 using SysException = System.Exception;
@@ -12,12 +7,10 @@ namespace HvacDuctPlugin.UI
 {
     public class WorkspaceSwitcherCommands
     {
-        [CommandMethod("MEP_MODE_SWITCH", CommandFlags.Modal)]
-        public void SwitchWorkspaceMode()
+        public static void OpenSwitcherDirect()
         {
             try
             {
-                if (!LicenseGuard.EnsureAuthorized()) return;
                 var window = new WorkspaceSwitcherWindow();
                 AcadApp.ShowModalWindow(window);
                 StatusBarModeIndicator.UpdateDisplay();
@@ -29,18 +22,19 @@ namespace HvacDuctPlugin.UI
             }
         }
 
+        [CommandMethod("MEP_MODE_SWITCH", CommandFlags.Modal)]
+        public void SwitchWorkspaceMode() { OpenSwitcherDirect(); }
+
         [CommandMethod("MEP_MODE_DESIGN", CommandFlags.Modal)]
         public void QuickSwitchToDesign()
         {
             try
             {
-                if (!LicenseGuard.EnsureAuthorized()) return;
-                if (WorkspaceModeManager.SwitchToDesignMode())
-                {
-                    StatusBarModeIndicator.UpdateDisplay();
-                    AcadApp.DocumentManager?.MdiActiveDocument?.Editor?.WriteMessage(
-                        "\n[MEP] ✅ تم التبديل إلى وضع التصميم الاستشاري (DESIGN CONSULTANT MODE).");
-                }
+                WorkspaceModeManager.UnlockMode();
+                WorkspaceModeManager.SwitchToDesignMode();
+                StatusBarModeIndicator.UpdateDisplay();
+                AcadApp.DocumentManager?.MdiActiveDocument?.Editor?.WriteMessage(
+                    "\n[MEP] ✅ تم التبديل إلى وضع التصميم الاستشاري (DESIGN CONSULTANT MODE).");
             }
             catch { }
         }
@@ -50,13 +44,11 @@ namespace HvacDuctPlugin.UI
         {
             try
             {
-                if (!LicenseGuard.EnsureAuthorized()) return;
-                if (WorkspaceModeManager.SwitchToShopDrawingMode())
-                {
-                    StatusBarModeIndicator.UpdateDisplay();
-                    AcadApp.DocumentManager?.MdiActiveDocument?.Editor?.WriteMessage(
-                        "\n[MEP] ✅ تم التبديل إلى وضع الشوب دروينج التنفيذي (CONTRACTOR SHOP DRAWING MODE) — تم حظر أوامر الأوتوماتيك.");
-                }
+                WorkspaceModeManager.UnlockMode();
+                WorkspaceModeManager.SwitchToShopDrawingMode();
+                StatusBarModeIndicator.UpdateDisplay();
+                AcadApp.DocumentManager?.MdiActiveDocument?.Editor?.WriteMessage(
+                    "\n[MEP] ✅ تم التبديل إلى وضع الشوب دروينج التنفيذي (CONTRACTOR SHOP DRAWING MODE) — تم إخفاء وحظر أوامر الأوتوماتيك.");
             }
             catch { }
         }
@@ -66,14 +58,9 @@ namespace HvacDuctPlugin.UI
         {
             try
             {
-                string status;
-                if (WorkspaceModeManager.CurrentMode == WorkspaceMode.DesignConsultant)
-                    status = "🏗️ وضع التصميم الاستشاري (DESIGN CONSULTANT MODE)";
-                else if (WorkspaceModeManager.CurrentMode == WorkspaceMode.ContractorShopDrawing)
-                    status = "🔧 وضع الشوب دروينج التنفيذي (CONTRACTOR SHOP DRAWING MODE)";
-                else
-                    status = "⚪ وضع العمل غير مفعّل";
-
+                string status = WorkspaceModeManager.IsDesignMode()
+                    ? "🏗️ وضع التصميم الاستشاري (DESIGN CONSULTANT MODE)"
+                    : "🔧 وضع الشوب دروينج التنفيذي (CONTRACTOR SHOP DRAWING MODE)";
                 AcadApp.DocumentManager?.MdiActiveDocument?.Editor?.WriteMessage($"\n[MEP] {status}");
             }
             catch { }
@@ -90,28 +77,19 @@ namespace HvacDuctPlugin.UI
                     WorkspaceModeManager.GuardBlockedCommand("DES_CHECKLIST");
                     return;
                 }
-
                 var checklist = new EngineeringChecklistWindow();
                 AcadApp.ShowModalWindow(checklist);
             }
             catch (SysException ex)
             {
-                AcadApp.DocumentManager?.MdiActiveDocument?.Editor?.WriteMessage(
-                    $"\n[DES_CHECKLIST] خطأ: {ex.Message}");
+                AcadApp.DocumentManager?.MdiActiveDocument?.Editor?.WriteMessage($"\n[DES_CHECKLIST] خطأ: {ex.Message}");
             }
         }
 
         [CommandMethod("MEPFLOW_SWITCH_MODE", CommandFlags.Modal)]
-        public void SwitchWorkspaceModeAlias()
-        {
-            SwitchWorkspaceMode();
-        }
+        public void SwitchWorkspaceModeAlias() { OpenSwitcherDirect(); }
 
         [CommandMethod("MEPFLOW_STATUS")]
-        public void ShowModeStatusAlias()
-        {
-            ShowModeStatus();
-        }
-
+        public void ShowModeStatusAlias() { ShowModeStatus(); }
     }
 }
