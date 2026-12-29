@@ -113,24 +113,6 @@ namespace HvacDuctPlugin.ShopDrawingMode.DuctShop
                             };
                             try { mt.BackgroundFill = true; mt.UseBackgroundColor = true; mt.BackgroundScaleFactor = 1.15; } catch { }
                             tx.AddNew(mt);
-
-                            double estSpan = tagTxt.Length * textH * 0.68;
-                            bool revSdFlow = sysPfx == "EX" || sysPfx == "RA" || sysPfx == "SE";
-                            foreach (Entity arr in DuctGeometryBuilder.BuildFlowArrows(
-                                lastPt, nextPt, opts.WidthMm, estSpan, revSdFlow, $"{layer}-TAG", 0, 1.0))
-                            {
-                                tx.AddNew(arr);
-                            }
-                        }
-                        else
-                        {
-                            string sysPfx = GetSystemPrefix(opts.DuctSystem);
-                            bool revSdFlow = sysPfx == "EX" || sysPfx == "RA" || sysPfx == "SE";
-                            foreach (Entity arr in DuctGeometryBuilder.BuildFlowArrows(
-                                lastPt, nextPt, opts.WidthMm, 0.0, revSdFlow, $"{layer}-TAG", 0, 1.0))
-                            {
-                                tx.AddNew(arr);
-                            }
                         }
 
                         lastPt = nextPt;

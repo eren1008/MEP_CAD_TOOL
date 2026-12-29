@@ -3582,15 +3582,6 @@ namespace HvacDuctPlugin
                     tag.ColorIndex = colorIdx;
                     tag.Contents = insideTxt;
                     space.AppendEntity(tag); tr.AddNewlyCreatedDBObject(tag, true);
-
-                    double estTxtSpan = insideTxt.Length * fitH * 0.68;
-                    string upPfx = (cleanPfx ?? "").ToUpperInvariant();
-                    bool revArchFlow = upPfx.StartsWith("EX") || upPfx.StartsWith("EA") || upPfx.StartsWith("RA") || upPfx.StartsWith("SE");
-                    foreach (Entity arr in DuctGeometryBuilder.BuildFlowArrows(
-                        geom.StraightStartPt, geom.StraightEndPt, wMm, estTxtSpan, revArchFlow, DuctGeometryBuilder.TagLayer, colorIdx, 1.0))
-                    {
-                        space.AppendEntity(arr); tr.AddNewlyCreatedDBObject(arr, true);
-                    }
                 }
 
                 if (autoFsd && fireRatedPolys != null && fireRatedPolys.Count > 0)

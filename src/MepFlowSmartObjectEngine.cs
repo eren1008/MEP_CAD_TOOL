@@ -242,18 +242,6 @@ namespace HvacDuctPlugin
                 }
                 catch { }
                 ents.Add(mt);
-
-                double textSpan = tagText.Length * textH * 0.68;
-                bool revFlow = sysPfx == "EX" || sysPfx == "EA" || sysPfx == "RA" || sysPfx == "SE";
-                ents.AddRange(DuctGeometryBuilder.BuildFlowArrows(
-                    Point3d.Origin, new Point3d(len, 0.0, 0.0), wDrw, textSpan, revFlow, DuctGeometryBuilder.TagLayer, col, sc));
-            }
-            else if (len >= 240.0 * sc)
-            {
-                string sysPfx = string.IsNullOrWhiteSpace(def.Prefix) ? "SA" : def.Prefix.Trim().ToUpperInvariant();
-                bool revFlow = sysPfx == "EX" || sysPfx == "EA" || sysPfx == "RA" || sysPfx == "SE";
-                ents.AddRange(DuctGeometryBuilder.BuildFlowArrows(
-                    Point3d.Origin, new Point3d(len, 0.0, 0.0), wDrw, 0.0, revFlow, DuctGeometryBuilder.TagLayer, col, sc));
             }
 
             return ents;
