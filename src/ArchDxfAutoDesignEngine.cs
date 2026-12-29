@@ -3572,14 +3572,24 @@ namespace HvacDuctPlugin
                     bool isHorz = Math.Abs(dir.X) >= Math.Abs(dir.Y);
                     double bw = isHorz ? 1650.0 : 420.0;
                     double bh = isHorz ? 380.0 : 1650.0;
-                    if (labelGuard.TryReserveWithOffsets(mid + perp * (wMm * 0.5 + 240.0), dir, perp, bw, bh, out Point3d tagLoc))
+                    MText tag = DuctGeometryBuilder.CreateDuctTag(geom.StraightStartPt, geom.StraightEndPt, wMm, hMm, bopMm);
+                    string cleanPfx = string.Equals(tagPrefix, "EA", StringComparison.OrdinalIgnoreCase) ? "EX" : tagPrefix;
+                    string insideTxt = $"{cleanPfx} {wMm:0}×{hMm:0}";
+                    double fitH = Math.Max(35.0, Math.Min(85.0, Math.Min(wMm * 0.42, (segLenMm * 0.80) / Math.Max(4.0, insideTxt.Length * 0.62))));
+                    tag.Location = mid;
+                    tag.Attachment = AttachmentPoint.MiddleCenter;
+                    tag.TextHeight = fitH;
+                    tag.ColorIndex = colorIdx;
+                    tag.Contents = insideTxt;
+                    space.AppendEntity(tag); tr.AddNewlyCreatedDBObject(tag, true);
+
+                    double estTxtSpan = insideTxt.Length * fitH * 0.68;
+                    string upPfx = (cleanPfx ?? "").ToUpperInvariant();
+                    bool revArchFlow = upPfx.StartsWith("EX") || upPfx.StartsWith("EA") || upPfx.StartsWith("RA") || upPfx.StartsWith("SE");
+                    foreach (Entity arr in DuctGeometryBuilder.BuildFlowArrows(
+                        geom.StraightStartPt, geom.StraightEndPt, wMm, estTxtSpan, revArchFlow, DuctGeometryBuilder.TagLayer, colorIdx, 1.0))
                     {
-                        MText tag = DuctGeometryBuilder.CreateDuctTag(geom.StraightStartPt, geom.StraightEndPt, wMm, hMm, bopMm);
-                        tag.Location = tagLoc;
-                        tag.TextHeight = 90.0;
-                        tag.ColorIndex = colorIdx;
-                        tag.Contents = $"{tagPrefix}: {wMm:0}x{hMm:0} | +{bopMm:0}\\P{cfm:0} CFM ({velMs:0.0}m/s)";
-                        space.AppendEntity(tag); tr.AddNewlyCreatedDBObject(tag, true);
+                        space.AppendEntity(arr); tr.AddNewlyCreatedDBObject(arr, true);
                     }
                 }
 
@@ -3732,7 +3742,7 @@ namespace HvacDuctPlugin
             Transaction tr, Database db, BlockTableRecord space,
             Point3d pt, Vector3d dir, DamperType dType, double ductW, double ductH, double bopMm)
         {
-            string blkName = $"HVAC_{dType}_{ductW:0}";
+            string blkName = $"HVAC_{dType}_PRO_{ductW:0}";
             ObjectId defId = DuctTerminalsCommands.GetOrCreateBlock(
                 tr, db, blkName, () => DamperGeometryBuilder.BuildLocalGeometry(dType, ductW, isPreview: false));
             var dRef = new BlockReference(pt, defId)

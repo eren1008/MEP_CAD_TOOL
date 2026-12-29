@@ -227,30 +227,113 @@ namespace HvacDuctPlugin
 
         public static MText CreateDuctTag(Point3d startPt, Point3d endPt, double width, double height, double bop)
         {
-            Vector3d dir = (endPt - startPt).GetNormal();
-            Vector3d perp = Perp2D(dir);
-            Point3d midPt = startPt + ((endPt - startPt) * 0.5);
+            Vector3d vec = endPt - startPt;
+            double segLen = vec.Length;
+            Vector3d dir = segLen > 1e-6 ? vec.GetNormal() : Vector3d.XAxis;
+            Point3d midPt = startPt + (vec * 0.5);
 
-            double angle = Math.Atan2(dir.Y, dir.X);
-            double textAngle = angle;
-
+            double textAngle = Math.Atan2(dir.Y, dir.X);
             if (textAngle > Math.PI / 2.0 || textAngle <= -Math.PI / 2.0)
-            {
                 textAngle += Math.PI;
-                perp = -perp;
+
+            string pfx = "SA";
+            try
+            {
+                var sys = MepFlowSettings.Current?.GetActiveDuctSystem();
+                if (sys != null && !string.IsNullOrWhiteSpace(sys.Prefix))
+                    pfx = sys.Prefix.Trim().ToUpperInvariant();
+                if (pfx == "EA") pfx = "EX";
             }
+            catch { }
 
-            Point3d tagPos = midPt + (perp * (width / 2.0 + 150.0));
+            string txt = $"{pfx} {width:0}×{height:0}";
+            double maxHByWidth = Math.Max(35.0, width * 0.42);
+            double maxHByLen = segLen > 100.0 ? (segLen * 0.80) / Math.Max(4.0, txt.Length * 0.62) : maxHByWidth;
+            double textH = Math.Max(35.0, Math.Min(95.0, Math.Min(maxHByWidth, maxHByLen)));
 
-            return new MText
+            var mt = new MText
             {
                 Layer = TagLayer,
-                Location = tagPos,
+                Location = midPt,
                 Rotation = textAngle,
-                TextHeight = 120.0,
-                Attachment = AttachmentPoint.BottomCenter,
-                Contents = $"{width:0}x{height:0}\\PBOP +{bop:0}"
+                TextHeight = textH,
+                Attachment = AttachmentPoint.MiddleCenter,
+                Contents = txt
             };
+            try
+            {
+                mt.BackgroundFill = true;
+                mt.UseBackgroundColor = true;
+                mt.BackgroundScaleFactor = 1.15;
+            }
+            catch { }
+            return mt;
+        }
+
+        public static List<Entity> BuildFlowArrows(
+            Point3d startPt,
+            Point3d endPt,
+            double width,
+            double textSpanAlongAxis,
+            bool reverseFlow,
+            string layer,
+            short colorIndex,
+            double scale = 1.0)
+        {
+            var arrows = new List<Entity>();
+            Vector3d vec = endPt - startPt;
+            double segLen = vec.Length;
+            if (segLen < 220.0 * scale || width < 60.0 * scale) return arrows;
+
+            Vector3d dir = vec.GetNormal();
+            Vector3d flowDir = reverseFlow ? -dir : dir;
+            double endPad = Math.Max(90.0 * scale, Math.Min(width * 0.25, 180.0 * scale));
+            double textHalf = textSpanAlongAxis > 1.0 ? (textSpanAlongAxis * 0.5 + Math.Max(80.0 * scale, width * 0.15)) : 0.0;
+
+            var stations = new List<double>();
+            double arrowLen;
+            if (textHalf > 1.0)
+            {
+                double sideClear = (segLen * 0.5 - textHalf) - endPad;
+                if (sideClear < 130.0 * scale) return arrows;
+
+                arrowLen = Math.Max(110.0 * scale, Math.Min(260.0 * scale, Math.Min(width * 0.65, sideClear * 0.68)));
+                stations.Add(segLen - endPad - sideClear * 0.5);
+                if (segLen >= 2400.0 * scale && sideClear >= 280.0 * scale)
+                    stations.Add(endPad + sideClear * 0.5);
+            }
+            else
+            {
+                double usable = segLen - 2.0 * endPad;
+                if (usable < 130.0 * scale) return arrows;
+                arrowLen = Math.Max(110.0 * scale, Math.Min(260.0 * scale, Math.Min(width * 0.65, usable * 0.68)));
+                stations.Add(segLen * 0.5);
+            }
+
+            double headLen = arrowLen * 0.44;
+            double headW = Math.Max(42.0 * scale, Math.Min(width * 0.36, headLen * 0.95));
+            double shaftW = Math.Max(6.0 * scale, Math.Min(16.0 * scale, headW * 0.22));
+            double halfLen = arrowLen * 0.5;
+            double z = startPt.Z;
+
+            foreach (double s in stations)
+            {
+                Point3d center = startPt + dir * s;
+                Point3d tail = center - flowDir * halfLen;
+                Point3d tip = center + flowDir * halfLen;
+                Point3d neck = tip - flowDir * headLen;
+
+                var pl = new Polyline(3);
+                pl.AddVertexAt(0, new Point2d(tail.X, tail.Y), 0.0, shaftW, shaftW);
+                pl.AddVertexAt(1, new Point2d(neck.X, neck.Y), 0.0, headW, 0.0);
+                pl.AddVertexAt(2, new Point2d(tip.X, tip.Y), 0.0, 0.0, 0.0);
+                pl.Elevation = z;
+                pl.Layer = string.IsNullOrWhiteSpace(layer) ? TagLayer : layer;
+                if (colorIndex > 0) pl.ColorIndex = colorIndex;
+                arrows.Add(pl);
+            }
+
+            return arrows;
         }
 
         private static Line CreateStyledLine(Point3d p1, Point3d p2, string layer, bool isPreview, short previewColor)
@@ -367,7 +450,8 @@ namespace HvacDuctPlugin
 
         [CommandMethod("DRAW_DUCT_CONT")]
         public void DrawContinuousDuct()
-        {
+        {
+
             if (!LicenseGuard.EnsureAuthorized()) return;
             Document doc = AcadApp.DocumentManager.MdiActiveDocument;
             Database db = doc.Database;
@@ -493,6 +577,17 @@ namespace HvacDuctPlugin
                     btr.AppendEntity(tag);
                     tr.AddNewlyCreatedDBObject(tag, true);
 
+                    double estTagW = (tag.Contents ?? "").Length * tag.TextHeight * 0.68;
+                    string dcPfx = "SA";
+                    try { dcPfx = (MepFlowSettings.Current?.GetActiveDuctSystem()?.Prefix ?? "SA").Trim().ToUpperInvariant(); } catch { }
+                    bool dcRev = dcPfx == "EX" || dcPfx == "EA" || dcPfx == "RA" || dcPfx == "SE";
+                    foreach (Entity arr in DuctGeometryBuilder.BuildFlowArrows(
+                        geom.StraightStartPt, geom.StraightEndPt, _width, estTagW, dcRev, DuctGeometryBuilder.TagLayer, 0, 1.0))
+                    {
+                        btr.AppendEntity(arr);
+                        tr.AddNewlyCreatedDBObject(arr, true);
+                    }
+
                     newSeg = new DuctSegmentData
                     {
                         ActualStartPt = geom.StraightStartPt,
@@ -534,7 +629,7 @@ namespace HvacDuctPlugin
                 if (angle > Math.PI / 2.0 || angle <= -Math.PI / 2.0)
                     perpDir = -perpDir;
 
-                oldTag.Location = midPt + (perpDir * (prev.Width / 2.0 + 150.0));
+                oldTag.Location = midPt;
             }
         }
 

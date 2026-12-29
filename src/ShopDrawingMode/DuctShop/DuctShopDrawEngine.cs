@@ -96,13 +96,41 @@ namespace HvacDuctPlugin.ShopDrawingMode.DuctShop
                         if (opts.ShowTag)
                         {
                             Point3d mid = new Point3d((lastPt.X + nextPt.X) / 2.0, (lastPt.Y + nextPt.Y) / 2.0, opts.ElevationMm);
-                            tx.AddNew(new DBText
+                            Vector3d segDir = (nextPt - lastPt).GetNormal();
+                            double textRot = Math.Atan2(segDir.Y, segDir.X);
+                            if (textRot > Math.PI / 2.0 || textRot <= -Math.PI / 2.0) textRot += Math.PI;
+                            string sysPfx = GetSystemPrefix(opts.DuctSystem);
+                            string tagTxt = $"{sysPfx} {opts.WidthMm:0}×{opts.HeightMm:0}";
+                            double textH = Math.Max(35.0, Math.Min(90.0, Math.Min(opts.WidthMm * 0.42, (lenMm * 0.80) / Math.Max(4.0, tagTxt.Length * 0.62))));
+                            var mt = new MText
                             {
-                                Position = new Point3d(mid.X, mid.Y + opts.WidthMm * 0.5 + 80.0, opts.ElevationMm),
-                                Height = 70.0,
-                                TextString = $"{opts.WidthMm:0}×{opts.HeightMm:0} | {opts.ElevRef} {opts.ElevationMm:0}",
+                                Location = mid,
+                                Rotation = textRot,
+                                TextHeight = textH,
+                                Attachment = AttachmentPoint.MiddleCenter,
+                                Contents = tagTxt,
                                 Layer = $"{layer}-TAG"
-                            });
+                            };
+                            try { mt.BackgroundFill = true; mt.UseBackgroundColor = true; mt.BackgroundScaleFactor = 1.15; } catch { }
+                            tx.AddNew(mt);
+
+                            double estSpan = tagTxt.Length * textH * 0.68;
+                            bool revSdFlow = sysPfx == "EX" || sysPfx == "RA" || sysPfx == "SE";
+                            foreach (Entity arr in DuctGeometryBuilder.BuildFlowArrows(
+                                lastPt, nextPt, opts.WidthMm, estSpan, revSdFlow, $"{layer}-TAG", 0, 1.0))
+                            {
+                                tx.AddNew(arr);
+                            }
+                        }
+                        else
+                        {
+                            string sysPfx = GetSystemPrefix(opts.DuctSystem);
+                            bool revSdFlow = sysPfx == "EX" || sysPfx == "RA" || sysPfx == "SE";
+                            foreach (Entity arr in DuctGeometryBuilder.BuildFlowArrows(
+                                lastPt, nextPt, opts.WidthMm, 0.0, revSdFlow, $"{layer}-TAG", 0, 1.0))
+                            {
+                                tx.AddNew(arr);
+                            }
                         }
 
                         lastPt = nextPt;
@@ -172,14 +200,30 @@ namespace HvacDuctPlugin.ShopDrawingMode.DuctShop
                 Point3d c = ppr.Value;
                 double halfW = pw.Value / 2.0;
                 double halfL = Math.Max(fit.LengthMm / 2.0, 75.0);
-                var box = new Polyline();
-                box.AddVertexAt(0, new Point2d(c.X - halfL, c.Y - halfW), 0, 0, 0);
-                box.AddVertexAt(1, new Point2d(c.X + halfL, c.Y - halfW), 0, 0, 0);
-                box.AddVertexAt(2, new Point2d(c.X + halfL, c.Y + halfW), 0, 0, 0);
-                box.AddVertexAt(3, new Point2d(c.X - halfL, c.Y + halfW), 0, 0, 0);
-                box.Closed = true;
-                box.Layer = "M-DUCT-SUPPLY-AIR-FITTING";
-                tx.AddNew(box);
+                if (pkr.StringResult == "VCD" || pkr.StringResult == "FD" || pkr.StringResult == "FSD")
+                {
+                    DamperType dt = pkr.StringResult == "FSD" ? DamperType.FSD : (pkr.StringResult == "FD" ? DamperType.FD : DamperType.VCD);
+                    var damperEnts = DamperGeometryBuilder.BuildLocalGeometry(dt, pw.Value, isPreview: false);
+                    var disp = Matrix3d.Displacement(c - Point3d.Origin);
+                    foreach (var ent in damperEnts)
+                    {
+                        ent.TransformBy(disp);
+                        ent.Layer = dt == DamperType.VCD ? "M-DUCT-SUPPLY-AIR-FITTING" : DamperGeometryBuilder.FireDamperLayer;
+                        ent.Color = Color.FromColorIndex(ColorMethod.ByAci, dt == DamperType.VCD ? (short)3 : (short)1);
+                        tx.AddNew(ent);
+                    }
+                }
+                else
+                {
+                    var box = new Polyline();
+                    box.AddVertexAt(0, new Point2d(c.X - halfL, c.Y - halfW), 0, 0, 0);
+                    box.AddVertexAt(1, new Point2d(c.X + halfL, c.Y - halfW), 0, 0, 0);
+                    box.AddVertexAt(2, new Point2d(c.X + halfL, c.Y + halfW), 0, 0, 0);
+                    box.AddVertexAt(3, new Point2d(c.X - halfL, c.Y + halfW), 0, 0, 0);
+                    box.Closed = true;
+                    box.Layer = "M-DUCT-SUPPLY-AIR-FITTING";
+                    tx.AddNew(box);
+                }
                 tx.AddNew(new DBText
                 {
                     Position = new Point3d(c.X - halfL, c.Y + halfW + 60.0, c.Z),
@@ -239,7 +283,24 @@ namespace HvacDuctPlugin.ShopDrawingMode.DuctShop
             if (re.Status != PromptStatus.OK) return null;
             opts.ElevationMm = re.Value;
 
+            var pkoSys = new PromptKeywordOptions("\nDuct System [SA/RA/EX/FA/SE]:");
+            pkoSys.Keywords.Add("SA"); pkoSys.Keywords.Add("RA"); pkoSys.Keywords.Add("EX"); pkoSys.Keywords.Add("FA"); pkoSys.Keywords.Add("SE");
+            pkoSys.Keywords.Default = "SA";
+            var pkrSys = ed.GetKeywords(pkoSys);
+            if (pkrSys.Status == PromptStatus.OK)
+                opts.DuctSystem = pkrSys.StringResult;
+
             return opts;
+        }
+
+        private static string GetSystemPrefix(string sys)
+        {
+            string s = (sys ?? "SA").Trim().ToUpperInvariant();
+            if (s == "FA" || s.Contains("FRESH")) return "FA";
+            if (s == "EX" || s == "EA" || s.Contains("EXHAUST")) return "EX";
+            if (s == "RA" || s.Contains("RETURN")) return "RA";
+            if (s == "SE" || s.Contains("SMOKE")) return "SE";
+            return "SA";
         }
     }
 

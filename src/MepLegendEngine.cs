@@ -1214,9 +1214,17 @@ namespace HvacDuctPlugin
                 case "VCD":
                     AddLine(tr, space, x - 350, y + 90, x + 350, y + 90, 4);
                     AddLine(tr, space, x - 350, y - 90, x + 350, y - 90, 4);
-                    AddLine(tr, space, x, y - 90, x, y + 165, color);
-                    AddThickLine(tr, space, x - 45, y - 75, x + 45, y + 75, 14.0, color);
-                    AddThickLine(tr, space, x - 55, y + 165, x + 55, y + 165, 14.0, color);
+                    AddThickLine(tr, space, x - 55, y - 110, x - 55, y + 110, 12.0, color);
+                    AddThickLine(tr, space, x + 55, y - 110, x + 55, y + 110, 12.0, color);
+                    AddThickLine(tr, space, x - 28, y - 72, x + 28, y - 12, 11.0, color);
+                    AddThickLine(tr, space, x + 28, y + 12, x - 28, y + 72, 11.0, color);
+                    AddCircle(tr, space, x, y - 42, 10.0, color);
+                    AddCircle(tr, space, x, y + 42, 10.0, color);
+                    AddLine(tr, space, x, y + 90, x, y + 150, color);
+                    AddLine(tr, space, x, y + 150, x + 48, y + 150, color);
+                    AddLine(tr, space, x, y + 150, x, y + 198, color);
+                    AddThickLine(tr, space, x, y + 150, x + 55, y + 205, 12.0, color);
+                    AddCircle(tr, space, x + 55, y + 205, 11.0, color);
                     break;
 
                 case "FD":

@@ -171,7 +171,7 @@ namespace HvacDuctPlugin
         {
             new MepSystemDef { Name = "Supply Air", Category = "DUCT", LayerName = "M-DUCT-SUP", Prefix = "SA", ColorIndex = 5 },
             new MepSystemDef { Name = "Return Air", Category = "DUCT", LayerName = "M-DUCT-RET", Prefix = "RA", ColorIndex = 3 },
-            new MepSystemDef { Name = "Exhaust Air", Category = "DUCT", LayerName = "M-DUCT-EXH", Prefix = "EA", ColorIndex = 2 },
+            new MepSystemDef { Name = "Exhaust Air", Category = "DUCT", LayerName = "M-DUCT-EXH", Prefix = "EX", ColorIndex = 2 },
             new MepSystemDef { Name = "Fresh Air", Category = "DUCT", LayerName = "M-DUCT-FA", Prefix = "FA", ColorIndex = 4 },
             new MepSystemDef { Name = "Smoke Extract", Category = "DUCT", LayerName = "M-DUCT-SMK", Prefix = "SE", ColorIndex = 1 }
         };

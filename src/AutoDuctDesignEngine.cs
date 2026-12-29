@@ -1889,7 +1889,7 @@ namespace HvacDuctPlugin
                         DamperType dType = res.SystemMode == AutoDuctSystemMode.SmokeExtract ? DamperType.FSD : DamperType.VCD;
                         Point3d dPt = geom.StraightStartPt + flowDir * 280.0;
                         double dRot = Math.Atan2(flowDir.Y, flowDir.X);
-                        string dBlkName = $"HVAC_{dType}_{seg.WidthMm:0}";
+                        string dBlkName = $"HVAC_{dType}_PRO_{seg.WidthMm:0}";
                         ObjectId dDefId = DuctTerminalsCommands.GetOrCreateBlock(
                             tr, db, dBlkName,
                             () => DamperGeometryBuilder.BuildLocalGeometry(dType, seg.WidthMm, isPreview: false));

@@ -206,24 +206,54 @@ namespace HvacDuctPlugin
                 }
             }
 
-            if (def.ShowTag && len >= 380.0 * sc)
+            if (def.ShowTag && len >= 240.0 * sc)
             {
                 bool flipped = IsAngleFlipped(worldRotRad);
-                double tagY = (hw + 130.0 * sc) * (flipped ? -1.0 : 1.0);
+                string sysPfx = string.IsNullOrWhiteSpace(def.Prefix) ? "SA" : def.Prefix.Trim().ToUpperInvariant();
+                if (sysPfx == "EA") sysPfx = "EX";
                 string sizeStr = def.Shape == "ROUND" ? $"Ø{def.WidthMm:0}" : $"{def.WidthMm:0}×{def.HeightMm:0}";
-                string elevStr = def.ShowElev ? $" · BOD {(def.StartZBottomMm >= 0 ? "+" : "")}{def.StartZBottomMm:0}" : "";
-                string insStr = (def.InsulThickMm > 0.5 && def.InsulPos != "NONE") ? $" [{(def.InsulPos == "INSIDE" ? "INT" : "EXT")} {def.InsulThickMm:0}mm]" : "";
+                string elevStr = (def.ShowElev && len >= 950.0 * sc && wDrw >= 260.0 * sc)
+                    ? $" BOD {(def.StartZBottomMm >= 0 ? "+" : "")}{def.StartZBottomMm:0}"
+                    : "";
+                string insStr = (def.InsulThickMm > 0.5 && def.InsulPos != "NONE" && len >= 1100.0 * sc)
+                    ? $" [{(def.InsulPos == "INSIDE" ? "INT" : "EXT")}]"
+                    : "";
+                string tagText = $"{sysPfx} {sizeStr}{elevStr}{insStr}";
 
-                ents.Add(new MText
+                double maxHByWidth = wDrw * 0.44;
+                double maxHByLen = (len * 0.82) / Math.Max(4.0, tagText.Length * 0.62);
+                double textH = Math.Max(32.0 * sc, Math.Min(95.0 * sc, Math.Min(maxHByWidth, maxHByLen)));
+
+                var mt = new MText
                 {
                     Layer = DuctGeometryBuilder.TagLayer,
-                    Location = new Point3d(len * 0.5, tagY, 0.0),
+                    Location = new Point3d(len * 0.5, 0.0, 0.0),
                     Rotation = flipped ? Math.PI : 0.0,
-                    TextHeight = 95.0 * sc,
-                    Attachment = AttachmentPoint.BottomCenter,
+                    TextHeight = textH,
+                    Attachment = AttachmentPoint.MiddleCenter,
                     ColorIndex = col,
-                    Contents = $"{def.Prefix} {sizeStr}{elevStr}{insStr}"
-                });
+                    Contents = tagText
+                };
+                try
+                {
+                    mt.BackgroundFill = true;
+                    mt.UseBackgroundColor = true;
+                    mt.BackgroundScaleFactor = 1.15;
+                }
+                catch { }
+                ents.Add(mt);
+
+                double textSpan = tagText.Length * textH * 0.68;
+                bool revFlow = sysPfx == "EX" || sysPfx == "EA" || sysPfx == "RA" || sysPfx == "SE";
+                ents.AddRange(DuctGeometryBuilder.BuildFlowArrows(
+                    Point3d.Origin, new Point3d(len, 0.0, 0.0), wDrw, textSpan, revFlow, DuctGeometryBuilder.TagLayer, col, sc));
+            }
+            else if (len >= 240.0 * sc)
+            {
+                string sysPfx = string.IsNullOrWhiteSpace(def.Prefix) ? "SA" : def.Prefix.Trim().ToUpperInvariant();
+                bool revFlow = sysPfx == "EX" || sysPfx == "EA" || sysPfx == "RA" || sysPfx == "SE";
+                ents.AddRange(DuctGeometryBuilder.BuildFlowArrows(
+                    Point3d.Origin, new Point3d(len, 0.0, 0.0), wDrw, 0.0, revFlow, DuctGeometryBuilder.TagLayer, col, sc));
             }
 
             return ents;

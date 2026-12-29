@@ -65,15 +65,65 @@ namespace HvacDuctPlugin
 
             if (type == DamperType.VCD)
             {
-                double bladeHalfX = Math.Min(width * 0.12, 60.0);
-                double handleExt = 150.0;
-                double leverHalf = 45.0;
+                // Realistic Multi-Blade Flanged Volume Control Damper (SMACNA/ASHRAE)
+                double casingHalf = Math.Max(42.0, Math.Min(width * 0.14, 75.0));
+                double flangeExt = Math.Max(18.0, Math.Min(width * 0.06, 28.0));
+                double flangeHalfW = halfW + flangeExt;
+                double frameThick = Math.Max(8.0, Math.Min(width * 0.025, 14.0));
 
-                entities.Add(MakeLine(0, -halfW, 0, halfW, isPreview, 3));
-                entities.Add(MakeThickLine(-bladeHalfX, -halfW * 0.85, bladeHalfX, halfW * 0.85, 16.0, isPreview, 3));
-                entities.Add(MakeLine(0, halfW, 0, halfW + handleExt, isPreview, 3));
-                entities.Add(MakeThickLine(-leverHalf, halfW + handleExt, leverHalf, halfW + handleExt, 16.0, isPreview, 3));
-                entities.Add(MakeCircle(0, 0, Math.Min(width * 0.05, 20.0), isPreview, 3));
+                entities.Add(MakeLine(-casingHalf, -halfW, casingHalf, -halfW, isPreview, 3));
+                entities.Add(MakeLine(-casingHalf, halfW, casingHalf, halfW, isPreview, 3));
+                entities.Add(MakeThickLine(-casingHalf, -flangeHalfW, -casingHalf, flangeHalfW, frameThick, isPreview, 3));
+                entities.Add(MakeThickLine(casingHalf, -flangeHalfW, casingHalf, flangeHalfW, frameThick, isPreview, 3));
+
+                double lipOff = Math.Max(12.0, casingHalf * 0.25);
+                entities.Add(MakeLine(-casingHalf + lipOff, -halfW, -casingHalf + lipOff, halfW, isPreview, 8));
+                entities.Add(MakeLine(casingHalf - lipOff, -halfW, casingHalf - lipOff, halfW, isPreview, 8));
+
+                int bladeCount = width < 260.0 ? 1 : (width < 520.0 ? 2 : (width < 850.0 ? 3 : (width < 1200.0 ? 4 : 5)));
+                double span = width * 0.86;
+                double pitch = span / bladeCount;
+                double bladeHalfLen = Math.Min(pitch * 0.44, casingHalf * 1.15);
+                double bladeTiltRad = 35.0 * Math.PI / 180.0;
+                double dxB = bladeHalfLen * Math.Sin(bladeTiltRad);
+                double dyB = bladeHalfLen * Math.Cos(bladeTiltRad);
+                double pinR = Math.Max(6.0, Math.Min(width * 0.025, 14.0));
+                double bladeThick = Math.Max(8.0, Math.Min(width * 0.024, 13.0));
+
+                double firstTipY = 0.0, lastTipY = 0.0;
+                for (int i = 0; i < bladeCount; i++)
+                {
+                    double cy = -span * 0.5 + pitch * (i + 0.5);
+                    double sign = (bladeCount > 1 && (i % 2 == 1)) ? -1.0 : 1.0;
+                    entities.Add(MakeThickLine(-dxB * sign, cy - dyB, dxB * sign, cy + dyB, bladeThick, isPreview, 3));
+                    entities.Add(MakeCircle(0.0, cy, pinR, isPreview, 3));
+                    if (i == 0) firstTipY = cy;
+                    lastTipY = cy;
+                }
+                if (bladeCount > 1)
+                    entities.Add(MakeLine(dxB * 0.55, firstTipY, dxB * 0.55, lastTipY, isPreview, 8));
+
+                double shaftLen = Math.Max(55.0, Math.Min(width * 0.18, 90.0));
+                double quadCenterY = halfW + shaftLen;
+                double quadR = Math.Max(42.0, Math.Min(width * 0.14, 65.0));
+
+                double collarW = Math.Max(16.0, pinR * 1.5);
+                entities.Add(MakeLine(-collarW, halfW, collarW, halfW, isPreview, 3));
+                entities.Add(MakeLine(-collarW, halfW + 18.0, collarW, halfW + 18.0, isPreview, 3));
+                entities.Add(MakeLine(-collarW, halfW, -collarW, halfW + 18.0, isPreview, 3));
+                entities.Add(MakeLine(collarW, halfW, collarW, halfW + 18.0, isPreview, 3));
+                entities.Add(MakeThickLine(0.0, halfW + 18.0, 0.0, quadCenterY, Math.Max(7.0, frameThick * 0.8), isPreview, 3));
+                entities.Add(MakeCircle(0.0, quadCenterY, pinR * 1.15, isPreview, 3));
+
+                entities.Add(MakeArc(0.0, quadCenterY, quadR, 0.0, Math.PI * 0.5, isPreview, 3));
+                entities.Add(MakeLine(0.0, quadCenterY, quadR, quadCenterY, isPreview, 3));
+                entities.Add(MakeLine(0.0, quadCenterY, 0.0, quadCenterY + quadR, isPreview, 3));
+
+                double leverLen = quadR * 1.38;
+                double lx = leverLen * Math.Cos(Math.PI * 0.25);
+                double ly = quadCenterY + leverLen * Math.Sin(Math.PI * 0.25);
+                entities.Add(MakeThickLine(0.0, quadCenterY, lx, ly, Math.Max(9.0, frameThick), isPreview, 3));
+                entities.Add(MakeCircle(lx, ly, Math.Max(11.0, pinR * 1.25), isPreview, 3));
             }
             else
             {
@@ -126,7 +176,7 @@ namespace HvacDuctPlugin
             if (textAngle > Math.PI / 2.0 || textAngle <= -Math.PI / 2.0)
                 textAngle += Math.PI;
 
-            double offsetDist = (width / 2.0) + (type == DamperType.VCD ? 240.0 : 260.0);
+            double offsetDist = (width / 2.0) + (type == DamperType.VCD ? 290.0 : 260.0);
             Point3d tagPos = insertPt + (perp * offsetDist);
 
             return new MText
@@ -161,6 +211,13 @@ namespace HvacDuctPlugin
             var c = new Circle(new Point3d(cx, cy, 0), Vector3d.ZAxis, r);
             ApplyStyle(c, isPreview, previewColor);
             return c;
+        }
+
+        private static Arc MakeArc(double cx, double cy, double r, double startAngle, double endAngle, bool isPreview, short previewColor)
+        {
+            var a = new Arc(new Point3d(cx, cy, 0), r, startAngle, endAngle);
+            ApplyStyle(a, isPreview, previewColor);
+            return a;
         }
 
         private static void ApplyStyle(Entity ent, bool isPreview, short previewColor)
@@ -377,7 +434,7 @@ namespace HvacDuctPlugin
             double rotation,
             bool isFlipped)
         {
-            string blockName = $"HVAC_{type}_{main.Width:0}";
+            string blockName = $"HVAC_{type}_PRO_{main.Width:0}";
             string targetLayer = type == DamperType.VCD
                 ? DamperGeometryBuilder.VcdLayer
                 : DamperGeometryBuilder.FireDamperLayer;

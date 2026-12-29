@@ -1503,7 +1503,7 @@ namespace HvacDuctPlugin
                     boxW = 180.0;
                 }
 
-                string blkName = $"MEPFLOW_BLK_{code}_{boxW:0}";
+                string blkName = code == "VCD" ? $"MEPFLOW_BLK_VCD_PRO_{boxW:0}" : $"MEPFLOW_BLK_{code}_{boxW:0}";
                 ObjectId blkDef = DuctTerminalsCommands.GetOrCreateBlock(tr, db, blkName, builder);
                 var br = new BlockReference(insertPt, blkDef)
                 {
