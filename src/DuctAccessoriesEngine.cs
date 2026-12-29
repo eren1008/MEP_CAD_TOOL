@@ -65,30 +65,30 @@ namespace HvacDuctPlugin
 
             if (type == DamperType.VCD)
             {
-                // Realistic Multi-Blade Flanged Volume Control Damper (SMACNA/ASHRAE)
-                double casingHalf = Math.Max(42.0, Math.Min(width * 0.14, 75.0));
-                double flangeExt = Math.Max(18.0, Math.Min(width * 0.06, 28.0));
-                double flangeHalfW = halfW + flangeExt;
-                double frameThick = Math.Max(8.0, Math.Min(width * 0.025, 14.0));
+                // Realistic Multi-Blade Flanged VCD — EXACT width [-halfW, +halfW] = width mm (no oversized flanges)
+                double casingHalf = Math.Max(32.0, Math.Min(width * 0.14, 65.0));
+                double frameThick = Math.Max(6.0, Math.Min(width * 0.024, 12.0));
 
+                // 1) Exact-width flanged casing body (strictly width mm from -halfW to +halfW)
                 entities.Add(MakeLine(-casingHalf, -halfW, casingHalf, -halfW, isPreview, 3));
                 entities.Add(MakeLine(-casingHalf, halfW, casingHalf, halfW, isPreview, 3));
-                entities.Add(MakeThickLine(-casingHalf, -flangeHalfW, -casingHalf, flangeHalfW, frameThick, isPreview, 3));
-                entities.Add(MakeThickLine(casingHalf, -flangeHalfW, casingHalf, flangeHalfW, frameThick, isPreview, 3));
+                entities.Add(MakeThickLine(-casingHalf, -halfW, -casingHalf, halfW, frameThick, isPreview, 3));
+                entities.Add(MakeThickLine(casingHalf, -halfW, casingHalf, halfW, frameThick, isPreview, 3));
 
-                double lipOff = Math.Max(12.0, casingHalf * 0.25);
+                double lipOff = Math.Max(10.0, casingHalf * 0.28);
                 entities.Add(MakeLine(-casingHalf + lipOff, -halfW, -casingHalf + lipOff, halfW, isPreview, 8));
                 entities.Add(MakeLine(casingHalf - lipOff, -halfW, casingHalf - lipOff, halfW, isPreview, 8));
 
-                int bladeCount = width < 260.0 ? 1 : (width < 520.0 ? 2 : (width < 850.0 ? 3 : (width < 1200.0 ? 4 : 5)));
+                // 2) Multi-blade opposed aerofoil vanes + pivot pins + linkage rod
+                int bladeCount = width < 260.0 ? 2 : (width < 520.0 ? 2 : (width < 850.0 ? 3 : (width < 1200.0 ? 4 : 5)));
                 double span = width * 0.86;
                 double pitch = span / bladeCount;
-                double bladeHalfLen = Math.Min(pitch * 0.44, casingHalf * 1.15);
+                double bladeHalfLen = Math.Min(pitch * 0.42, casingHalf * 1.05);
                 double bladeTiltRad = 35.0 * Math.PI / 180.0;
                 double dxB = bladeHalfLen * Math.Sin(bladeTiltRad);
                 double dyB = bladeHalfLen * Math.Cos(bladeTiltRad);
-                double pinR = Math.Max(6.0, Math.Min(width * 0.025, 14.0));
-                double bladeThick = Math.Max(8.0, Math.Min(width * 0.024, 13.0));
+                double pinR = Math.Max(5.0, Math.Min(width * 0.022, 12.0));
+                double bladeThick = Math.Max(6.0, Math.Min(width * 0.022, 11.0));
 
                 double firstTipY = 0.0, lastTipY = 0.0;
                 for (int i = 0; i < bladeCount; i++)
@@ -103,27 +103,29 @@ namespace HvacDuctPlugin
                 if (bladeCount > 1)
                     entities.Add(MakeLine(dxB * 0.55, firstTipY, dxB * 0.55, lastTipY, isPreview, 8));
 
-                double shaftLen = Math.Max(55.0, Math.Min(width * 0.18, 90.0));
+                // 3) Compact External Quadrant Regulator (0°–90°) + Locking Lever Handle
+                double shaftLen = Math.Max(28.0, Math.Min(width * 0.14, 65.0));
                 double quadCenterY = halfW + shaftLen;
-                double quadR = Math.Max(42.0, Math.Min(width * 0.14, 65.0));
+                double quadR = Math.Max(24.0, Math.Min(width * 0.11, 50.0));
 
-                double collarW = Math.Max(16.0, pinR * 1.5);
+                double collarW = Math.Max(12.0, pinR * 1.4);
+                double collarH = Math.Max(10.0, shaftLen * 0.35);
                 entities.Add(MakeLine(-collarW, halfW, collarW, halfW, isPreview, 3));
-                entities.Add(MakeLine(-collarW, halfW + 18.0, collarW, halfW + 18.0, isPreview, 3));
-                entities.Add(MakeLine(-collarW, halfW, -collarW, halfW + 18.0, isPreview, 3));
-                entities.Add(MakeLine(collarW, halfW, collarW, halfW + 18.0, isPreview, 3));
-                entities.Add(MakeThickLine(0.0, halfW + 18.0, 0.0, quadCenterY, Math.Max(7.0, frameThick * 0.8), isPreview, 3));
-                entities.Add(MakeCircle(0.0, quadCenterY, pinR * 1.15, isPreview, 3));
+                entities.Add(MakeLine(-collarW, halfW + collarH, collarW, halfW + collarH, isPreview, 3));
+                entities.Add(MakeLine(-collarW, halfW, -collarW, halfW + collarH, isPreview, 3));
+                entities.Add(MakeLine(collarW, halfW, collarW, halfW + collarH, isPreview, 3));
+                entities.Add(MakeThickLine(0.0, halfW + collarH, 0.0, quadCenterY, Math.Max(5.0, frameThick * 0.75), isPreview, 3));
+                entities.Add(MakeCircle(0.0, quadCenterY, pinR * 1.05, isPreview, 3));
 
                 entities.Add(MakeArc(0.0, quadCenterY, quadR, 0.0, Math.PI * 0.5, isPreview, 3));
                 entities.Add(MakeLine(0.0, quadCenterY, quadR, quadCenterY, isPreview, 3));
                 entities.Add(MakeLine(0.0, quadCenterY, 0.0, quadCenterY + quadR, isPreview, 3));
 
-                double leverLen = quadR * 1.38;
+                double leverLen = quadR * 1.32;
                 double lx = leverLen * Math.Cos(Math.PI * 0.25);
                 double ly = quadCenterY + leverLen * Math.Sin(Math.PI * 0.25);
-                entities.Add(MakeThickLine(0.0, quadCenterY, lx, ly, Math.Max(9.0, frameThick), isPreview, 3));
-                entities.Add(MakeCircle(lx, ly, Math.Max(11.0, pinR * 1.25), isPreview, 3));
+                entities.Add(MakeThickLine(0.0, quadCenterY, lx, ly, Math.Max(7.0, frameThick * 0.9), isPreview, 3));
+                entities.Add(MakeCircle(lx, ly, Math.Max(8.0, pinR * 1.15), isPreview, 3));
             }
             else
             {
@@ -277,6 +279,7 @@ namespace HvacDuctPlugin
             opts.Keywords.Add("Type");
             opts.Keywords.Add("Flip");
             opts.Keywords.Add("Tag");
+            opts.Keywords.Add("Width");
 
             PromptPointResult ppr = prompts.AcquirePoint(opts);
 
@@ -412,6 +415,18 @@ namespace HvacDuctPlugin
                                 _addTag = !_addTag;
                                 ed.WriteMessage($"\nAuto-Tag is now {(_addTag ? "ON" : "OFF")}.");
                                 break;
+                            case "Width":
+                                var pwo = new PromptDoubleOptions($"\nEnter {currentType} Width (mm)")
+                                {
+                                    DefaultValue = mainMeta.Width,
+                                    UseDefaultValue = true,
+                                    AllowZero = false,
+                                    AllowNegative = false
+                                };
+                                var pwr = ed.GetDouble(pwo);
+                                if (pwr.Status == PromptStatus.OK && pwr.Value >= 50.0)
+                                    mainMeta.Width = pwr.Value;
+                                break;
                         }
                         continue;
                     }
@@ -434,7 +449,7 @@ namespace HvacDuctPlugin
             double rotation,
             bool isFlipped)
         {
-            string blockName = $"HVAC_{type}_PRO_{main.Width:0}";
+            string blockName = $"HVAC_{type}_EXACT_{main.Width:0}";
             string targetLayer = type == DamperType.VCD
                 ? DamperGeometryBuilder.VcdLayer
                 : DamperGeometryBuilder.FireDamperLayer;

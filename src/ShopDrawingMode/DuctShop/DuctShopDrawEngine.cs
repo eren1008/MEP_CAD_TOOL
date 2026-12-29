@@ -159,9 +159,9 @@ namespace HvacDuctPlugin.ShopDrawingMode.DuctShop
             var pkr = ed.GetKeywords(pko);
             if (pkr.Status != PromptStatus.OK) return;
 
-            var pw = ed.GetDistance(new PromptDistanceOptions("\nDuct Width (mm):") { DefaultValue = 500, UseDefaultValue = true });
+            var pw = ed.GetDouble(new PromptDoubleOptions("\nDuct Width (mm):") { DefaultValue = 500, UseDefaultValue = true, AllowZero = false, AllowNegative = false });
             if (pw.Status != PromptStatus.OK) return;
-            var ph = ed.GetDistance(new PromptDistanceOptions("\nDuct Height (mm):") { DefaultValue = 300, UseDefaultValue = true });
+            var ph = ed.GetDouble(new PromptDoubleOptions("\nDuct Height (mm):") { DefaultValue = 300, UseDefaultValue = true, AllowZero = false, AllowNegative = false });
             if (ph.Status != PromptStatus.OK) return;
 
             DuctFitting fit;
@@ -185,11 +185,12 @@ namespace HvacDuctPlugin.ShopDrawingMode.DuctShop
                 if (pkr.StringResult == "VCD" || pkr.StringResult == "FD" || pkr.StringResult == "FSD")
                 {
                     DamperType dt = pkr.StringResult == "FSD" ? DamperType.FSD : (pkr.StringResult == "FD" ? DamperType.FD : DamperType.VCD);
+                    double sc = MepFlowSettings.Current != null ? MepFlowSettings.Current.MmToDrawing : 1.0;
                     var damperEnts = DamperGeometryBuilder.BuildLocalGeometry(dt, pw.Value, isPreview: false);
-                    var disp = Matrix3d.Displacement(c - Point3d.Origin);
+                    var xform = Matrix3d.Displacement(c - Point3d.Origin) * Matrix3d.Scaling(sc, Point3d.Origin);
                     foreach (var ent in damperEnts)
                     {
-                        ent.TransformBy(disp);
+                        ent.TransformBy(xform);
                         ent.Layer = dt == DamperType.VCD ? "M-DUCT-SUPPLY-AIR-FITTING" : DamperGeometryBuilder.FireDamperLayer;
                         ent.Color = Color.FromColorIndex(ColorMethod.ByAci, dt == DamperType.VCD ? (short)3 : (short)1);
                         tx.AddNew(ent);

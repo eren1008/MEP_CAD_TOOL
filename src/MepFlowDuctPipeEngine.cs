@@ -1338,6 +1338,17 @@ namespace HvacDuctPlugin
                             insertPt = hostAxisPt;
                         }
                     }
+                    else if (DuctXDataHelper.TryReadDuctData(tr, db, per.ObjectId, out MainDuctMetadata dm))
+                    {
+                        hasHostDuct = true;
+                        hostAxisPt = ProjectPointOnSeg(rawPick, dm.AxisStart, dm.AxisEnd);
+                        hostDir = (dm.AxisEnd - dm.AxisStart).GetNormal();
+                        rotRad = Math.Atan2(hostDir.Y, hostDir.X);
+                        hostElevZ = dm.Bop;
+                        if (dm.Width > 20.0) hostWidthMm = dm.Width;
+                        if (dm.Height > 20.0) hostHeightMm = dm.Height;
+                        insertPt = hostAxisPt;
+                    }
                     tr.Commit();
                 }
             }
@@ -1416,10 +1427,20 @@ namespace HvacDuctPlugin
                 {
                     isDamper = true;
                     dmpType = code == "FD" ? DamperType.FD : (code == "FSD" ? DamperType.FSD : DamperType.VCD);
-                    builder = () => DamperGeometryBuilder.BuildLocalGeometry(dmpType, hostWidthMm, false);
+                    // إذا وُضع الدامبر حراً أو أدخل المهندس مقاساً مخصصاً في Width/Size نلتزم بالمقاس المدخل بالضبط
+                    bool userTypedCustomSize = cfg.SelectedBlockSizeMm >= 50.0 && Math.Abs(cfg.SelectedBlockSizeMm - 400.0) > 0.5;
+                    double damperW = (!hasHostDuct || userTypedCustomSize)
+                        ? Math.Max(50.0, cfg.SelectedBlockSizeMm)
+                        : hostWidthMm;
+                    double damperH = (!hasHostDuct || userTypedCustomSize)
+                        ? Math.Max(50.0, cfg.SelectedBlockNeckMm)
+                        : hostHeightMm;
+                    double capturedDamperW = damperW;
+                    builder = () => DamperGeometryBuilder.BuildLocalGeometry(dmpType, capturedDamperW, false);
                     layer = code == "VCD" ? DamperGeometryBuilder.VcdLayer : DamperGeometryBuilder.FireDamperLayer;
                     col = code == "VCD" ? (short)3 : (short)1;
-                    boxW = hostWidthMm;
+                    boxW = damperW;
+                    boxH = damperH;
                 }
                 else if (code == "AHU" || code == "FCU" || code == "FAHU")
                 {
@@ -1503,7 +1524,7 @@ namespace HvacDuctPlugin
                     boxW = 180.0;
                 }
 
-                string blkName = code == "VCD" ? $"MEPFLOW_BLK_VCD_PRO_{boxW:0}" : $"MEPFLOW_BLK_{code}_{boxW:0}";
+                string blkName = code == "VCD" ? $"MEPFLOW_BLK_VCD_EXACT_{boxW:0}" : $"MEPFLOW_BLK_{code}_{boxW:0}";
                 ObjectId blkDef = DuctTerminalsCommands.GetOrCreateBlock(tr, db, blkName, builder);
                 var br = new BlockReference(insertPt, blkDef)
                 {
@@ -1518,7 +1539,7 @@ namespace HvacDuctPlugin
                     boxW, boxH, hostElevZ, hostElevZ, 0.0, "NONE", 0.0, col);
 
                 if (isDamper)
-                    AccessoryXDataHelper.AttachDamperMetadata(tr, db, br, dmpType, boxW, cfg.DuctHeightMm, hostElevZ);
+                    AccessoryXDataHelper.AttachDamperMetadata(tr, db, br, dmpType, boxW, boxH, hostElevZ);
 
                 if (isSideGrilleCode)
                 {
@@ -1558,7 +1579,7 @@ namespace HvacDuctPlugin
                 tr.Commit();
             }
 
-            ed.WriteMessage($"\n[Smart MEP Block] Placed [{code}] ({cfg.SelectedBlockTag}) — hover/click directly to Slide, Move, or Rotate 90°!");
+            ed.WriteMessage($"\n[Smart MEP Block] Placed [{code}] {boxW:0}×{boxH:0} mm ({cfg.SelectedBlockTag}) — hover/click directly to Slide, Move, or Rotate 90°!");
         }
 
         // =====================================================================
