@@ -6,11 +6,13 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using Autodesk.AutoCAD.ApplicationServices;
+using Autodesk.AutoCAD.Colors;
 using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.EditorInput;
 using Autodesk.AutoCAD.Geometry;
 using Autodesk.AutoCAD.Runtime;
 using AcadApp = Autodesk.AutoCAD.ApplicationServices.Application;
+using AcadColor = Autodesk.AutoCAD.Colors.Color;
 using DbPolyline = Autodesk.AutoCAD.DatabaseServices.Polyline;
 using WpfBrushes = System.Windows.Media.Brushes;
 using WpfColor = System.Windows.Media.Color;
@@ -53,8 +55,15 @@ namespace HvacDuctPlugin
         public double PipeElevationMm { get; set; } = 3100.0;
         public bool ShowCoverageCircles { get; set; } = false;
         public bool AutoDrawPipes { get; set; } = true;
-        public bool DoubleLinePipes { get; set; } = true;
+        public bool DoubleLinePipes { get; set; } = false;
         public bool InsertSummaryBox { get; set; } = true;
+
+        // Multi-Riser Equal Split & 3-Tier Hydraulic Tree (Feed Main -> Sub-Mains every 10-20m -> Branch Lines)
+        public int RiserCount { get; set; } = 1;
+        public double SubMainSpacingM { get; set; } = 15.0;
+        public double MinSubMainDnMm { get; set; } = 80.0; // 80=3", 65=2.5", 0=Auto NFPA
+        public int SplitAxisMode { get; set; } = 0;        // 0=Auto, 1=Vertical (L/R), 2=Horizontal (B/T)
+        public bool PlaceZcvAndTdv { get; set; } = true;
     }
 
     /// <summary>
@@ -571,12 +580,17 @@ namespace HvacDuctPlugin
     }
 
     /// <summary>
-    /// نافذة WPF التفاعلية لحساب وتوزيع الرشاشات لحظياً قبل الرسم
+    /// نافذة WPF التفاعلية لحساب وتوزيع الرشاشات لحظياً مع دعم تعدد الصواعد (التوزيع المتساوي) والتفريع كل 10–20 م
     /// </summary>
     public class SprinklerLayoutDialog : Window
     {
         private readonly List<Point2d> _poly;
+        private readonly double _mmPerDrwUnit;
         private readonly ComboBox _cmbHazard;
+        private readonly TextBox _txtRiserCount;
+        private readonly TextBox _txtSubMainSpacing;
+        private readonly ComboBox _cmbSubMainDn;
+        private readonly ComboBox _cmbSplitMode;
         private readonly TextBox _txtMaxSx;
         private readonly TextBox _txtMaxSy;
         private readonly TextBox _txtTargetArea;
@@ -585,10 +599,13 @@ namespace HvacDuctPlugin
         private readonly CheckBox _chkCoverage;
         private readonly CheckBox _chkPipes;
         private readonly CheckBox _chkDoubleLine;
+        private readonly CheckBox _chkZcvTdv;
         private readonly CheckBox _chkSummary;
+        private readonly Button _btnGenerate;
 
         private readonly TextBlock _lblArea;
         private readonly TextBlock _lblCount;
+        private readonly TextBlock _lblRiserPlan;
         private readonly TextBlock _lblSpacing;
         private readonly TextBlock _lblCoverage;
         private readonly TextBlock _lblStatus;
@@ -598,26 +615,25 @@ namespace HvacDuctPlugin
         public SprinklerLayoutOptions SelectedOptions { get; private set; }
         public SprinklerGridCalculation LatestCalculation { get; private set; }
 
-        public SprinklerLayoutDialog(List<Point2d> poly)
+        public SprinklerLayoutDialog(List<Point2d> poly, double mmPerDrwUnit = 1.0)
         {
             _poly = poly;
+            _mmPerDrwUnit = mmPerDrwUnit > 1e-6 ? mmPerDrwUnit : 1.0;
             SelectedOptions = new SprinklerLayoutOptions();
 
-            Title = "Auto Sprinkler Network Layout (NFPA 13 / SBC 801)";
-            Width = 560;
+            Title = "Auto Sprinkler Network Layout — Multi-Riser & 3-Tier Tree (NFPA 13 / SBC 801)";
+            Width = 600;
             SizeToContent = SizeToContent.Height;
-            MinWidth = 520;
-            MinHeight = 520;
-            MaxHeight = Math.Max(620, SystemParameters.WorkArea.Height * 0.90);
+            MinWidth = 540;
+            MinHeight = 580;
+            MaxHeight = Math.Max(680, SystemParameters.WorkArea.Height * 0.92);
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
             ResizeMode = ResizeMode.CanResize;
             Background = new SolidColorBrush(WpfColor.FromRgb(26, 30, 36));
             Foreground = WpfBrushes.White;
 
-            // DockPanel يثبّت شريط زر الرسم في أسفل النافذة دائماً مهما كان مقاس الشاشة أو الـ DPI
             var dockRoot = new DockPanel { LastChildFill = true };
 
-            // 1. شريط الأزرار السفلي المثبّت دائماً (Bottom Dock)
             var btnBarBorder = new Border
             {
                 Background = new SolidColorBrush(WpfColor.FromRgb(20, 24, 30)),
@@ -633,21 +649,21 @@ namespace HvacDuctPlugin
                 HorizontalAlignment = HorizontalAlignment.Right
             };
 
-            var btnGenerate = new Button
+            _btnGenerate = new Button
             {
-                Content = "Draw on Selected Polyline (رسم تلقائي)",
-                Width = 265,
+                Content = "Next — Pick Riser(s) & Draw (تحديد الصواعد والرسم)",
+                Width = 345,
                 Height = 38,
                 Margin = new Thickness(0, 0, 10, 0),
                 Background = new SolidColorBrush(WpfColor.FromRgb(210, 45, 45)),
                 Foreground = WpfBrushes.White,
-                FontSize = 13.5,
+                FontSize = 13.0,
                 FontWeight = FontWeights.Bold,
                 BorderThickness = new Thickness(0),
                 IsDefault = true,
                 Cursor = System.Windows.Input.Cursors.Hand
             };
-            btnGenerate.Click += OnGenerateClick;
+            _btnGenerate.Click += OnGenerateClick;
 
             var btnCancel = new Button
             {
@@ -663,12 +679,11 @@ namespace HvacDuctPlugin
             };
             btnCancel.Click += (s, e) => { DialogResult = false; Close(); };
 
-            btnBar.Children.Add(btnGenerate);
+            btnBar.Children.Add(_btnGenerate);
             btnBar.Children.Add(btnCancel);
             btnBarBorder.Child = btnBar;
             dockRoot.Children.Add(btnBarBorder);
 
-            // 2. المحتوى القابل للتمرير في الوسط
             var scroll = new ScrollViewer
             {
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
@@ -679,8 +694,8 @@ namespace HvacDuctPlugin
 
             root.Children.Add(new TextBlock
             {
-                Text = "Fire Sprinkler Auto-Layout Calculator",
-                FontSize = 17,
+                Text = "Fire Sprinkler Auto-Layout — Multi-Riser Equal Split & Sub-Mains",
+                FontSize = 16.5,
                 FontWeight = FontWeights.Bold,
                 Foreground = new SolidColorBrush(WpfColor.FromRgb(255, 110, 110)),
                 Margin = new Thickness(0, 0, 0, 3)
@@ -688,17 +703,20 @@ namespace HvacDuctPlugin
 
             _lblArea = new TextBlock
             {
-                FontSize = 12.5,
+                FontSize = 12.2,
                 Foreground = new SolidColorBrush(WpfColor.FromRgb(185, 215, 245)),
                 Margin = new Thickness(0, 0, 0, 10)
             };
             root.Children.Add(_lblArea);
 
             var grid = new Grid { Margin = new Thickness(0, 0, 0, 8) };
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(235) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(265) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
             int row = 0;
+
+            double initAreaM2 = SprinklerPolygonCalculator.ComputeAreaM2(_poly) * _mmPerDrwUnit * _mmPerDrwUnit;
+            int initRecRisers = Math.Max(1, Math.Min(6, (int)Math.Ceiling(initAreaM2 / 4831.0)));
 
             _cmbHazard = new ComboBox { Height = 26 };
             _cmbHazard.Items.Add("Ordinary Hazard (Max 12.1 m², Smax 4.6m)");
@@ -708,6 +726,31 @@ namespace HvacDuctPlugin
             _cmbHazard.SelectedIndex = 0;
             _cmbHazard.SelectionChanged += OnHazardChanged;
             AddFormRow(grid, row++, "Hazard Class (درجة الخطورة):", _cmbHazard);
+
+            _txtRiserCount = MakeInputBox(initRecRisers.ToString(CultureInfo.InvariantCulture));
+            _txtRiserCount.Background = new SolidColorBrush(WpfColor.FromRgb(58, 34, 34));
+            _txtRiserCount.BorderBrush = new SolidColorBrush(WpfColor.FromRgb(235, 95, 95));
+            _txtRiserCount.FontWeight = FontWeights.Bold;
+            AddFormRow(grid, row++, "Number of Fire Risers (عدد الصواعد 1-6):", _txtRiserCount);
+
+            _txtSubMainSpacing = MakeInputBox("15.0");
+            _txtSubMainSpacing.Background = new SolidColorBrush(WpfColor.FromRgb(34, 48, 64));
+            _txtSubMainSpacing.BorderBrush = new SolidColorBrush(WpfColor.FromRgb(105, 175, 240));
+            AddFormRow(grid, row++, "Sub-Main Spacing (مسافة التفريعة كل 10-20 م):", _txtSubMainSpacing);
+
+            _cmbSubMainDn = new ComboBox { Height = 26 };
+            _cmbSubMainDn.Items.Add("3\" (DN80) Sub-Mains → Branch Lines (موصى به للضغط)");
+            _cmbSubMainDn.Items.Add("2.5\" (DN65) Sub-Mains → Branch Lines");
+            _cmbSubMainDn.Items.Add("Auto NFPA 13 Pipe Schedule (تصغير تلقائي)");
+            _cmbSubMainDn.SelectedIndex = 0;
+            AddFormRow(grid, row++, "Sub-Main Diameter (قطر التفريعة الرئيسية):", _cmbSubMainDn);
+
+            _cmbSplitMode = new ComboBox { Height = 26 };
+            _cmbSplitMode.Items.Add("Auto — حسب مواقع الصواعد / أطول ضلع");
+            _cmbSplitMode.Items.Add("Vertical Split — تقسيم رأسي (يمين / يسار)");
+            _cmbSplitMode.Items.Add("Horizontal Split — تقسيم أفقي (أعلى / أسفل)");
+            _cmbSplitMode.SelectedIndex = 0;
+            AddFormRow(grid, row++, "Zone Split Axis (اتجاه تقسيم الصواعد):", _cmbSplitMode);
 
             var targetRowPanel = new DockPanel();
             var btnFit = new Button
@@ -741,17 +784,19 @@ namespace HvacDuctPlugin
             AddFormRow(grid, row++, "Sprinkler Head Type:", _cmbSpkType);
 
             _txtPipeElv = MakeInputBox("3100");
-            AddFormRow(grid, row++, "Branch/Main Elevation CL (mm):", _txtPipeElv);
+            AddFormRow(grid, row++, "Main & Branch Elevation CL (mm):", _txtPipeElv);
 
             root.Children.Add(grid);
 
             var chkPanel = new StackPanel { Margin = new Thickness(0, 2, 0, 10) };
-            _chkPipes = MakeCheckBox("Auto-Draw Branch & Main Pipes (NFPA 13 Pipe Sizing)", true);
-            _chkDoubleLine = MakeCheckBox("Draw Pipes as Double-Line (True Steel OD)", true);
+            _chkPipes = MakeCheckBox("Auto-Draw 3-Tier Network (Riser → Feed Main → Sub-Mains every 10–20m → Branches)", true);
+            _chkDoubleLine = MakeCheckBox("Draw Pipes as Double-Line (إلغاء التحديد = Single-Line أحمر نظيف بالأقطار بالبوصة)", false);
+            _chkZcvTdv = MakeCheckBox("Place ZCV on each Riser Feed Main & TDV DN25 at Farthest Sprinkler", true);
             _chkCoverage = MakeCheckBox("Show Sprinkler Coverage Circles", false);
-            _chkSummary = MakeCheckBox("Insert Calculation Summary Box next to Zone", true);
+            _chkSummary = MakeCheckBox("Insert Multi-Riser Calculation & Zone Schedule Box", true);
             chkPanel.Children.Add(_chkPipes);
             chkPanel.Children.Add(_chkDoubleLine);
+            chkPanel.Children.Add(_chkZcvTdv);
             chkPanel.Children.Add(_chkCoverage);
             chkPanel.Children.Add(_chkSummary);
             root.Children.Add(chkPanel);
@@ -769,19 +814,21 @@ namespace HvacDuctPlugin
             var resStack = new StackPanel();
             resStack.Children.Add(new TextBlock
             {
-                Text = "Live Calculation Preview (النتيجة المباشرة قبل الرسم)",
+                Text = "Live Calculation Preview (النتيجة المباشرة وتقسيم الصواعد قبل الرسم)",
                 FontWeight = FontWeights.Bold,
                 FontSize = 12.5,
                 Foreground = new SolidColorBrush(WpfColor.FromRgb(255, 210, 100)),
                 Margin = new Thickness(0, 0, 0, 5)
             });
 
-            _lblCount = MakeResultLine(14, FontWeights.Bold, WpfBrushes.White);
-            _lblSpacing = MakeResultLine(12.5, FontWeights.Normal, new SolidColorBrush(WpfColor.FromRgb(210, 230, 250)));
-            _lblCoverage = MakeResultLine(12.5, FontWeights.SemiBold, new SolidColorBrush(WpfColor.FromRgb(140, 235, 175)));
-            _lblStatus = MakeResultLine(12, FontWeights.SemiBold, new SolidColorBrush(WpfColor.FromRgb(130, 230, 140)));
+            _lblCount = MakeResultLine(13.5, FontWeights.Bold, WpfBrushes.White);
+            _lblRiserPlan = MakeResultLine(12.2, FontWeights.SemiBold, new SolidColorBrush(WpfColor.FromRgb(125, 225, 255)));
+            _lblSpacing = MakeResultLine(12.0, FontWeights.Normal, new SolidColorBrush(WpfColor.FromRgb(210, 230, 250)));
+            _lblCoverage = MakeResultLine(12.0, FontWeights.SemiBold, new SolidColorBrush(WpfColor.FromRgb(140, 235, 175)));
+            _lblStatus = MakeResultLine(11.8, FontWeights.SemiBold, new SolidColorBrush(WpfColor.FromRgb(130, 230, 140)));
 
             resStack.Children.Add(_lblCount);
+            resStack.Children.Add(_lblRiserPlan);
             resStack.Children.Add(_lblSpacing);
             resStack.Children.Add(_lblCoverage);
             resStack.Children.Add(_lblStatus);
@@ -794,111 +841,119 @@ namespace HvacDuctPlugin
 
             _txtMaxSx.TextChanged += (s, e) => RecalculateLive();
             _txtMaxSy.TextChanged += (s, e) => RecalculateLive();
+            _txtRiserCount.TextChanged += (s, e) => RecalculateLive();
+            _txtSubMainSpacing.TextChanged += (s, e) => RecalculateLive();
+            _chkPipes.Checked += (s, e) => UpdateGenerateButtonLabel();
+            _chkPipes.Unchecked += (s, e) => UpdateGenerateButtonLabel();
 
+            UpdateGenerateButtonLabel();
             RecalculateLive();
+        }
+
+        private void UpdateGenerateButtonLabel()
+        {
+            if (_btnGenerate == null) return;
+            _btnGenerate.Content = _chkPipes.IsChecked == true
+                ? "Next — Pick Riser(s) & Draw (تحديد الصواعد والرسم)"
+                : "Draw Sprinkler Heads Only (رسم الرشاشات فقط)";
         }
 
         private void AddFormRow(Grid g, int row, string label, UIElement control)
         {
-            g.RowDefinitions.Add(new RowDefinition { Height = new GridLength(31) });
+            g.RowDefinitions.Add(new RowDefinition { Height = new GridLength(32) });
+
             var tb = new TextBlock
             {
                 Text = label,
                 VerticalAlignment = VerticalAlignment.Center,
-                FontSize = 12.5,
-                Foreground = new SolidColorBrush(WpfColor.FromRgb(225, 230, 238))
+                FontSize = 12,
+                Foreground = new SolidColorBrush(WpfColor.FromRgb(220, 226, 234))
             };
             Grid.SetRow(tb, row);
             Grid.SetColumn(tb, 0);
+            g.Children.Add(tb);
 
+            if (control is FrameworkElement fe)
+                fe.VerticalAlignment = VerticalAlignment.Center;
             Grid.SetRow(control, row);
             Grid.SetColumn(control, 1);
-
-            g.Children.Add(tb);
             g.Children.Add(control);
         }
 
-        private TextBox MakeInputBox(string defaultText)
+        private static TextBox MakeInputBox(string text)
         {
             return new TextBox
             {
-                Text = defaultText,
+                Text = text,
                 Height = 26,
-                VerticalContentAlignment = VerticalAlignment.Center,
-                Padding = new Thickness(6, 0, 6, 0),
+                Padding = new Thickness(6, 2, 6, 2),
                 Background = new SolidColorBrush(WpfColor.FromRgb(42, 48, 58)),
                 Foreground = WpfBrushes.White,
-                BorderBrush = new SolidColorBrush(WpfColor.FromRgb(85, 95, 110))
+                BorderBrush = new SolidColorBrush(WpfColor.FromRgb(85, 98, 118)),
+                FontSize = 12.5
             };
         }
 
-        private CheckBox MakeCheckBox(string text, bool isChecked)
+        private static CheckBox MakeCheckBox(string text, bool isChecked)
         {
             return new CheckBox
             {
                 Content = text,
                 IsChecked = isChecked,
-                Foreground = new SolidColorBrush(WpfColor.FromRgb(220, 225, 235)),
-                FontSize = 12.5,
+                Foreground = new SolidColorBrush(WpfColor.FromRgb(225, 232, 240)),
+                FontSize = 12,
                 Margin = new Thickness(0, 3, 0, 3)
             };
         }
 
-        private TextBlock MakeResultLine(double size, FontWeight weight, Brush brush)
+        private static TextBlock MakeResultLine(double size, FontWeight weight, Brush brush)
         {
             return new TextBlock
             {
                 FontSize = size,
                 FontWeight = weight,
                 Foreground = brush,
-                Margin = new Thickness(0, 2, 0, 2),
-                TextWrapping = TextWrapping.Wrap
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 2, 0, 2)
             };
         }
 
         private void OnHazardChanged(object sender, SelectionChangedEventArgs e)
         {
-            if (_updating) return;
             _updating = true;
-            try
+            switch (_cmbHazard.SelectedIndex)
             {
-                switch (_cmbHazard.SelectedIndex)
-                {
-                    case 0: // Ordinary Hazard
-                        SelectedOptions.HazardName = "Ordinary Hazard";
-                        SelectedOptions.MaxAllowedAreaM2 = 12.1;
-                        SelectedOptions.MaxAllowedSpacingM = 4.6;
-                        _txtTargetArea.Text = "11.0";
-                        _txtMaxSx.Text = "3.35";
-                        _txtMaxSy.Text = "3.30";
-                        break;
-                    case 1: // Light Hazard
-                        SelectedOptions.HazardName = "Light Hazard";
-                        SelectedOptions.MaxAllowedAreaM2 = 18.6;
-                        SelectedOptions.MaxAllowedSpacingM = 4.6;
-                        _txtTargetArea.Text = "16.0";
-                        _txtMaxSx.Text = "4.00";
-                        _txtMaxSy.Text = "4.00";
-                        break;
-                    case 2: // Extra Hazard
-                        SelectedOptions.HazardName = "Extra Hazard";
-                        SelectedOptions.MaxAllowedAreaM2 = 9.3;
-                        SelectedOptions.MaxAllowedSpacingM = 3.7;
-                        _txtTargetArea.Text = "9.0";
-                        _txtMaxSx.Text = "3.00";
-                        _txtMaxSy.Text = "3.00";
-                        break;
-                    default:
-                        SelectedOptions.HazardName = "Custom";
-                        SelectedOptions.MaxAllowedAreaM2 = 21.0;
-                        SelectedOptions.MaxAllowedSpacingM = 4.6;
-                        break;
-                }
+                case 0:
+                    SelectedOptions.HazardName = "Ordinary Hazard";
+                    SelectedOptions.MaxAllowedAreaM2 = 12.1;
+                    SelectedOptions.MaxAllowedSpacingM = 4.6;
+                    _txtTargetArea.Text = "11.0";
+                    _txtMaxSx.Text = "3.35";
+                    _txtMaxSy.Text = "3.30";
+                    break;
+                case 1:
+                    SelectedOptions.HazardName = "Light Hazard";
+                    SelectedOptions.MaxAllowedAreaM2 = 18.6;
+                    SelectedOptions.MaxAllowedSpacingM = 4.6;
+                    _txtTargetArea.Text = "16.0";
+                    _txtMaxSx.Text = "4.00";
+                    _txtMaxSy.Text = "4.00";
+                    break;
+                case 2:
+                    SelectedOptions.HazardName = "Extra Hazard";
+                    SelectedOptions.MaxAllowedAreaM2 = 9.3;
+                    SelectedOptions.MaxAllowedSpacingM = 3.7;
+                    _txtTargetArea.Text = "8.8";
+                    _txtMaxSx.Text = "3.00";
+                    _txtMaxSy.Text = "2.95";
+                    break;
+                default:
+                    SelectedOptions.HazardName = "Custom";
+                    SelectedOptions.MaxAllowedAreaM2 = 21.0;
+                    SelectedOptions.MaxAllowedSpacingM = 4.6;
+                    break;
             }
-            finally
-            {
-                _updating = false;
-            }
+            _updating = false;
             RecalculateLive();
         }
 
@@ -921,31 +976,39 @@ namespace HvacDuctPlugin
 
             double maxSx = ParseDouble(_txtMaxSx.Text, 3.35);
             double maxSy = ParseDouble(_txtMaxSy.Text, 3.30);
+            int nRisers = Math.Max(1, Math.Min(6, (int)Math.Round(ParseDouble(_txtRiserCount.Text, 1.0))));
+            double subSpM = Math.Max(6.0, Math.Min(30.0, ParseDouble(_txtSubMainSpacing.Text, 15.0)));
 
-            LatestCalculation = SprinklerPolygonCalculator.ComputeGridExactSpacing(_poly, maxSx, maxSy);
+            LatestCalculation = SprinklerPolygonCalculator.ComputeGridExactSpacingAligned(_poly, maxSx, maxSy, 0.0, _mmPerDrwUnit);
             var c = LatestCalculation;
 
-            _lblArea.Text = $"Selected Polyline Area: {c.RoomAreaM2:0.00} m²   |   Room Size: {c.BoxWidthM:0.00} m × {c.BoxHeightM:0.00} m";
-            _lblCount.Text = $"Total Sprinklers: {c.TotalCount} Nos ({c.Cols} Cols × {c.Rows} Rows)  |  Exact Sx = {maxSx:0.00} m × Sy = {maxSy:0.00} m";
-            _lblSpacing.Text = $"Calculated Wall Distance (مسافة الجدران): Wall X = {c.WallDistXM:0.00} m ({c.WallOffsetXCm:0.#} cm)  |  Wall Y = {c.WallDistYM:0.00} m ({c.WallOffsetYCm:0.#} cm)";
-            _lblCoverage.Text = $"Coverage per Sprinkler: {c.CoveragePerSprinklerM2:0.00} m²/spk   (Max Wall ≤ S/2: {maxSx * 0.5:0.00}m / {maxSy * 0.5:0.00}m)";
+            int basePerRiser = nRisers > 0 ? (c.TotalCount / nRisers) : c.TotalCount;
+            int rem = nRisers > 0 ? (c.TotalCount % nRisers) : 0;
+            var parts = new List<string>();
+            for (int i = 0; i < nRisers; i++)
+                parts.Add((basePerRiser + (i < rem ? 1 : 0)).ToString(CultureInfo.InvariantCulture));
+            double areaPerRiser = nRisers > 0 ? (c.RoomAreaM2 / nRisers) : c.RoomAreaM2;
 
-            // NFPA 13 / SBC 801 Compliance Check
+            _lblArea.Text = $"Selected Polyline Area: {c.RoomAreaM2:0.00} m²   |   Room Size: {c.BoxWidthM:0.00} m × {c.BoxHeightM:0.00} m";
+            _lblCount.Text = $"Total Sprinklers: {c.TotalCount} Nos ({c.Cols} Cols × {c.Rows} Rows)  |  Sx = {maxSx:0.00} m × Sy = {maxSy:0.00} m";
+            _lblRiserPlan.Text = $"Equal Riser Split ({nRisers} Riser(s)): [{string.Join(" + ", parts)}] Spk (~{areaPerRiser:0} m²/Riser)  |  Sub-Mains every {subSpM:0.#} m";
+            _lblSpacing.Text = $"Wall Distance: Wall X = {c.WallDistXM:0.00} m ({c.WallOffsetXCm:0.#} cm)  |  Wall Y = {c.WallDistYM:0.00} m ({c.WallOffsetYCm:0.#} cm)";
+            _lblCoverage.Text = $"Coverage: {c.CoveragePerSprinklerM2:0.00} m²/spk  |  Tree: Riser → ZCV → Feed Main → Sub-Mains ({subSpM:0.#}m) → Branches";
+
+            double maxZoneArea = SelectedOptions.HazardName.ToUpperInvariant().Contains("EXTRA") ? 2323.0 : 4831.0;
             var warnings = new List<string>();
             if (c.TotalCount == 0)
-                warnings.Add("No sprinklers fit inside boundary — reduce wall offset.");
+                warnings.Add("No sprinklers fit inside boundary.");
+            if (areaPerRiser > maxZoneArea + 1.0)
+                warnings.Add($"Zone area ({areaPerRiser:0} m²) > NFPA 13 limit ({maxZoneArea:0} m²) — increase Risers to {(int)Math.Ceiling(c.RoomAreaM2 / maxZoneArea)}");
             if (c.Cols > 1 && c.ActualSxM < 1.80)
-                warnings.Add($"Sx ({c.ActualSxM:0.00}m) < 1.80m min spacing (Cold Soldering risk)");
+                warnings.Add($"Sx ({c.ActualSxM:0.00}m) < 1.80m (Cold Soldering)");
             if (c.Rows > 1 && c.ActualSyM < 1.80)
-                warnings.Add($"Sy ({c.ActualSyM:0.00}m) < 1.80m min spacing (Cold Soldering risk)");
+                warnings.Add($"Sy ({c.ActualSyM:0.00}m) < 1.80m (Cold Soldering)");
             if (c.ActualSxM > SelectedOptions.MaxAllowedSpacingM + 0.01 || c.ActualSyM > SelectedOptions.MaxAllowedSpacingM + 0.01)
                 warnings.Add($"Spacing exceeds max {SelectedOptions.MaxAllowedSpacingM:0.0}m");
-            if (c.WallDistXM > maxSx * 0.5 + 0.01)
-                warnings.Add($"Wall X ({c.WallDistXM:0.00}m) > Sx/2 ({maxSx * 0.5:0.00}m)");
-            if (c.WallDistYM > maxSy * 0.5 + 0.01)
-                warnings.Add($"Wall Y ({c.WallDistYM:0.00}m) > Sy/2 ({maxSy * 0.5:0.00}m)");
             if (c.CoveragePerSprinklerM2 > SelectedOptions.MaxAllowedAreaM2 + 0.05)
-                warnings.Add($"Coverage {c.CoveragePerSprinklerM2:0.00} m² exceeds max {SelectedOptions.MaxAllowedAreaM2:0.0} m²");
+                warnings.Add($"Coverage {c.CoveragePerSprinklerM2:0.00} m² > max {SelectedOptions.MaxAllowedAreaM2:0.0} m²");
 
             if (warnings.Count == 0)
             {
@@ -954,7 +1017,7 @@ namespace HvacDuctPlugin
             }
             else
             {
-                _lblStatus.Text = "Warning: " + string.Join(" | ", warnings);
+                _lblStatus.Text = "Note: " + string.Join(" | ", warnings);
                 _lblStatus.Foreground = new SolidColorBrush(WpfColor.FromRgb(255, 175, 95));
             }
         }
@@ -969,7 +1032,13 @@ namespace HvacDuctPlugin
             SelectedOptions.ShowCoverageCircles = _chkCoverage.IsChecked == true;
             SelectedOptions.AutoDrawPipes = _chkPipes.IsChecked == true;
             SelectedOptions.DoubleLinePipes = _chkDoubleLine.IsChecked == true;
+            SelectedOptions.PlaceZcvAndTdv = _chkZcvTdv.IsChecked == true;
             SelectedOptions.InsertSummaryBox = _chkSummary.IsChecked == true;
+
+            SelectedOptions.RiserCount = Math.Max(1, Math.Min(6, (int)Math.Round(ParseDouble(_txtRiserCount.Text, 1.0))));
+            SelectedOptions.SubMainSpacingM = Math.Max(6.0, Math.Min(30.0, ParseDouble(_txtSubMainSpacing.Text, 15.0)));
+            SelectedOptions.MinSubMainDnMm = _cmbSubMainDn.SelectedIndex == 0 ? 80.0 : (_cmbSubMainDn.SelectedIndex == 1 ? 65.0 : 0.0);
+            SelectedOptions.SplitAxisMode = Math.Max(0, _cmbSplitMode.SelectedIndex);
 
             RecalculateLive();
             DialogResult = true;
@@ -985,20 +1054,32 @@ namespace HvacDuctPlugin
     }
 
     /// <summary>
-    /// الأمر الرئيسي لتوزيع شبكة الرشاشات أوتوماتيكياً داخل أي Polyline مغلق
+    /// الأمر الرئيسي لتوزيع شبكة الرشاشات أوتوماتيكياً داخل أي Polyline مغلق مع تعدد الصواعد المتساوي والتفريع كل 10–20 م
     /// </summary>
     public class FireSprinklerAutoLayoutCommand
     {
+        private class RiserZoneReport
+        {
+            public int RiserNo;
+            public int SprinklerCount;
+            public double ApproxAreaM2;
+            public double FeedMainDn;
+            public int SubMainCount;
+            public int BranchLineCount;
+            public int CrossCount;
+        }
+
         [CommandMethod("AUTO_SPRINKLER_LAYOUT")]
         public void RunAutoSprinklerLayout()
         {
-
             if (!LicenseGuard.EnsureAuthorized()) return;
             Document doc = AcadApp.DocumentManager.MdiActiveDocument;
             Database db = doc.Database;
             Editor ed = doc.Editor;
 
+            PipeCatalog.EnsurePipeLayersExist(db);
             PipeAccessoriesBuilder.EnsureLayersExist(db);
+            FireSuppressionBuilder.EnsureLayersExist(db);
 
             var peo = new PromptEntityOptions("\nSelect closed Polyline boundary for sprinkler zone: ");
             peo.SetRejectMessage("\nPlease select a Polyline (PLINE / RECTANG).");
@@ -1020,14 +1101,18 @@ namespace HvacDuctPlugin
                 tr.Commit();
             }
 
-            if (SprinklerPolygonCalculator.ComputeAreaM2(polyPts) < 0.5)
+            SprinklerPolygonCalculator.GetBounds(polyPts, out double bMinX, out double bMinY, out double bMaxX, out double bMaxY);
+            double sampleSpan = Math.Max(bMaxX - bMinX, bMaxY - bMinY);
+            DrawingUnitContext units = DrawingUnitContext.Resolve(db, RevitRoomSettings.Current.UnitOverride, sampleSpan);
+
+            double realAreaM2 = SprinklerPolygonCalculator.ComputeAreaM2(polyPts) * units.MmPerDrawingUnit * units.MmPerDrawingUnit;
+            if (realAreaM2 < 0.5)
             {
-                ed.WriteMessage("\nSelected polyline area is too small (< 0.5 m²). Ensure drawing units are in mm.");
+                ed.WriteMessage("\nSelected polyline area is too small (< 0.5 m²).");
                 return;
             }
 
-            // فتح التبويب/النافذة التفاعلية للحسابات المباشرة
-            var dlg = new SprinklerLayoutDialog(polyPts);
+            var dlg = new SprinklerLayoutDialog(polyPts, units.MmPerDrawingUnit);
             bool? ok = AcadApp.ShowModalWindow(dlg);
             if (ok != true || dlg.LatestCalculation == null || dlg.LatestCalculation.TotalCount == 0)
                 return;
@@ -1035,76 +1120,185 @@ namespace HvacDuctPlugin
             var calc = dlg.LatestCalculation;
             var opt = dlg.SelectedOptions;
 
-            CommitSprinklerNetwork(db, polyPts, calc, opt);
+            var risers = new List<Point3d>();
+            if (opt.AutoDrawPipes)
+            {
+                int nR = Math.Max(1, Math.Min(6, opt.RiserCount));
+                for (int r = 1; r <= nR; r++)
+                {
+                    var ppo = new PromptPointOptions(
+                        $"\nPick location for Fire Riser #{r} of {nR} (حدد مكان الصاعد رقم {r} — أو Enter للموقع التلقائي): ")
+                    {
+                        AllowNone = true
+                    };
+                    PromptPointResult ppr = ed.GetPoint(ppo);
+                    if (ppr.Status == PromptStatus.Cancel) return;
+                    if (ppr.Status == PromptStatus.OK)
+                    {
+                        risers.Add(new Point3d(ppr.Value.X, ppr.Value.Y, 0.0));
+                    }
+                    else
+                    {
+                        double t = (r - 0.5) / nR;
+                        double rx = bMinX + (bMaxX - bMinX) * t;
+                        double ry = bMinY + units.MmToDrw(350.0);
+                        risers.Add(new Point3d(rx, ry, 0.0));
+                    }
+                }
+            }
+
+            var reports = CommitSprinklerNetwork(db, polyPts, calc, opt, risers, units);
+
+            string splitSummary = reports.Count > 0
+                ? string.Join(" | ", reports.Select(rp => $"Riser #{rp.RiserNo}: {rp.SprinklerCount} Spk ({rp.SubMainCount} Sub-Mains, {rp.BranchLineCount} Branches)"))
+                : $"{calc.TotalCount} Spk";
 
             ed.WriteMessage(
-                $"\n[Auto Sprinkler Layout] Placed {calc.TotalCount} {opt.SpkType} sprinklers " +
-                $"(Area={calc.RoomAreaM2:0.0} m², Offset={opt.WallOffsetCm:0} cm, " +
-                $"Sx={calc.ActualSxM:0.00}m, Sy={calc.ActualSyM:0.00}m, {calc.CoveragePerSprinklerM2:0.00} m²/spk).");
+                $"\n[Auto Sprinkler Layout] Done! Total={calc.TotalCount} {opt.SpkType} sprinklers " +
+                $"(Area={calc.RoomAreaM2:0.0} m², Sx={calc.ActualSxM:0.00}m × Sy={calc.ActualSyM:0.00}m, Sub-Main Spacing={opt.SubMainSpacingM:0.#}m) -> {splitSummary}");
         }
 
-        private void CommitSprinklerNetwork(
+        private List<RiserZoneReport> CommitSprinklerNetwork(
             Database db,
             List<Point2d> polyPts,
             SprinklerGridCalculation calc,
-            SprinklerLayoutOptions opt)
+            SprinklerLayoutOptions opt,
+            List<Point3d> risers,
+            DrawingUnitContext units)
         {
+            var reports = new List<RiserZoneReport>();
+            double blkScale = units.MmToDrw(1.0);
+            Scale3d blkSc3 = new Scale3d(blkScale, blkScale, blkScale);
+            double Mm(double mm) => units.MmToDrw(mm);
+
             double covRadiusMm = opt.ShowCoverageCircles
                 ? Math.Sqrt(Math.Max(1.0, calc.CoveragePerSprinklerM2) / Math.PI) * 1000.0
                 : 0.0;
 
             string spkBlkName = $"MEP_SPK_{opt.SpkType}_{covRadiusMm:0}";
+            string pipeLayer = PipeCatalog.GetLayerName(PipeMaterial.SteelFire, "FF");
+
+            List<List<Point2d>> equalZones;
+            List<List<Point2d>> dividerPolys;
+            if (opt.AutoDrawPipes && risers != null && risers.Count >= 1)
+            {
+                equalZones = PartitionSprinklersEqually(
+                    calc.Points, polyPts, risers, opt.MaxSpacingXM, opt.MaxSpacingYM, opt.SplitAxisMode, units,
+                    out dividerPolys);
+            }
+            else
+            {
+                equalZones = new List<List<Point2d>> { new List<Point2d>(calc.Points) };
+                dividerPolys = new List<List<Point2d>>();
+            }
 
             using (Transaction tr = db.TransactionManager.StartTransaction())
             {
                 ObjectId blkDefId = DuctTerminalsCommands.GetOrCreateBlock(
                     tr, db, spkBlkName,
                     () => PipeAccessoriesBuilder.BuildSprinklerLocal(opt.SpkType, covRadiusMm, isPreview: false));
+                ObjectId riserBlkId = DuctTerminalsCommands.GetOrCreateBlock(
+                    tr, db, "PIPE_RISER_FF_DN100",
+                    () => PipeAccessoriesBuilder.BuildRiserLocal(PipeRiserType.UP, PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, 100.0), isPreview: false));
+                ObjectId zcvBlkId = DuctTerminalsCommands.GetOrCreateBlock(
+                    tr, db, "PIPE_FF_ZCV",
+                    () => PipeAccessoriesBuilder.BuildFireEquipLocal(FireEquipType.ZCV, isPreview: false));
+                ObjectId tdvBlkId = DuctTerminalsCommands.GetOrCreateBlock(
+                    tr, db, "PIPE_FV_TDV_25",
+                    () => FireSuppressionBuilder.BuildFireValveLocal(FireValveType.TDV, PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, 25.0), isPreview: false));
 
                 BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
 
-                // 1. إدراج جميع الرشاشات داخل حدود الـ Polyline مع XData كاملة للـ Legend والـ BOQ
-                foreach (Point2d pt in calc.Points)
+                if (dividerPolys.Count > 0)
                 {
-                    var blkRef = new BlockReference(new Point3d(pt.X, pt.Y, 0.0), blkDefId)
+                    EnsureZoneDividerLayer(tr, db);
+                    for (int d = 0; d < dividerPolys.Count; d++)
                     {
-                        Layer = PipeAccessoriesBuilder.SprinklerLayer
-                    };
-                    space.AppendEntity(blkRef);
-                    tr.AddNewlyCreatedDBObject(blkRef, true);
+                        var dPts = dividerPolys[d];
+                        if (dPts.Count < 2) continue;
+                        var dPl = new DbPolyline(dPts.Count);
+                        for (int k = 0; k < dPts.Count; k++)
+                            dPl.AddVertexAt(k, dPts[k], 0.0, Mm(45.0), Mm(45.0));
+                        dPl.Layer = "P-FIRE-ZONE-DIV";
+                        dPl.ColorIndex = 2;
+                        space.AppendEntity(dPl);
+                        tr.AddNewlyCreatedDBObject(dPl, true);
 
-                    PipeAccessoryXDataHelper.Attach(
-                        tr, db, blkRef, "SPRINKLER", opt.SpkType.ToString(),
-                        $"SPK-{opt.SpkType}", covRadiusMm, calc.CoveragePerSprinklerM2);
+                        Point2d topPt = dPts[dPts.Count - 1];
+                        var divTag = new MText
+                        {
+                            Layer = "P-FIRE-ZONE-DIV",
+                            Location = new Point3d(topPt.X, topPt.Y + Mm(380.0), 0.0),
+                            TextHeight = Mm(140.0),
+                            Attachment = AttachmentPoint.BottomCenter,
+                            ColorIndex = 2,
+                            Contents = $"◀ ZONE {d + 1} | ZONE {d + 2} ▶\\PEQUAL RISER BOUNDARY"
+                        };
+                        space.AppendEntity(divTag);
+                        tr.AddNewlyCreatedDBObject(divTag, true);
+                    }
                 }
 
-                // 2. رسم شبكة مواسير الفروع والخط الرئيسي بأكواع ومشتركات ومساليب هندسية دقيقة حسب NFPA 13
-                if (opt.AutoDrawPipes && calc.RowGroups.Count > 0)
+                for (int zIdx = 0; zIdx < equalZones.Count; zIdx++)
                 {
-                    BuildEngineeredSprinklerPiping(tr, db, space, polyPts, calc, opt);
+                    var zPts = equalZones[zIdx];
+                    foreach (Point2d pt in zPts)
+                    {
+                        var blkRef = new BlockReference(new Point3d(pt.X, pt.Y, 0.0), blkDefId)
+                        {
+                            Layer = PipeAccessoriesBuilder.SprinklerLayer,
+                            ScaleFactors = blkSc3
+                        };
+                        space.AppendEntity(blkRef);
+                        tr.AddNewlyCreatedDBObject(blkRef, true);
+
+                        PipeAccessoryXDataHelper.Attach(
+                            tr, db, blkRef, "SPRINKLER", opt.SpkType.ToString(),
+                            $"SPK-Z{zIdx + 1}-{opt.SpkType}", covRadiusMm, calc.CoveragePerSprinklerM2);
+                    }
+
+                    if (opt.AutoDrawPipes && risers != null && zIdx < risers.Count && zPts.Count > 0)
+                    {
+                        double zoneAreaM2 = calc.TotalCount > 0
+                            ? calc.RoomAreaM2 * ((double)zPts.Count / calc.TotalCount)
+                            : 0.0;
+
+                        var rp = BuildThreeTierZonePiping(
+                            tr, db, space,
+                            zIdx + 1, risers[zIdx], zPts, polyPts, zoneAreaM2,
+                            opt, pipeLayer, riserBlkId, zcvBlkId, tdvBlkId, blkSc3, units);
+                        reports.Add(rp);
+                    }
                 }
 
-                // 3. كتابة بطاقة ملخص الحسابات بجانب حدود الـ Polyline
                 if (opt.InsertSummaryBox)
                 {
                     SprinklerPolygonCalculator.GetBounds(polyPts, out double minX, out double minY, out double maxX, out double maxY);
-                    Point3d notePos = new Point3d(maxX + 450.0, maxY, 0.0);
+                    Point3d notePos = new Point3d(maxX + Mm(550.0), maxY, 0.0);
 
-                    string summaryText =
-                        $"SPRINKLER ZONE SUMMARY ({opt.HazardName})\\P" +
-                        $"Area: {calc.RoomAreaM2:0.00} m² ({calc.BoxWidthM:0.0}m x {calc.BoxHeightM:0.0}m)\\P" +
-                        $"Exact Spacing (User): Sx={calc.ActualSxM:0.00}m x Sy={calc.ActualSyM:0.00}m\\P" +
-                        $"Wall Distance: X={calc.WallDistXM:0.00}m ({calc.WallOffsetXCm:0.#}cm) | Y={calc.WallDistYM:0.00}m ({calc.WallOffsetYCm:0.#}cm)\\P" +
-                        $"Sprinklers: {calc.TotalCount} Nos ({opt.SpkType})\\P" +
-                        $"Coverage: {calc.CoveragePerSprinklerM2:0.00} m²/Spk";
+                    var summaryLines = new List<string>
+                    {
+                        $"AUTO SPRINKLER MULTI-RISER SUMMARY ({opt.HazardName})",
+                        $"Total Area: {calc.RoomAreaM2:0.00} m² ({calc.BoxWidthM:0.0}m × {calc.BoxHeightM:0.0}m) | Units: {units.UnitLabel}",
+                        $"Exact Spacing: Sx={calc.ActualSxM:0.00}m × Sy={calc.ActualSyM:0.00}m | Coverage: {calc.CoveragePerSprinklerM2:0.00} m²/Spk",
+                        $"Total Sprinklers: {calc.TotalCount} Nos ({opt.SpkType}) | Sub-Main Spacing: {opt.SubMainSpacingM:0.#} m",
+                        "Hydraulic Tree: Riser → ZCV → Feed Main → Sub-Mains → Branch Lines (No direct heads on Feed Main)"
+                    };
+
+                    foreach (var rp in reports)
+                    {
+                        summaryLines.Add(
+                            $"• RISER #{rp.RiserNo:00}: {rp.SprinklerCount} Spk (~{rp.ApproxAreaM2:0} m²) | Feed Main {FormatDnInch(rp.FeedMainDn)} | " +
+                            $"{rp.SubMainCount} Sub-Main(s) | {rp.BranchLineCount} Branch Lines ({rp.CrossCount} Crosses)");
+                    }
 
                     var mtext = new MText
                     {
                         Layer = PipeCatalog.PipeTagLayer,
                         Location = notePos,
-                        TextHeight = 140.0,
+                        TextHeight = Mm(135.0),
                         Attachment = AttachmentPoint.TopLeft,
-                        Contents = summaryText
+                        Contents = string.Join("\\P", summaryLines)
                     };
                     space.AppendEntity(mtext);
                     tr.AddNewlyCreatedDBObject(mtext, true);
@@ -1112,278 +1306,938 @@ namespace HvacDuctPlugin
 
                 tr.Commit();
             }
+
+            return reports;
         }
 
-        /// <summary>
-        /// يبني شبكة المواسير الأوتوماتيكية (Cross Main + Branch Lines) بكيعان 90° حقيقية ومشتركات Tee بأقواس ناعمة ومساليب عند تغير القطر
-        /// </summary>
-        private void BuildEngineeredSprinklerPiping(
-            Transaction tr,
-            Database db,
-            BlockTableRecord space,
+        private static List<List<Point2d>> PartitionSprinklersEqually(
+            List<Point2d> allPts,
             List<Point2d> polyPts,
-            SprinklerGridCalculation calc,
-            SprinklerLayoutOptions opt)
+            List<Point3d> risers,
+            double sxM,
+            double syM,
+            int splitAxisMode,
+            DrawingUnitContext units,
+            out List<List<Point2d>> dividerPolys)
         {
-            SprinklerPolygonCalculator.GetBounds(polyPts, out double minX, out double minY, out double maxX, out double maxY);
+            int nR = Math.Max(1, risers.Count);
+            var zones = new List<List<Point2d>>(nR);
+            for (int i = 0; i < nR; i++) zones.Add(new List<Point2d>());
+            var divs = new List<List<Point2d>>();
+            dividerPolys = divs;
 
-            string pipeLayer = PipeCatalog.GetLayerName(PipeMaterial.SteelFire, "FF");
-            var rows = calc.RowGroups
-                .Select(g => g.OrderBy(p => p.X).ToList())
-                .Where(g => g.Count > 0)
-                .OrderBy(g => g[0].Y)
-                .ToList();
-
-            int numRows = rows.Count;
-            if (numRows == 0) return;
-
-            // حساب العدد التراكمي للرشاشات وأقطار الخط الرئيسي (من الأعلى للأسفل)
-            var branchDns = new double[numRows];
-            var mainDnBelow = new double[numRows];
-            int cumSpk = 0;
-            for (int r = numRows - 1; r >= 0; r--)
+            if (allPts == null || allPts.Count == 0) return zones;
+            if (nR == 1)
             {
-                int rowCount = rows[r].Count;
-                branchDns[r] = SprinklerPolygonCalculator.GetNfpaPipeDn(rowCount, opt.HazardName);
-                cumSpk += rowCount;
-                mainDnBelow[r] = Math.Max(branchDns[r], SprinklerPolygonCalculator.GetNfpaPipeDn(cumSpk, opt.HazardName));
+                zones[0].AddRange(allPts);
+                return zones;
             }
 
-            double maxMainOd = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, mainDnBelow[0]);
-            double minSpkX = rows.Min(g => g[0].X);
+            SprinklerPolygonCalculator.GetBounds(polyPts, out double pMinX, out double pMinY, out double pMaxX, out double pMaxY);
+            double boxW = pMaxX - pMinX;
+            double boxH = pMaxY - pMinY;
 
-            // ضبط موقع الخط الرئيسي mainX بذكاء ليبقى داخل حدود الغرفة وبمسافة كافية قبل أول رشاش لتركيب المشترك والكوع بنظافة
-            double idealMainX = minSpkX - Math.Max(300.0, maxMainOd * 2.2);
-            double minAllowedX = minX + (maxMainOd * 0.65) + 45.0;
-            double mainX = Math.Max(minAllowedX, idealMainX);
-            if (mainX > minSpkX - 180.0)
-                mainX = minSpkX - Math.Max(220.0, maxMainOd * 1.6);
+            double rSpanX = risers.Max(p => p.X) - risers.Min(p => p.X);
+            double rSpanY = risers.Max(p => p.Y) - risers.Min(p => p.Y);
 
-            // تحديد نقاط اتصال بداية ونهاية كل قطعة على الخط الرئيسي (Cross Main)
-            var nodeBottomY = new double[numRows];
-            var nodeTopY = new double[numRows];
-            var branchStartX = new double[numRows];
-
-            for (int r = 0; r < numRows; r++)
+            bool splitAlongX;
+            if (splitAxisMode == 1)
+                splitAlongX = true;
+            else if (splitAxisMode == 2)
+                splitAlongX = false;
+            else
             {
-                double rowY = rows[r][0].Y;
-                double firstSpkX = rows[r][0].X;
-                double mainDn = mainDnBelow[r];
-                double mainOd = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, mainDn);
-                double brDn = branchDns[r];
-                double brOd = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, brDn);
+                if (Math.Max(rSpanX, rSpanY) > units.MmToDrw(2000.0))
+                    splitAlongX = rSpanX >= rSpanY;
+                else
+                    splitAlongX = boxW >= boxH;
+            }
 
-                if (r == numRows - 1)
+            var orderedRisers = risers
+                .Select((pt, idx) => new { Pt = pt, OrigIdx = idx, Key = splitAlongX ? pt.X : pt.Y })
+                .OrderBy(x => x.Key)
+                .ToList();
+
+            double stripTol = units.MmToDrw(Math.Max((splitAlongX ? sxM : syM) * 1000.0 * 0.42, 450.0));
+            var sortedRaw = allPts.OrderBy(p => splitAlongX ? p.X : p.Y).ToList();
+
+            var strips = new List<(double MeanKey, List<Point2d> Pts)>();
+            foreach (Point2d pt in sortedRaw)
+            {
+                double kv = splitAlongX ? pt.X : pt.Y;
+                if (strips.Count == 0 || Math.Abs(kv - strips[strips.Count - 1].MeanKey) > stripTol)
                 {
-                    // أعلى صف: كوع 90° مقوس يربط الخط الرئيسي بالفرع العلوي مباشرة (بدون أي تقاطع حاد)
-                    double availX = Math.Max(60.0, firstSpkX - mainX - 70.0);
-                    double desiredRc = Math.Max(mainOd * 1.25, mainOd * 0.80);
-                    double rc = Math.Min(desiredRc, availX);
-                    rc = Math.Max(rc, opt.DoubleLinePipes ? mainOd * 0.62 : 35.0);
-
-                    Point3d corner = new Point3d(mainX, rowY, 0.0);
-                    Point3d t1 = new Point3d(mainX, rowY - rc, 0.0);
-                    Point3d t2 = new Point3d(mainX + rc, rowY, 0.0);
-
-                    var elbowEnts = new List<Entity>();
-                    PipeGeometryBuilder.BuildPipeElbow(
-                        elbowEnts,
-                        Vector3d.YAxis,
-                        Vector3d.XAxis,
-                        t1, t2,
-                        mainOd, rc,
-                        PipeMaterial.SteelFire, pipeLayer,
-                        opt.DoubleLinePipes, isPreview: false, previewColor: 1);
-
-                    AppendEntities(tr, space, elbowEnts);
-
-                    nodeBottomY[r] = t1.Y;
-                    nodeTopY[r] = rowY;
-                    branchStartX[r] = t2.X;
-
-                    // لو قطر الكوع العلوي أكبر من قطر الفرع نركب مسلوباً متماثلاً بعد الكوع مباشرة
-                    if (Math.Abs(mainDn - brDn) > 0.5)
-                    {
-                        double redLen = Math.Min(Math.Max(80.0, Math.Abs(mainOd - brOd) * 2.0), Math.Max(55.0, firstSpkX - t2.X - 65.0));
-                        if (redLen >= 50.0 && t2.X + redLen < firstSpkX - 45.0)
-                        {
-                            var redEnts = new List<Entity>();
-                            PipeGeometryBuilder.BuildPipeReducer(
-                                redEnts,
-                                new Point3d(t2.X, rowY, 0.0),
-                                new Point3d(t2.X + redLen, rowY, 0.0),
-                                Vector3d.XAxis,
-                                mainOd, brOd,
-                                pipeLayer, opt.DoubleLinePipes, isPreview: false, previewColor: 1);
-                            AppendEntities(tr, space, redEnts);
-                            branchStartX[r] = t2.X + redLen;
-                        }
-                    }
+                    strips.Add((kv, new List<Point2d> { pt }));
                 }
                 else
                 {
-                    // جميع الصفوف الوسطى والسفلية: مشترك 90° هندسي (Tee بأقواس ناعمة + 3 كوبلنج جروفد)
-                    Point3d teeCenter = new Point3d(mainX, rowY, 0.0);
-                    var teeEnts = new List<Entity>();
-                    PipeTeeMetrics tm = PipeGeometryBuilder.BuildPipeTee90(
-                        teeEnts,
-                        teeCenter,
-                        Vector3d.YAxis,
-                        Vector3d.XAxis,
-                        mainOd,
-                        brOd,
-                        pipeLayer,
-                        opt.DoubleLinePipes,
-                        isPreview: false,
-                        previewColor: 1);
-
-                    AppendEntities(tr, space, teeEnts);
-
-                    nodeBottomY[r] = rowY - tm.BodyHalfLen;
-                    nodeTopY[r] = rowY + tm.BodyHalfLen;
-                    branchStartX[r] = mainX + tm.BranchOutletDist;
+                    var cur = strips[strips.Count - 1];
+                    cur.Pts.Add(pt);
+                    double newMean = cur.Pts.Average(q => splitAlongX ? q.X : q.Y);
+                    strips[strips.Count - 1] = (newMean, cur.Pts);
                 }
             }
 
-            // رسم وصلات الخط الرئيسي (Cross Main) بين المشتركات والكوع العلوي + مسلوب عند كل تغير قطر
-            for (int r = 0; r < numRows - 1; r++)
+            var orderedAll = new List<(Point2d Pt, int StripIdx, double StripKey, double PerpCoord)>(allPts.Count);
+            for (int si = 0; si < strips.Count; si++)
             {
-                double segDn = mainDnBelow[r + 1];
-                double segOd = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, segDn);
-                double prevTeeDn = mainDnBelow[r];
-                double prevTeeOd = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, prevTeeDn);
-
-                double yStart = nodeTopY[r];
-                double yEnd = nodeBottomY[r + 1];
-                if (yEnd <= yStart + 5.0) continue;
-
-                // إذا قلّ قطر الخط الرئيسي بعد المشترك نركّب مسلوباً متماثلاً فوق المشترك مباشرة
-                if (Math.Abs(prevTeeDn - segDn) > 0.5)
-                {
-                    double redLen = Math.Max(90.0, Math.Abs(prevTeeOd - segOd) * 2.2);
-                    if (yEnd - yStart > redLen + 40.0)
-                    {
-                        var redEnts = new List<Entity>();
-                        PipeGeometryBuilder.BuildPipeReducer(
-                            redEnts,
-                            new Point3d(mainX, yStart, 0.0),
-                            new Point3d(mainX, yStart + redLen, 0.0),
-                            Vector3d.YAxis,
-                            prevTeeOd, segOd,
-                            pipeLayer, opt.DoubleLinePipes, isPreview: false, previewColor: 1);
-                        AppendEntities(tr, space, redEnts);
-                        yStart += redLen;
-                    }
-                }
-
-                PipeGeometryBuilder.AppendStraightPipeSegment(
-                    tr, db, space,
-                    new Point3d(mainX, yStart, 0.0),
-                    new Point3d(mainX, yEnd, 0.0),
-                    PipeMaterial.SteelFire, "FF", segDn,
-                    opt.PipeElevationMm, opt.DoubleLinePipes, addTag: true, invertTagSide: false);
+                var stPts = strips[si].Pts.OrderBy(q => splitAlongX ? q.Y : q.X).ToList();
+                foreach (var pt in stPts)
+                    orderedAll.Add((pt, si, strips[si].MeanKey, splitAlongX ? pt.Y : pt.X));
             }
 
-            // رسم وصلة التغذية السفلية للخط الرئيسي بفلانشة جاهزة للربط مع الـ ZCV
-            double feedMainDn = mainDnBelow[0];
-            double feedMainOd = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, feedMainDn);
-            double feedStubLen = Math.Max(320.0, feedMainOd * 2.5);
-            Point3d feedEnd = new Point3d(mainX, nodeBottomY[0] - feedStubLen, 0.0);
-            Point3d feedStart = new Point3d(mainX, nodeBottomY[0], 0.0);
+            int total = orderedAll.Count;
+            int baseCount = total / nR;
+            int remainder = total % nR;
+            int cursor = 0;
+            double pad = units.MmToDrw(350.0);
 
-            PipeGeometryBuilder.AppendStraightPipeSegment(
-                tr, db, space,
-                feedEnd, feedStart,
-                PipeMaterial.SteelFire, "FF", feedMainDn,
-                opt.PipeElevationMm, opt.DoubleLinePipes, addTag: false);
-
-            var endFlange = new List<Entity>();
-            PipeGeometryBuilder.AddCouplingHub(
-                endFlange, feedEnd, Vector3d.YAxis, feedMainOd, pipeLayer, opt.DoubleLinePipes, isPreview: false, previewColor: 1);
-            AppendEntities(tr, space, endFlange);
-
-            // رسم كل فرع أفقي (Branch Line) من مخرج المشترك/الكوع حتى آخر رشاش مع مسلوب أوتوماتيكي عند كل تدرج قطر
-            for (int r = 0; r < numRows; r++)
+            for (int ri = 0; ri < nR; ri++)
             {
-                var rowPts = rows[r];
-                double rowY = rowPts[0].Y;
-                double curStartX = branchStartX[r];
+                int take = baseCount + (ri < remainder ? 1 : 0);
+                int targetRiserIdx = orderedRisers[ri].OrigIdx;
 
-                // أول قطعة من مخرج المشترك/الكوع حتى أول رشاش
-                double firstX = rowPts[0].X;
-                if (firstX > curStartX + 4.0)
+                for (int k = 0; k < take && cursor < total; k++, cursor++)
+                    zones[targetRiserIdx].Add(orderedAll[cursor].Pt);
+
+                if (ri < nR - 1 && cursor > 0 && cursor < total)
                 {
-                    PipeGeometryBuilder.AppendStraightPipeSegment(
-                        tr, db, space,
-                        new Point3d(curStartX, rowY, 0.0),
-                        new Point3d(firstX, rowY, 0.0),
-                        PipeMaterial.SteelFire, "FF", branchDns[r],
-                        opt.PipeElevationMm, opt.DoubleLinePipes, addTag: false);
-                }
+                    var lastItem = orderedAll[cursor - 1];
+                    var nextItem = orderedAll[cursor];
+                    var divPts = new List<Point2d>();
 
-                // القطع بين الرشاشات المتتالية مع مسلوب عند كل تغير قطر NFPA 13
-                double prevSegDn = branchDns[r];
-                for (int i = 0; i < rowPts.Count - 1; i++)
-                {
-                    int downstreamCount = rowPts.Count - (i + 1);
-                    double segDn = SprinklerPolygonCalculator.GetNfpaPipeDn(downstreamCount, opt.HazardName);
-                    double segOd = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, segDn);
-                    double prevOd = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, prevSegDn);
-
-                    double xA = rowPts[i].X;
-                    double xB = rowPts[i + 1].X;
-
-                    if (Math.Abs(prevSegDn - segDn) > 0.5)
+                    if (lastItem.StripIdx != nextItem.StripIdx)
                     {
-                        // نبدأ المسلوب بعد مركز الرشاش بمسافة آمنة حتى لا يتداخل مع رمز الرشاش
-                        double spkClear = Math.Max(prevOd * 0.65, 75.0);
-                        double redLen = Math.Max(85.0, Math.Abs(prevOd - segOd) * 2.2);
-
-                        if (xB - xA > spkClear + redLen + 60.0)
+                        double midKey = (lastItem.StripKey + nextItem.StripKey) * 0.5;
+                        if (splitAlongX)
                         {
-                            // وصلة قصيرة بالقطر السابق حتى بداية المسلوب
-                            PipeGeometryBuilder.AppendStraightPipeSegment(
-                                tr, db, space,
-                                new Point3d(xA, rowY, 0.0),
-                                new Point3d(xA + spkClear, rowY, 0.0),
-                                PipeMaterial.SteelFire, "FF", prevSegDn,
-                                opt.PipeElevationMm, opt.DoubleLinePipes, addTag: false);
+                            divPts.Add(new Point2d(midKey, pMinY - pad));
+                            divPts.Add(new Point2d(midKey, pMaxY + pad));
+                        }
+                        else
+                        {
+                            divPts.Add(new Point2d(pMinX - pad, midKey));
+                            divPts.Add(new Point2d(pMaxX + pad, midKey));
+                        }
+                    }
+                    else
+                    {
+                        double halfStep = units.MmToDrw((splitAlongX ? sxM : syM) * 500.0);
+                        double kLeft = lastItem.StripIdx > 0
+                            ? (strips[lastItem.StripIdx - 1].MeanKey + lastItem.StripKey) * 0.5
+                            : lastItem.StripKey - halfStep;
+                        double kRight = lastItem.StripIdx < strips.Count - 1
+                            ? (lastItem.StripKey + strips[lastItem.StripIdx + 1].MeanKey) * 0.5
+                            : lastItem.StripKey + halfStep;
+                        double midPerp = (lastItem.PerpCoord + nextItem.PerpCoord) * 0.5;
 
-                            // المسلوب المتماثل
-                            var redEnts = new List<Entity>();
-                            PipeGeometryBuilder.BuildPipeReducer(
-                                redEnts,
-                                new Point3d(xA + spkClear, rowY, 0.0),
-                                new Point3d(xA + spkClear + redLen, rowY, 0.0),
-                                Vector3d.XAxis,
-                                prevOd, segOd,
-                                pipeLayer, opt.DoubleLinePipes, isPreview: false, previewColor: 1);
-                            AppendEntities(tr, space, redEnts);
-
-                            xA = xA + spkClear + redLen;
+                        if (splitAlongX)
+                        {
+                            divPts.Add(new Point2d(kRight, pMinY - pad));
+                            divPts.Add(new Point2d(kRight, midPerp));
+                            divPts.Add(new Point2d(kLeft, midPerp));
+                            divPts.Add(new Point2d(kLeft, pMaxY + pad));
+                        }
+                        else
+                        {
+                            divPts.Add(new Point2d(pMinX - pad, kRight));
+                            divPts.Add(new Point2d(midPerp, kRight));
+                            divPts.Add(new Point2d(midPerp, kLeft));
+                            divPts.Add(new Point2d(pMaxX + pad, kLeft));
                         }
                     }
 
-                    // نكتب الـ Tag فقط على الصف الأول والأخير أو عند تغير القطر لتفادي ازدحام الكتابة
-                    bool writeTag = (r == 0 || r == numRows - 1 || i == 0 || Math.Abs(prevSegDn - segDn) > 0.5);
-                    PipeGeometryBuilder.AppendStraightPipeSegment(
-                        tr, db, space,
-                        new Point3d(xA, rowY, 0.0),
-                        new Point3d(xB, rowY, 0.0),
-                        PipeMaterial.SteelFire, "FF", segDn,
-                        opt.PipeElevationMm, opt.DoubleLinePipes, addTag: writeTag);
+                    divs.Add(divPts);
+                }
+            }
 
-                    prevSegDn = segDn;
+            return zones;
+        }
+
+        private RiserZoneReport BuildThreeTierZonePiping(
+            Transaction tr,
+            Database db,
+            BlockTableRecord space,
+            int riserNo,
+            Point3d riserPt,
+            List<Point2d> zonePts,
+            List<Point2d> polyPts,
+            double zoneAreaM2,
+            SprinklerLayoutOptions opt,
+            string pipeLayer,
+            ObjectId riserBlkId,
+            ObjectId zcvBlkId,
+            ObjectId tdvBlkId,
+            Scale3d blkSc3,
+            DrawingUnitContext units)
+        {
+            double blkScale = units.MmToDrw(1.0);
+            double Mm(double mm) => units.MmToDrw(mm);
+            int totalZoneSpks = zonePts.Count;
+
+            double feedMainStartDn = Math.Max(
+                opt.MinSubMainDnMm > 0 ? opt.MinSubMainDnMm : 80.0,
+                SprinklerPolygonCalculator.GetNfpaPipeDn(totalZoneSpks, opt.HazardName));
+
+            var report = new RiserZoneReport
+            {
+                RiserNo = riserNo,
+                SprinklerCount = totalZoneSpks,
+                ApproxAreaM2 = zoneAreaM2,
+                FeedMainDn = feedMainStartDn
+            };
+
+            // 1. بلوك الصاعد (FIRE RISER) والتسمية
+            var rRef = new BlockReference(riserPt, riserBlkId)
+            {
+                Layer = PipeAccessoriesBuilder.FireEqLayer,
+                ScaleFactors = blkSc3
+            };
+            space.AppendEntity(rRef);
+            tr.AddNewlyCreatedDBObject(rRef, true);
+            PipeAccessoryXDataHelper.Attach(
+                tr, db, rRef, "RISER", "FF_RISER_UP",
+                $"FIRE-RISER-{riserNo:00} ({FormatDnInch(feedMainStartDn)})", feedMainStartDn, 0.0);
+
+            var rTag = new MText
+            {
+                Layer = PipeCatalog.PipeTagLayer,
+                Location = riserPt + new Vector3d(0.0, Mm(380.0), 0.0),
+                TextHeight = Mm(115.0),
+                Attachment = AttachmentPoint.BottomCenter,
+                ColorIndex = 1,
+                Contents = $"FIRE RISER #{riserNo:00} ({FormatDnInch(feedMainStartDn)})\\PZONE {riserNo}: {totalZoneSpks} SPK (~{zoneAreaM2:0} m²)"
+            };
+            space.AppendEntity(rTag);
+            tr.AddNewlyCreatedDBObject(rTag, true);
+
+            // 2. محاور الشبكة المتعامدة (uFeed للخط الرئيسي، uSub للتفريعات الرئيسية كل 10–20 م)
+            double zMinX = zonePts.Min(p => p.X), zMaxX = zonePts.Max(p => p.X);
+            double zMinY = zonePts.Min(p => p.Y), zMaxY = zonePts.Max(p => p.Y);
+            double spanX = zMaxX - zMinX;
+            double spanY = zMaxY - zMinY;
+
+            SprinklerPolygonCalculator.GetBounds(polyPts, out double pMinX, out double pMinY, out double pMaxX, out double pMaxY);
+
+            bool feedAlongX = spanX >= spanY;
+            Point3d origin = new Point3d((zMinX + zMaxX) * 0.5, (zMinY + zMaxY) * 0.5, 0.0);
+
+            Vector3d feedAxis0 = feedAlongX ? Vector3d.XAxis : Vector3d.YAxis;
+            Vector3d subAxis0 = feedAlongX ? Vector3d.YAxis : Vector3d.XAxis;
+
+            double minSubSpk = feedAlongX ? (zMinY - origin.Y) : (zMinX - origin.X);
+            double maxSubSpk = feedAlongX ? (zMaxY - origin.Y) : (zMaxX - origin.X);
+            double polyMinSub = feedAlongX ? (pMinY - origin.Y) : (pMinX - origin.X);
+            double polyMaxSub = feedAlongX ? (pMaxY - origin.Y) : (pMaxX - origin.X);
+
+            double riserSub0 = (riserPt - origin).DotProduct(subAxis0);
+            bool feedAtMinSubSide = Math.Abs(riserSub0 - minSubSpk) <= Math.Abs(riserSub0 - maxSubSpk);
+            Vector3d uSub = feedAtMinSubSide ? subAxis0 : -subAxis0;
+
+            double minFeed0 = feedAlongX ? (zMinX - origin.X) : (zMinY - origin.Y);
+            double maxFeed0 = feedAlongX ? (zMaxX - origin.X) : (zMaxY - origin.Y);
+            double riserFeed0 = (riserPt - origin).DotProduct(feedAxis0);
+            bool startAtMinFeed = Math.Abs(riserFeed0 - minFeed0) <= Math.Abs(riserFeed0 - maxFeed0);
+            Vector3d uFeed = startAtMinFeed ? feedAxis0 : -feedAxis0;
+
+            double feedMainOd = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, feedMainStartDn) * blkScale;
+            double wallGap = feedAtMinSubSide ? (minSubSpk - polyMinSub) : (polyMaxSub - maxSubSpk);
+            double desiredClearFromHeads = Math.Max(Mm(420.0), feedMainOd * 2.8);
+            double feedOffsetFromHeads = wallGap > Mm(650.0)
+                ? Math.Min(desiredClearFromHeads, wallGap * 0.55)
+                : desiredClearFromHeads;
+
+            double feedSubCoordInAxis0 = feedAtMinSubSide
+                ? (minSubSpk - feedOffsetFromHeads)
+                : (maxSubSpk + feedOffsetFromHeads);
+            Point3d feedAxisOrigin = origin + subAxis0 * feedSubCoordInAxis0;
+
+            // 3. تقسيم رشاشات الزون إلى تفريعات رئيسية (Sub-Mains) كل SubMainSpacingM (10–20 م)
+            double spkFeedStepMm = (feedAlongX ? opt.MaxSpacingXM : opt.MaxSpacingYM) * 1000.0;
+            double bandTol = Mm(Math.Max(spkFeedStepMm * 0.42, 450.0));
+
+            var projPts = zonePts
+                .Select(p =>
+                {
+                    Point3d p3 = new Point3d(p.X, p.Y, 0.0);
+                    return new
+                    {
+                        Pt = p3,
+                        FeedCoord = (p3 - feedAxisOrigin).DotProduct(uFeed),
+                        SubCoord = (p3 - feedAxisOrigin).DotProduct(uSub)
+                    };
+                })
+                .OrderBy(x => x.FeedCoord)
+                .ToList();
+
+            var feedBands = new List<(double MeanFeed, List<Point3d> Pts)>();
+            foreach (var item in projPts)
+            {
+                if (feedBands.Count == 0 || Math.Abs(item.FeedCoord - feedBands[feedBands.Count - 1].MeanFeed) > bandTol)
+                {
+                    feedBands.Add((item.FeedCoord, new List<Point3d> { item.Pt }));
+                }
+                else
+                {
+                    var cur = feedBands[feedBands.Count - 1];
+                    cur.Pts.Add(item.Pt);
+                    double newMean = cur.Pts.Average(q => (q - feedAxisOrigin).DotProduct(uFeed));
+                    feedBands[feedBands.Count - 1] = (newMean, cur.Pts);
+                }
+            }
+
+            double zoneFeedSpanM = units.DrwToMeters(
+                Math.Max(0.0, projPts.Max(x => x.FeedCoord) - projPts.Min(x => x.FeedCoord)) + Mm(spkFeedStepMm));
+
+            bool isExtra = opt.HazardName.ToUpperInvariant().Contains("EXTRA");
+            int maxHeadsPerBranchSide = isExtra ? 6 : 8;
+            int minSubMainsByCode = Math.Max(1, (int)Math.Ceiling((double)feedBands.Count / (maxHeadsPerBranchSide * 2)));
+            int subMainsByUserSpacing = Math.Max(1, (int)Math.Ceiling(zoneFeedSpanM / Math.Max(6.0, opt.SubMainSpacingM)));
+            int numSubMains = Math.Max(minSubMainsByCode, subMainsByUserSpacing);
+            numSubMains = Math.Min(numSubMains, Math.Max(1, feedBands.Count));
+
+            var subMainPlans = new List<(double SubFeedCoord, List<Point3d> Pts)>();
+            int bandCursor = 0;
+            for (int sm = 0; sm < numSubMains; sm++)
+            {
+                int bandsLeft = feedBands.Count - bandCursor;
+                int smsLeft = numSubMains - sm;
+                int takeBands = Math.Max(1, (int)Math.Ceiling((double)bandsLeft / smsLeft));
+
+                var bayBands = new List<(double MeanFeed, List<Point3d> Pts)>();
+                var bayPts = new List<Point3d>();
+                for (int k = 0; k < takeBands && bandCursor < feedBands.Count; k++, bandCursor++)
+                {
+                    bayBands.Add(feedBands[bandCursor]);
+                    bayPts.AddRange(feedBands[bandCursor].Pts);
+                }
+                if (bayPts.Count == 0) continue;
+
+                double subFeedCoord;
+                if (bayBands.Count >= 2)
+                {
+                    int midIdx = bayBands.Count / 2;
+                    subFeedCoord = (bayBands[midIdx - 1].MeanFeed + bayBands[midIdx].MeanFeed) * 0.5;
+                }
+                else
+                {
+                    subFeedCoord = bayBands[0].MeanFeed - Mm(420.0);
                 }
 
-                // طبة/كوبلنج نهاية نظيف عند آخر رشاش على الفرع
-                double lastX = rowPts[rowPts.Count - 1].X;
-                double endOd = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, prevSegDn);
-                var capEnts = new List<Entity>();
-                PipeGeometryBuilder.AddCouplingHub(
-                    capEnts, new Point3d(lastX + 20.0, rowY, 0.0), Vector3d.XAxis, endOd, pipeLayer, opt.DoubleLinePipes, isPreview: false, previewColor: 1);
-                AppendEntities(tr, space, capEnts);
+                subMainPlans.Add((subFeedCoord, bayPts));
             }
+            if (subMainPlans.Count == 0) return report;
+
+            subMainPlans = subMainPlans.OrderBy(x => x.SubFeedCoord).ToList();
+            report.SubMainCount = subMainPlans.Count;
+
+            // 4. توصيل الصاعد (Riser) -> ZCV -> مدخل الخط الرئيسي (Feed Main)
+            Point3d firstSubTap = feedAxisOrigin + uFeed * subMainPlans[0].SubFeedCoord;
+            Point3d feedApproachPt = firstSubTap - uFeed * Math.Max(Mm(1400.0), feedMainOd * 5.0);
+
+            var riserRoute = BuildClean2LegOrtho(riserPt, feedApproachPt, uSub, uFeed, Mm(60.0));
+            Point3d zcvPt = feedApproachPt + uFeed * Mm(550.0);
+            double zcvAngleRad = Math.Atan2(uFeed.Y, uFeed.X);
+
+            if (opt.PlaceZcvAndTdv)
+            {
+                DrawTrimmedFirePolyline(tr, db, space, riserRoute, feedMainStartDn, pipeLayer, opt.PipeElevationMm, opt.DoubleLinePipes, false, blkScale);
+
+                Point3d zcvInlet = zcvPt - uFeed * Mm(180.0);
+                if ((zcvInlet - feedApproachPt).DotProduct(uFeed) > Mm(20.0))
+                    AppendFirePipeSeg(tr, db, space, feedApproachPt, zcvInlet, feedMainStartDn, opt.PipeElevationMm, opt.DoubleLinePipes, false, blkScale);
+
+                var zRef = new BlockReference(zcvPt, zcvBlkId)
+                {
+                    Layer = PipeAccessoriesBuilder.FireEqLayer,
+                    Rotation = zcvAngleRad,
+                    ScaleFactors = blkSc3
+                };
+                space.AppendEntity(zRef);
+                tr.AddNewlyCreatedDBObject(zRef, true);
+                PipeAccessoryXDataHelper.Attach(tr, db, zRef, "ZCV", "ZCV", $"ZCV-{riserNo:00} ({FormatDnInch(feedMainStartDn)})", feedMainStartDn, 0.0);
+
+                var zTag = new MText
+                {
+                    Layer = PipeCatalog.PipeTagLayer,
+                    Location = zcvPt - uSub * Mm(360.0),
+                    TextHeight = Mm(95.0),
+                    Attachment = AttachmentPoint.MiddleCenter,
+                    ColorIndex = 2,
+                    Contents = $"ZCV-{riserNo:00}\\P{FormatDnInch(feedMainStartDn)} B.S. SCH40"
+                };
+                space.AppendEntity(zTag);
+                tr.AddNewlyCreatedDBObject(zTag, true);
+            }
+            else
+            {
+                DrawTrimmedFirePolyline(tr, db, space, riserRoute, feedMainStartDn, pipeLayer, opt.PipeElevationMm, opt.DoubleLinePipes, true, blkScale);
+            }
+
+            Point3d curFeedPt = opt.PlaceZcvAndTdv ? (zcvPt + uFeed * Mm(180.0)) : feedApproachPt;
+            int remFeedSpks = totalZoneSpks;
+            double prevFeedDn = feedMainStartDn;
+
+            Point3d farthestSpk = zonePts.Select(p => new Point3d(p.X, p.Y, 0.0)).OrderByDescending(p => p.DistanceTo(riserPt)).First();
+
+            // 5. الخط الرئيسي (Feed Main) -> التفريعات الرئيسية (Sub-Mains) فقط عبر مشتركات 90° وكوع أخير
+            for (int sm = 0; sm < subMainPlans.Count; sm++)
+            {
+                var plan = subMainPlans[sm];
+                bool isLastSubMain = (sm == subMainPlans.Count - 1);
+                Point3d tapPt = feedAxisOrigin + uFeed * plan.SubFeedCoord;
+
+                double curFeedDn = Math.Max(
+                    opt.MinSubMainDnMm > 0 ? opt.MinSubMainDnMm : 65.0,
+                    SprinklerPolygonCalculator.GetNfpaPipeDn(Math.Max(1, remFeedSpks), opt.HazardName));
+                curFeedDn = Math.Min(prevFeedDn, curFeedDn);
+
+                double subMainDn = ResolveSubMainDn(plan.Pts.Count, opt.HazardName, opt.MinSubMainDnMm, curFeedDn);
+                double curFeedOd = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, curFeedDn) * blkScale;
+                double subOd = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, subMainDn) * blkScale;
+                double curFeedLw = FireLineWidth(curFeedDn, blkScale);
+                double subLw = FireLineWidth(subMainDn, blkScale);
+
+                if (sm > 0 && Math.Abs(prevFeedDn - curFeedDn) >= 5.0)
+                {
+                    double prevOd = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, prevFeedDn) * blkScale;
+                    double redLen = Math.Max(Mm(140.0), Math.Abs(prevOd - curFeedOd) * 2.4);
+                    double avail = (tapPt - curFeedPt).DotProduct(uFeed);
+                    if (avail > redLen + Mm(200.0))
+                    {
+                        Point3d rStart = curFeedPt + uFeed * Mm(60.0);
+                        Point3d rEnd = rStart + uFeed * redLen;
+                        AppendFirePipeSeg(tr, db, space, curFeedPt, rStart, prevFeedDn, opt.PipeElevationMm, opt.DoubleLinePipes, false, blkScale);
+                        var redEnts = new List<Entity>();
+                        PipeGeometryBuilder.BuildPipeReducerStyled(
+                            redEnts, rStart, rEnd, uFeed, prevOd, curFeedOd, pipeLayer, opt.DoubleLinePipes,
+                            FireLineWidth(prevFeedDn, blkScale), curFeedLw);
+                        AppendEntities(tr, space, redEnts);
+                        curFeedPt = rEnd;
+                    }
+                }
+
+                Point3d subStartPt;
+                if (!isLastSubMain)
+                {
+                    PipeTeeMetrics tm = PipeGeometryBuilder.ComputeTeeMetrics(curFeedOd, subOd);
+                    Point3d teeIn = tapPt - uFeed * tm.BodyHalfLen;
+                    if ((teeIn - curFeedPt).DotProduct(uFeed) > Mm(20.0))
+                        AppendFirePipeSeg(tr, db, space, curFeedPt, teeIn, curFeedDn, opt.PipeElevationMm, opt.DoubleLinePipes, true, blkScale);
+
+                    var teeEnts = new List<Entity>();
+                    PipeGeometryBuilder.BuildPipeTee90Styled(
+                        teeEnts, tapPt, uFeed, uSub, curFeedOd, subOd, pipeLayer, opt.DoubleLinePipes, curFeedLw, subLw);
+                    AppendEntities(tr, space, teeEnts);
+
+                    curFeedPt = tapPt + uFeed * tm.BodyHalfLen;
+                    subStartPt = tapPt + uSub * tm.BranchOutletDist;
+                }
+                else
+                {
+                    double rc = Math.Max(curFeedOd * 1.4, Mm(80.0));
+                    double avail = Math.Max(Mm(60.0), (tapPt - curFeedPt).DotProduct(uFeed));
+                    double trim = Math.Min(rc, Math.Max(curFeedOd * 0.65, avail * 0.40));
+                    Point3d t1 = tapPt - uFeed * trim;
+                    Point3d t2 = tapPt + uSub * trim;
+
+                    if ((t1 - curFeedPt).DotProduct(uFeed) > Mm(20.0))
+                        AppendFirePipeSeg(tr, db, space, curFeedPt, t1, curFeedDn, opt.PipeElevationMm, opt.DoubleLinePipes, true, blkScale);
+
+                    var elbEnts = new List<Entity>();
+                    PipeGeometryBuilder.BuildPipeElbowStyled(
+                        elbEnts, uFeed, uSub, t1, t2, curFeedOd, trim, PipeMaterial.SteelFire, pipeLayer, opt.DoubleLinePipes, curFeedLw);
+                    AppendEntities(tr, space, elbEnts);
+
+                    subStartPt = t2;
+
+                    if (Math.Abs(curFeedDn - subMainDn) >= 5.0)
+                    {
+                        double redLen = Math.Max(Mm(120.0), Math.Abs(curFeedOd - subOd) * 2.2);
+                        double minFirstSub = plan.Pts.Min(q => (q - tapPt).DotProduct(uSub));
+                        if (minFirstSub > trim + redLen + Mm(120.0))
+                        {
+                            Point3d rEnd = t2 + uSub * redLen;
+                            var rEnts = new List<Entity>();
+                            PipeGeometryBuilder.BuildPipeReducerStyled(
+                                rEnts, t2, rEnd, uSub, curFeedOd, subOd, pipeLayer, opt.DoubleLinePipes, curFeedLw, subLw);
+                            AppendEntities(tr, space, rEnts);
+                            subStartPt = rEnd;
+                        }
+                    }
+                }
+
+                // 6. المستوى الثاني والثالث: Sub-Main -> Branch Lines -> الرشاشات
+                int subBranches = 0;
+                int subCrosses = 0;
+                DrawSubMainAndBranches(
+                    tr, db, space,
+                    subStartPt, tapPt, uSub, uFeed,
+                    plan.Pts, subMainDn, opt, pipeLayer, blkScale, units,
+                    ref subBranches, ref subCrosses);
+
+                report.BranchLineCount += subBranches;
+                report.CrossCount += subCrosses;
+
+                prevFeedDn = curFeedDn;
+                remFeedSpks = Math.Max(1, remFeedSpks - plan.Pts.Count);
+            }
+
+            // 7. محبس الاختبار والتصريف (TDV DN25) عند أبعد رشاش هيدروليكياً
+            if (opt.PlaceZcvAndTdv)
+            {
+                Point3d tdvPt = FindSafeTdvPoint(farthestSpk, polyPts, uFeed, uSub, Mm(420.0));
+                AppendFirePipeSeg(tr, db, space, farthestSpk, tdvPt, 25.0, opt.PipeElevationMm, opt.DoubleLinePipes, false, blkScale);
+                var tdvRef = new BlockReference(tdvPt, tdvBlkId)
+                {
+                    Layer = PipeAccessoriesBuilder.FireEqLayer,
+                    ScaleFactors = blkSc3
+                };
+                space.AppendEntity(tdvRef);
+                tr.AddNewlyCreatedDBObject(tdvRef, true);
+                PipeAccessoryXDataHelper.Attach(tr, db, tdvRef, "FIRE_VALVE", "TDV", $"TDV-Z{riserNo:00} (DN25)", 25.0, opt.PipeElevationMm);
+
+                var tdvTag = new MText
+                {
+                    Layer = PipeCatalog.PipeTagLayer,
+                    Location = tdvPt + uSub * Mm(220.0),
+                    TextHeight = Mm(80.0),
+                    Attachment = AttachmentPoint.MiddleCenter,
+                    ColorIndex = 2,
+                    Contents = $"TDV-Z{riserNo:00} (Ø1\")"
+                };
+                space.AppendEntity(tdvTag);
+                tr.AddNewlyCreatedDBObject(tdvTag, true);
+            }
+
+            return report;
+        }
+
+        private static void DrawSubMainAndBranches(
+            Transaction tr, Database db, BlockTableRecord space,
+            Point3d subStartPt, Point3d subAxisOrigin, Vector3d uSub, Vector3d uBranchPos,
+            List<Point3d> bayPts, double startSubDn,
+            SprinklerLayoutOptions opt, string pipeLayer, double blkScale, DrawingUnitContext units,
+            ref int branchCount, ref int crossCount)
+        {
+            if (bayPts == null || bayPts.Count == 0) return;
+
+            double Mm(double mm) => units.MmToDrw(mm);
+            double rowTol = Mm(Math.Max(Math.Min(opt.MaxSpacingXM, opt.MaxSpacingYM) * 1000.0 * 0.40, 420.0));
+
+            var ordered = bayPts
+                .Select(p => new
+                {
+                    Pt = p,
+                    SubS = (p - subAxisOrigin).DotProduct(uSub),
+                    SideD = (p - subAxisOrigin).DotProduct(uBranchPos)
+                })
+                .OrderBy(x => x.SubS)
+                .ToList();
+
+            var stations = new List<(double MeanS, List<Point3d> PosSide, List<Point3d> NegSide)>();
+            foreach (var it in ordered)
+            {
+                if (stations.Count == 0 || Math.Abs(it.SubS - stations[stations.Count - 1].MeanS) > rowTol)
+                {
+                    var pos = new List<Point3d>();
+                    var neg = new List<Point3d>();
+                    if (it.SideD >= 0.0) pos.Add(it.Pt); else neg.Add(it.Pt);
+                    stations.Add((it.SubS, pos, neg));
+                }
+                else
+                {
+                    var cur = stations[stations.Count - 1];
+                    if (it.SideD >= 0.0) cur.PosSide.Add(it.Pt); else cur.NegSide.Add(it.Pt);
+                    int cnt = cur.PosSide.Count + cur.NegSide.Count;
+                    double meanS = (cur.PosSide.Sum(q => (q - subAxisOrigin).DotProduct(uSub)) +
+                                    cur.NegSide.Sum(q => (q - subAxisOrigin).DotProduct(uSub))) / cnt;
+                    stations[stations.Count - 1] = (meanS, cur.PosSide, cur.NegSide);
+                }
+            }
+
+            Point3d curSubPt = subStartPt;
+            int remSpks = bayPts.Count;
+            double prevSubDn = startSubDn;
+
+            for (int i = 0; i < stations.Count; i++)
+            {
+                var st = stations[i];
+                bool isLast = (i == stations.Count - 1);
+                Point3d tapPt = subAxisOrigin + uSub * st.MeanS;
+
+                var posList = st.PosSide.OrderBy(p => (p - tapPt).DotProduct(uBranchPos)).ToList();
+                var negList = st.NegSide.OrderBy(p => (p - tapPt).DotProduct(-uBranchPos)).ToList();
+                int stTotal = posList.Count + negList.Count;
+                if (stTotal == 0) continue;
+
+                double curSubDn = Math.Min(prevSubDn, ResolveSubMainDn(remSpks, opt.HazardName, opt.MinSubMainDnMm, startSubDn));
+                double curSubOd = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, curSubDn) * blkScale;
+                double curSubLw = FireLineWidth(curSubDn, blkScale);
+
+                if (i > 0 && Math.Abs(prevSubDn - curSubDn) >= 5.0)
+                {
+                    double prevOd = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, prevSubDn) * blkScale;
+                    double redLen = Math.Max(Mm(110.0), Math.Abs(prevOd - curSubOd) * 2.2);
+                    double avail = (tapPt - curSubPt).DotProduct(uSub);
+                    if (avail > redLen + Mm(160.0))
+                    {
+                        Point3d rStart = curSubPt + uSub * Mm(45.0);
+                        Point3d rEnd = rStart + uSub * redLen;
+                        AppendFirePipeSeg(tr, db, space, curSubPt, rStart, prevSubDn, opt.PipeElevationMm, opt.DoubleLinePipes, false, blkScale);
+                        var rEnts = new List<Entity>();
+                        PipeGeometryBuilder.BuildPipeReducerStyled(
+                            rEnts, rStart, rEnd, uSub, prevOd, curSubOd, pipeLayer, opt.DoubleLinePipes,
+                            FireLineWidth(prevSubDn, blkScale), curSubLw);
+                        AppendEntities(tr, space, rEnts);
+                        curSubPt = rEnd;
+                    }
+                }
+
+                bool writeSubTag = (i == 0 || i == stations.Count / 2);
+
+                if (posList.Count > 0 && negList.Count > 0)
+                {
+                    double dnPos = Math.Min(curSubDn, SprinklerPolygonCalculator.GetNfpaPipeDn(posList.Count, opt.HazardName));
+                    double dnNeg = Math.Min(curSubDn, SprinklerPolygonCalculator.GetNfpaPipeDn(negList.Count, opt.HazardName));
+                    double odPos = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, dnPos) * blkScale;
+                    double odNeg = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, dnNeg) * blkScale;
+                    double lwPos = FireLineWidth(dnPos, blkScale);
+                    double lwNeg = FireLineWidth(dnNeg, blkScale);
+
+                    PipeCrossMetrics cm = PipeGeometryBuilder.ComputeCrossMetrics(curSubOd, odPos, odNeg);
+                    Point3d inEnd = tapPt - uSub * cm.BodyHalfLen;
+                    if ((inEnd - curSubPt).DotProduct(uSub) > Mm(15.0))
+                        AppendFirePipeSeg(tr, db, space, curSubPt, inEnd, curSubDn, opt.PipeElevationMm, opt.DoubleLinePipes, writeSubTag, blkScale);
+
+                    if (!isLast)
+                    {
+                        var crossEnts = new List<Entity>();
+                        PipeGeometryBuilder.BuildPipeCross90Styled(
+                            crossEnts, tapPt, uSub, uBranchPos, curSubOd, odPos, odNeg, pipeLayer, opt.DoubleLinePipes, curSubLw, lwPos, lwNeg);
+                        AppendEntities(tr, space, crossEnts);
+                        crossCount++;
+                        curSubPt = tapPt + uSub * cm.BodyHalfLen;
+                    }
+                    else
+                    {
+                        double headOd = Math.Max(odPos, odNeg);
+                        var bullEnts = new List<Entity>();
+                        PipeTeeMetrics bm = PipeGeometryBuilder.BuildPipeTee90Styled(
+                            bullEnts, tapPt, uBranchPos, -uSub, headOd, curSubOd, pipeLayer, opt.DoubleLinePipes,
+                            Math.Max(lwPos, lwNeg), curSubLw);
+                        AppendEntities(tr, space, bullEnts);
+
+                        Point3d bullIn = tapPt - uSub * bm.BranchOutletDist;
+                        if ((bullIn - inEnd).DotProduct(uSub) > Mm(10.0))
+                            AppendFirePipeSeg(tr, db, space, inEnd, bullIn, curSubDn, opt.PipeElevationMm, opt.DoubleLinePipes, false, blkScale);
+                        cm.OutletDistPos = bm.BodyHalfLen;
+                        cm.OutletDistNeg = bm.BodyHalfLen;
+                        curSubPt = tapPt;
+                    }
+
+                    DrawSingleBranchLine(tr, db, space, tapPt + uBranchPos * cm.OutletDistPos, tapPt, uBranchPos, posList, dnPos, opt, pipeLayer, blkScale, units, writeTag: (i == 0 || isLast));
+                    DrawSingleBranchLine(tr, db, space, tapPt - uBranchPos * cm.OutletDistNeg, tapPt, -uBranchPos, negList, dnNeg, opt, pipeLayer, blkScale, units, writeTag: (i == 0 || isLast));
+                    branchCount += 2;
+                }
+                else
+                {
+                    bool isPos = posList.Count > 0;
+                    var bList = isPos ? posList : negList;
+                    Vector3d bDir = isPos ? uBranchPos : -uBranchPos;
+                    double brDn = Math.Min(curSubDn, SprinklerPolygonCalculator.GetNfpaPipeDn(bList.Count, opt.HazardName));
+                    double brOd = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, brDn) * blkScale;
+                    double brLw = FireLineWidth(brDn, blkScale);
+
+                    Point3d brStart;
+                    if (!isLast)
+                    {
+                        PipeTeeMetrics tm = PipeGeometryBuilder.ComputeTeeMetrics(curSubOd, brOd);
+                        Point3d inEnd = tapPt - uSub * tm.BodyHalfLen;
+                        if ((inEnd - curSubPt).DotProduct(uSub) > Mm(15.0))
+                            AppendFirePipeSeg(tr, db, space, curSubPt, inEnd, curSubDn, opt.PipeElevationMm, opt.DoubleLinePipes, writeSubTag, blkScale);
+
+                        var teeEnts = new List<Entity>();
+                        PipeGeometryBuilder.BuildPipeTee90Styled(
+                            teeEnts, tapPt, uSub, bDir, curSubOd, brOd, pipeLayer, opt.DoubleLinePipes, curSubLw, brLw);
+                        AppendEntities(tr, space, teeEnts);
+
+                        curSubPt = tapPt + uSub * tm.BodyHalfLen;
+                        brStart = tapPt + bDir * tm.BranchOutletDist;
+                    }
+                    else
+                    {
+                        double rc = Math.Max(curSubOd * 1.4, Mm(65.0));
+                        double avail = Math.Max(Mm(50.0), (tapPt - curSubPt).DotProduct(uSub));
+                        double trim = Math.Min(rc, Math.Max(curSubOd * 0.65, avail * 0.40));
+                        Point3d t1 = tapPt - uSub * trim;
+                        Point3d t2 = tapPt + bDir * trim;
+
+                        if ((t1 - curSubPt).DotProduct(uSub) > Mm(15.0))
+                            AppendFirePipeSeg(tr, db, space, curSubPt, t1, curSubDn, opt.PipeElevationMm, opt.DoubleLinePipes, writeSubTag, blkScale);
+
+                        var elbEnts = new List<Entity>();
+                        PipeGeometryBuilder.BuildPipeElbowStyled(
+                            elbEnts, uSub, bDir, t1, t2, curSubOd, trim, PipeMaterial.SteelFire, pipeLayer, opt.DoubleLinePipes, curSubLw);
+                        AppendEntities(tr, space, elbEnts);
+
+                        brStart = t2;
+                        curSubPt = tapPt;
+                    }
+
+                    DrawSingleBranchLine(tr, db, space, brStart, tapPt, bDir, bList, brDn, opt, pipeLayer, blkScale, units, writeTag: (i == 0 || isLast));
+                    branchCount++;
+                }
+
+                prevSubDn = curSubDn;
+                remSpks = Math.Max(1, remSpks - stTotal);
+            }
+        }
+
+        private static void DrawSingleBranchLine(
+            Transaction tr, Database db, BlockTableRecord space,
+            Point3d brStartPt, Point3d tapOrigin, Vector3d brDir,
+            List<Point3d> heads, double startDn,
+            SprinklerLayoutOptions opt, string pipeLayer, double blkScale, DrawingUnitContext units,
+            bool writeTag)
+        {
+            if (heads == null || heads.Count == 0) return;
+            double Mm(double mm) => units.MmToDrw(mm);
+
+            Point3d curPt = brStartPt;
+            double curDn = startDn;
+            int total = heads.Count;
+
+            for (int k = 0; k < total; k++)
+            {
+                int rem = total - k;
+                double nextDn = Math.Min(curDn, SprinklerPolygonCalculator.GetNfpaPipeDn(rem, opt.HazardName));
+
+                double distAlong = (heads[k] - tapOrigin).DotProduct(brDir);
+                double minDist = (brStartPt - tapOrigin).DotProduct(brDir);
+                Point3d projPt = tapOrigin + brDir * Math.Max(distAlong, minDist);
+                double sideShift = heads[k].DistanceTo(projPt);
+
+                if (k > 0 && Math.Abs(curDn - nextDn) >= 5.0)
+                {
+                    double odPrev = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, curDn) * blkScale;
+                    double odNext = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, nextDn) * blkScale;
+                    double spkClear = Math.Max(odPrev * 0.70, Mm(80.0));
+                    double redLen = Math.Max(Mm(90.0), Math.Abs(odPrev - odNext) * 2.2);
+                    double avail = (projPt - curPt).DotProduct(brDir);
+
+                    if (avail > spkClear + redLen + Mm(75.0))
+                    {
+                        Point3d rStart = curPt + brDir * spkClear;
+                        Point3d rEnd = rStart + brDir * redLen;
+                        AppendFirePipeSeg(tr, db, space, curPt, rStart, curDn, opt.PipeElevationMm, opt.DoubleLinePipes, false, blkScale);
+                        var rEnts = new List<Entity>();
+                        PipeGeometryBuilder.BuildPipeReducerStyled(
+                            rEnts, rStart, rEnd, brDir, odPrev, odNext, pipeLayer, opt.DoubleLinePipes,
+                            FireLineWidth(curDn, blkScale), FireLineWidth(nextDn, blkScale));
+                        AppendEntities(tr, space, rEnts);
+                        curPt = rEnd;
+                    }
+                }
+                curDn = nextDn;
+
+                bool showSegTag = writeTag && (k == 0 || k == total - 1);
+                if ((projPt - curPt).DotProduct(brDir) > Mm(15.0))
+                    AppendFirePipeSeg(tr, db, space, curPt, projPt, curDn, opt.PipeElevationMm, opt.DoubleLinePipes, showSegTag, blkScale);
+
+                if (sideShift > Mm(50.0))
+                    AppendFirePipeSeg(tr, db, space, projPt, heads[k], 25.0, opt.PipeElevationMm, opt.DoubleLinePipes, false, blkScale);
+
+                curPt = projPt;
+            }
+
+            double endOd = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, curDn) * blkScale;
+            var capEnts = new List<Entity>();
+            PipeGeometryBuilder.AddCouplingHub(
+                capEnts, curPt + brDir * Mm(20.0), brDir, endOd, pipeLayer, opt.DoubleLinePipes, isPreview: false, previewColor: 1);
+            AppendEntities(tr, space, capEnts);
+        }
+
+        private static double ResolveSubMainDn(int spkCount, string hazardName, double minSubMainDnMm, double feedMainDn)
+        {
+            double nfpaDn = SprinklerPolygonCalculator.GetNfpaPipeDn(Math.Max(1, spkCount), hazardName);
+            if (minSubMainDnMm > 1.0)
+                return Math.Min(Math.Max(minSubMainDnMm, feedMainDn), Math.Max(minSubMainDnMm, nfpaDn));
+            return Math.Min(feedMainDn, nfpaDn);
+        }
+
+        private static double FireLineWidth(double dnMm, double blkScale)
+        {
+            return (dnMm >= 100.0 ? 48.0 : (dnMm >= 65.0 ? 36.0 : 20.0)) * blkScale;
+        }
+
+        private static string FormatDnInch(double dnMm)
+        {
+            if (dnMm >= 140.0) return "Ø6\"";
+            if (dnMm >= 120.0) return "Ø5\"";
+            if (dnMm >= 95.0) return "Ø4\"";
+            if (dnMm >= 75.0) return "Ø3\"";
+            if (dnMm >= 60.0) return "Ø2-1/2\"";
+            if (dnMm >= 48.0) return "Ø2\"";
+            if (dnMm >= 38.0) return "Ø1-1/2\"";
+            if (dnMm >= 30.0) return "Ø1-1/4\"";
+            return "Ø1\"";
+        }
+
+        private static void AppendFirePipeSeg(
+            Transaction tr, Database db, BlockTableRecord space,
+            Point3d p1, Point3d p2, double dnMm, double elvMm, bool doubleLine,
+            bool addTag, double blkScale)
+        {
+            double len = p1.DistanceTo(p2);
+            if (len < 15.0 * blkScale) return;
+
+            string pipeLyr = PipeCatalog.GetLayerName(PipeMaterial.SteelFire, "FF");
+            double odMm = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, dnMm);
+            double odDrw = odMm * blkScale;
+            Vector3d dir = (p2 - p1).GetNormal();
+
+            if (doubleLine)
+            {
+                Vector3d perp = DuctGeometryBuilder.Perp2D(dir) * (odDrw * 0.5);
+                var leftLn = new Line(p1 + perp, p2 + perp) { Layer = pipeLyr };
+                var rightLn = new Line(p1 - perp, p2 - perp) { Layer = pipeLyr };
+                var cl = new Line(p1, p2) { Layer = PipeCatalog.PipeCenterLayer };
+                space.AppendEntity(leftLn); tr.AddNewlyCreatedDBObject(leftLn, true);
+                space.AppendEntity(rightLn); tr.AddNewlyCreatedDBObject(rightLn, true);
+                space.AppendEntity(cl); tr.AddNewlyCreatedDBObject(cl, true);
+
+                PipeXDataHelper.AttachPipeData(
+                    tr, db, cl, leftLn, rightLn,
+                    PipeMaterial.SteelFire, "FF", dnMm, odMm, elvMm, 0.0, true, dir);
+            }
+            else
+            {
+                double lw = FireLineWidth(dnMm, blkScale);
+                var pl = new DbPolyline(2);
+                pl.AddVertexAt(0, new Point2d(p1.X, p1.Y), 0.0, lw, lw);
+                pl.AddVertexAt(1, new Point2d(p2.X, p2.Y), 0.0, lw, lw);
+                pl.Layer = pipeLyr;
+                pl.ColorIndex = 10;
+                space.AppendEntity(pl);
+                tr.AddNewlyCreatedDBObject(pl, true);
+
+                PipeXDataHelper.EnsureRegApp(tr, db);
+                string plHandle = pl.Handle.ToString();
+                PipeXDataHelper.AttachToEntity(
+                    pl, PipeMaterial.SteelFire, "FF", dnMm, odMm, elvMm, 0.0, false, dir, plHandle, "0", "0");
+            }
+
+            if (addTag && len >= 950.0 * blkScale)
+            {
+                Point3d mid = p1 + (p2 - p1) * 0.5;
+                Vector3d perp = DuctGeometryBuilder.Perp2D(dir);
+                double ang = Math.Atan2(dir.Y, dir.X);
+                if (ang > Math.PI * 0.5 || ang <= -Math.PI * 0.5)
+                {
+                    ang += Math.PI;
+                    perp = -perp;
+                }
+                double off = (doubleLine ? odDrw * 0.5 : FireLineWidth(dnMm, blkScale) * 0.5) + 95.0 * blkScale;
+                var mt = new MText
+                {
+                    Layer = PipeCatalog.PipeTagLayer,
+                    Location = mid + perp * off,
+                    Rotation = ang,
+                    TextHeight = 82.0 * blkScale,
+                    Attachment = AttachmentPoint.BottomCenter,
+                    ColorIndex = 7,
+                    Contents = FormatDnInch(dnMm)
+                };
+                space.AppendEntity(mt);
+                tr.AddNewlyCreatedDBObject(mt, true);
+            }
+        }
+
+        private static List<Point3d> BuildClean2LegOrtho(Point3d a, Point3d b, Vector3d firstAxis, Vector3d secondAxis, double minLeg)
+        {
+            Vector3d diff = b - a;
+            double d1 = diff.DotProduct(firstAxis);
+            double d2 = diff.DotProduct(secondAxis);
+            var pts = new List<Point3d> { a };
+            if (Math.Abs(d1) > minLeg && Math.Abs(d2) > minLeg)
+                pts.Add(a + firstAxis * d1);
+            pts.Add(b);
+            return pts;
+        }
+
+        private static void DrawTrimmedFirePolyline(
+            Transaction tr, Database db, BlockTableRecord space,
+            List<Point3d> pts, double dnMm, string pipeLayer, double elvMm, bool doubleLine,
+            bool addTag, double blkScale)
+        {
+            if (pts == null || pts.Count < 2) return;
+            double odDrw = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, dnMm) * blkScale;
+            double lw = FireLineWidth(dnMm, blkScale);
+            double rc = Math.Max(odDrw * 1.5, 70.0 * blkScale);
+
+            int segCount = pts.Count - 1;
+            var starts = new Point3d[segCount];
+            var ends = new Point3d[segCount];
+            for (int i = 0; i < segCount; i++) { starts[i] = pts[i]; ends[i] = pts[i + 1]; }
+
+            for (int i = 1; i < pts.Count - 1; i++)
+            {
+                Vector3d v1 = pts[i] - pts[i - 1];
+                Vector3d v2 = pts[i + 1] - pts[i];
+                double l1 = v1.Length, l2 = v2.Length;
+                if (l1 < 30.0 * blkScale || l2 < 30.0 * blkScale) continue;
+                Vector3d d1 = v1.GetNormal(), d2 = v2.GetNormal();
+                double dot = Math.Max(-1.0, Math.Min(1.0, d1.DotProduct(d2)));
+                if (Math.Abs(dot) > 0.96) continue;
+
+                double trim = Math.Min(rc, Math.Min(l1, l2) * 0.40);
+                if (trim < 20.0 * blkScale) continue;
+                Point3d t1 = pts[i] - d1 * trim;
+                Point3d t2 = pts[i] + d2 * trim;
+                ends[i - 1] = t1;
+                starts[i] = t2;
+
+                var elbEnts = new List<Entity>();
+                PipeGeometryBuilder.BuildPipeElbowStyled(
+                    elbEnts, d1, d2, t1, t2, odDrw, trim, PipeMaterial.SteelFire, pipeLayer, doubleLine, lw);
+                AppendEntities(tr, space, elbEnts);
+            }
+
+            for (int i = 0; i < segCount; i++)
+            {
+                if (starts[i].DistanceTo(ends[i]) > 15.0 * blkScale)
+                    AppendFirePipeSeg(tr, db, space, starts[i], ends[i], dnMm, elvMm, doubleLine, addTag && i == 0, blkScale);
+            }
+        }
+
+        private static Point3d FindSafeTdvPoint(Point3d spkPos, List<Point2d> poly, Vector3d ax1, Vector3d ax2, double off)
+        {
+            Vector3d[] dirs = { ax1, -ax1, ax2, -ax2 };
+            foreach (var d in dirs)
+            {
+                Point3d cand = spkPos + d * off;
+                if (SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(new Point2d(cand.X, cand.Y), poly))
+                    return cand;
+            }
+            return spkPos + ax1 * off;
+        }
+
+        private static void EnsureZoneDividerLayer(Transaction tr, Database db)
+        {
+            LayerTable lt = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
+            if (lt.Has("P-FIRE-ZONE-DIV")) return;
+            lt.UpgradeOpen();
+            var ltr = new LayerTableRecord
+            {
+                Name = "P-FIRE-ZONE-DIV",
+                Color = AcadColor.FromColorIndex(ColorMethod.ByAci, 2)
+            };
+            LinetypeTable ltt = (LinetypeTable)tr.GetObject(db.LinetypeTableId, OpenMode.ForRead);
+            if (ltt.Has("DASHED")) ltr.LinetypeObjectId = ltt["DASHED"];
+            else if (ltt.Has("CENTER")) ltr.LinetypeObjectId = ltt["CENTER"];
+            lt.Add(ltr);
+            tr.AddNewlyCreatedDBObject(ltr, true);
         }
 
         private static void AppendEntities(Transaction tr, BlockTableRecord space, List<Entity> entities)
