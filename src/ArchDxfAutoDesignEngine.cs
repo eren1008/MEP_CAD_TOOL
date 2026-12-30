@@ -1574,10 +1574,12 @@ namespace HvacDuctPlugin
             var result = new List<List<PlacedFireSprinkler>>(nR);
             for (int i = 0; i < nR; i++) result.Add(new List<PlacedFireSprinkler>());
             dividerCoords = new List<double>();
-            splitAxis = new Vector3d(Math.Cos(buildingAngleRad), Math.Sin(buildingAngleRad), 0.0).GetNormal();
-            splitOrigin = allSpks.Count > 0
+            Vector3d axisLoc = new Vector3d(Math.Cos(buildingAngleRad), Math.Sin(buildingAngleRad), 0.0).GetNormal();
+            Point3d originLoc = allSpks.Count > 0
                 ? new Point3d(allSpks.Average(s => s.Pos.X), allSpks.Average(s => s.Pos.Y), 0.0)
                 : Point3d.Origin;
+            splitAxis = axisLoc;
+            splitOrigin = originLoc;
             usedSpatialSplit = false;
 
             if (allSpks.Count == 0 || nR == 0) return result;
@@ -1607,26 +1609,27 @@ namespace HvacDuctPlugin
             Vector3d ax1 = new Vector3d(Math.Cos(buildingAngleRad), Math.Sin(buildingAngleRad), 0.0).GetNormal();
             Vector3d ax2 = new Vector3d(-ax1.Y, ax1.X, 0.0);
 
-            double rSpan1 = risers.Max(p => (p - splitOrigin).DotProduct(ax1)) - risers.Min(p => (p - splitOrigin).DotProduct(ax1));
-            double rSpan2 = risers.Max(p => (p - splitOrigin).DotProduct(ax2)) - risers.Min(p => (p - splitOrigin).DotProduct(ax2));
-            double sSpan1 = allSpks.Max(s => (s.Pos - splitOrigin).DotProduct(ax1)) - allSpks.Min(s => (s.Pos - splitOrigin).DotProduct(ax1));
-            double sSpan2 = allSpks.Max(s => (s.Pos - splitOrigin).DotProduct(ax2)) - allSpks.Min(s => (s.Pos - splitOrigin).DotProduct(ax2));
+            double rSpan1 = risers.Max(p => (p - originLoc).DotProduct(ax1)) - risers.Min(p => (p - originLoc).DotProduct(ax1));
+            double rSpan2 = risers.Max(p => (p - originLoc).DotProduct(ax2)) - risers.Min(p => (p - originLoc).DotProduct(ax2));
+            double sSpan1 = allSpks.Max(s => (s.Pos - originLoc).DotProduct(ax1)) - allSpks.Min(s => (s.Pos - originLoc).DotProduct(ax1));
+            double sSpan2 = allSpks.Max(s => (s.Pos - originLoc).DotProduct(ax2)) - allSpks.Min(s => (s.Pos - originLoc).DotProduct(ax2));
 
             if (Math.Max(rSpan1, rSpan2) > units.MmToDrw(2000.0))
-                splitAxis = rSpan1 >= rSpan2 ? ax1 : ax2;
+                axisLoc = rSpan1 >= rSpan2 ? ax1 : ax2;
             else
-                splitAxis = sSpan1 >= sSpan2 ? ax1 : ax2;
+                axisLoc = sSpan1 >= sSpan2 ? ax1 : ax2;
+            splitAxis = axisLoc;
 
             // ترتيب الصواعد على محور التقسيم مع الاحتفاظ برقم كل صاعد الأصلي
             var orderedRisers = risers
-                .Select((pt, idx) => new { Pt = pt, OrigIdx = idx, Coord = (pt - splitOrigin).DotProduct(splitAxis) })
+                .Select((pt, idx) => new { Pt = pt, OrigIdx = idx, Coord = (pt - originLoc).DotProduct(axisLoc) })
                 .OrderBy(x => x.Coord)
                 .ToList();
 
             // تجميع الرشاشات في شرائح صفّية نظيفة على طول محور التقسيم حتى لا نقسم منتصف صف رشاشات أبداً
             double stripTol = units.MmToDrw(Math.Max(userSxM * 1000.0 * 0.45, 700.0));
             var sortedSpks = allSpks
-                .Select(s => new { Spk = s, Coord = (s.Pos - splitOrigin).DotProduct(splitAxis) })
+                .Select(s => new { Spk = s, Coord = (s.Pos - originLoc).DotProduct(axisLoc) })
                 .OrderBy(x => x.Coord)
                 .ToList();
 
@@ -1641,7 +1644,7 @@ namespace HvacDuctPlugin
                 {
                     var cur = strips[strips.Count - 1];
                     cur.Items.Add(it.Spk);
-                    strips[strips.Count - 1] = (cur.Items.Average(p => (p.Pos - splitOrigin).DotProduct(splitAxis)), cur.Items);
+                    strips[strips.Count - 1] = (cur.Items.Average(p => (p.Pos - originLoc).DotProduct(axisLoc)), cur.Items);
                 }
             }
 

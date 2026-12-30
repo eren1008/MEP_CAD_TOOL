@@ -1363,6 +1363,9 @@ namespace HvacDuctPlugin
             TerminalsAndEquipBuilder.EnsureLayersExist(db);
             PipeAccessoriesBuilder.EnsureLayersExist(db);
 
+            double boxW = cfg.SelectedBlockSizeMm;
+            double boxH = 250.0;
+
             using (Transaction tr = db.TransactionManager.StartTransaction())
             {
                 MepFlowXDataHelper.EnsureLayer(tr, db, DamperGeometryBuilder.VcdLayer, 3);
@@ -1370,8 +1373,6 @@ namespace HvacDuctPlugin
                 BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
                 string layer = TerminalsAndEquipBuilder.GrilleLayer;
                 short col = 5;
-                double boxW = cfg.SelectedBlockSizeMm;
-                double boxH = 250.0;
                 bool isDamper = false;
                 DamperType dmpType = DamperType.VCD;
 
