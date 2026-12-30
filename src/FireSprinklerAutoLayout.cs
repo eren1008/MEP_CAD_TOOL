@@ -39,6 +39,8 @@ namespace HvacDuctPlugin
         public List<List<Point2d>> RowGroups { get; set; } = new List<List<Point2d>>();
 
         public int TotalCount => Points.Count;
+        public bool TooManySprinklers { get; set; }
+        public long EstimatedGridCount { get; set; }
         public double CoveragePerSprinklerM2 => TotalCount > 0 ? RoomAreaM2 / TotalCount : 0.0;
         public double CellAreaM2 => (ActualSxM > 0.01 && ActualSyM > 0.01) ? (ActualSxM * ActualSyM) : CoveragePerSprinklerM2;
     }
@@ -64,6 +66,8 @@ namespace HvacDuctPlugin
         public double MinSubMainDnMm { get; set; } = 80.0; // 80=3", 65=2.5", 0=Auto NFPA
         public int SplitAxisMode { get; set; } = 0;        // 0=Auto, 1=Vertical (L/R), 2=Horizontal (B/T)
         public bool PlaceZcvAndTdv { get; set; } = true;
+        public double MmPerDrawingUnit { get; set; } = 1.0;
+        public string DrawingUnitLabel { get; set; } = "mm";
     }
 
     /// <summary>
@@ -216,6 +220,14 @@ namespace HvacDuctPlugin
                 ActualSyM = ny > 1 ? exactSyMm / 1000.0 : heightMm / 1000.0
             };
 
+            long estGrid = (long)nx * ny;
+            calc.EstimatedGridCount = estGrid;
+            if (estGrid > 15000)
+            {
+                calc.TooManySprinklers = true;
+                return calc;
+            }
+
             for (int r = 0; r < ny; r++)
             {
                 double y = minY + wallYMm + (r * exactSyMm);
@@ -327,6 +339,14 @@ namespace HvacDuctPlugin
 
             Point2d ToWorld(double lx, double ly) =>
                 new Point2d(cx + lx * cosP - ly * sinP, cy + lx * sinP + ly * cosP);
+
+            long estGrid = (long)nx * ny;
+            calc.EstimatedGridCount = estGrid;
+            if (estGrid > 15000)
+            {
+                calc.TooManySprinklers = true;
+                return calc;
+            }
 
             for (int r = 0; r < ny; r++)
             {
@@ -585,7 +605,8 @@ namespace HvacDuctPlugin
     public class SprinklerLayoutDialog : Window
     {
         private readonly List<Point2d> _poly;
-        private readonly double _mmPerDrwUnit;
+        private double _mmPerDrwUnit;
+        private readonly ComboBox _cmbUnit;
         private readonly ComboBox _cmbHazard;
         private readonly TextBox _txtRiserCount;
         private readonly TextBox _txtSubMainSpacing;
@@ -717,6 +738,14 @@ namespace HvacDuctPlugin
 
             double initAreaM2 = SprinklerPolygonCalculator.ComputeAreaM2(_poly) * _mmPerDrwUnit * _mmPerDrwUnit;
             int initRecRisers = Math.Max(1, Math.Min(6, (int)Math.Ceiling(initAreaM2 / 4831.0)));
+
+            _cmbUnit = new ComboBox { Height = 26 };
+            _cmbUnit.Items.Add("Millimeters — mm (1 m = 1000 CAD units)");
+            _cmbUnit.Items.Add("Centimeters — cm (1 m = 100 CAD units)");
+            _cmbUnit.Items.Add("Meters — m (1 m = 1 CAD unit)");
+            _cmbUnit.SelectedIndex = Math.Abs(_mmPerDrwUnit - 1000.0) < 1.0 ? 2 : (Math.Abs(_mmPerDrwUnit - 10.0) < 0.5 ? 1 : 0);
+            _cmbUnit.SelectionChanged += OnUnitChanged;
+            AddFormRow(grid, row++, "Drawing Unit (وحدة رسم اللوحة):", _cmbUnit);
 
             _cmbHazard = new ComboBox { Height = 26 };
             _cmbHazard.Items.Add("Ordinary Hazard (Max 12.1 m², Smax 4.6m)");
@@ -918,6 +947,19 @@ namespace HvacDuctPlugin
             };
         }
 
+        private void OnUnitChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (_cmbUnit == null) return;
+            _mmPerDrwUnit = _cmbUnit.SelectedIndex == 2 ? 1000.0 : (_cmbUnit.SelectedIndex == 1 ? 10.0 : 1.0);
+            double newAreaM2 = SprinklerPolygonCalculator.ComputeAreaM2(_poly) * _mmPerDrwUnit * _mmPerDrwUnit;
+            int recR = Math.Max(1, Math.Min(6, (int)Math.Ceiling(newAreaM2 / 4831.0)));
+            _updating = true;
+            if (_txtRiserCount != null)
+                _txtRiserCount.Text = recR.ToString(CultureInfo.InvariantCulture);
+            _updating = false;
+            RecalculateLive();
+        }
+
         private void OnHazardChanged(object sender, SelectionChangedEventArgs e)
         {
             _updating = true;
@@ -970,17 +1012,46 @@ namespace HvacDuctPlugin
             RecalculateLive();
         }
 
+        private static double NormalizeSpacingMeters(double rawVal)
+        {
+            // إذا كتب المهندس المسافة بالملليمتر سهواً (مثلاً 3000 بدل 3.0 م) نحولها تلقائياً إلى متر
+            if (rawVal >= 100.0) return rawVal / 1000.0;
+            return rawVal;
+        }
+
         private void RecalculateLive()
         {
             if (_updating) return;
 
-            double maxSx = ParseDouble(_txtMaxSx.Text, 3.35);
-            double maxSy = ParseDouble(_txtMaxSy.Text, 3.30);
+            double maxSx = NormalizeSpacingMeters(ParseDouble(_txtMaxSx.Text, 3.35));
+            double maxSy = NormalizeSpacingMeters(ParseDouble(_txtMaxSy.Text, 3.30));
             int nRisers = Math.Max(1, Math.Min(6, (int)Math.Round(ParseDouble(_txtRiserCount.Text, 1.0))));
             double subSpM = Math.Max(6.0, Math.Min(30.0, ParseDouble(_txtSubMainSpacing.Text, 15.0)));
 
+            SprinklerPolygonCalculator.GetBounds(_poly, out double pMinX, out double pMinY, out double pMaxX, out double pMaxY);
+            double rawW = pMaxX - pMinX;
+            double rawH = pMaxY - pMinY;
+            double stepXCad = (maxSx * 1000.0) / _mmPerDrwUnit;
+            double stepYCad = (maxSy * 1000.0) / _mmPerDrwUnit;
+            string unitTag = Math.Abs(_mmPerDrwUnit - 1000.0) < 1.0 ? "m" : (Math.Abs(_mmPerDrwUnit - 10.0) < 0.5 ? "cm" : "mm");
+
             LatestCalculation = SprinklerPolygonCalculator.ComputeGridExactSpacingAligned(_poly, maxSx, maxSy, 0.0, _mmPerDrwUnit);
             var c = LatestCalculation;
+
+            _lblArea.Text = $"Polyline: {rawW:0.#} × {rawH:0.#} CAD ({unitTag})  →  Real: {c.BoxWidthM:0.00} m × {c.BoxHeightM:0.00} m  |  Area: {c.RoomAreaM2:0.00} m²";
+
+            if (c.TooManySprinklers)
+            {
+                _lblCount.Text = $"⚠️ الوحدة غير مطابقة! الشبكة ستنتج {c.EstimatedGridCount:N0} رشاش ({c.Cols} × {c.Rows})";
+                _lblRiserPlan.Text = $"الخطوة الحالية: {stepXCad:0.#} × {stepYCad:0.#} وحدة رسم — غيّر (Drawing Unit) بالأعلى إلى mm أو cm أو m!";
+                _lblSpacing.Text = "";
+                _lblCoverage.Text = "";
+                _lblStatus.Text = "Status: BLOCKED — اختر وحدة الرسم الصحيحة للـ Polyline بالأعلى قبل الرسم";
+                _lblStatus.Foreground = new SolidColorBrush(WpfColor.FromRgb(255, 105, 105));
+                if (_btnGenerate != null) _btnGenerate.IsEnabled = false;
+                return;
+            }
+            if (_btnGenerate != null) _btnGenerate.IsEnabled = true;
 
             int basePerRiser = nRisers > 0 ? (c.TotalCount / nRisers) : c.TotalCount;
             int rem = nRisers > 0 ? (c.TotalCount % nRisers) : 0;
@@ -989,8 +1060,7 @@ namespace HvacDuctPlugin
                 parts.Add((basePerRiser + (i < rem ? 1 : 0)).ToString(CultureInfo.InvariantCulture));
             double areaPerRiser = nRisers > 0 ? (c.RoomAreaM2 / nRisers) : c.RoomAreaM2;
 
-            _lblArea.Text = $"Selected Polyline Area: {c.RoomAreaM2:0.00} m²   |   Room Size: {c.BoxWidthM:0.00} m × {c.BoxHeightM:0.00} m";
-            _lblCount.Text = $"Total Sprinklers: {c.TotalCount} Nos ({c.Cols} Cols × {c.Rows} Rows)  |  Sx = {maxSx:0.00} m × Sy = {maxSy:0.00} m";
+            _lblCount.Text = $"Total Sprinklers: {c.TotalCount} Nos ({c.Cols} Cols × {c.Rows} Rows)  |  Step: {maxSx:0.00}m ({stepXCad:0.#} {unitTag}) × {maxSy:0.00}m ({stepYCad:0.#} {unitTag})";
             _lblRiserPlan.Text = $"Equal Riser Split ({nRisers} Riser(s)): [{string.Join(" + ", parts)}] Spk (~{areaPerRiser:0} m²/Riser)  |  Sub-Mains every {subSpM:0.#} m";
             _lblSpacing.Text = $"Wall Distance: Wall X = {c.WallDistXM:0.00} m ({c.WallOffsetXCm:0.#} cm)  |  Wall Y = {c.WallDistYM:0.00} m ({c.WallOffsetYCm:0.#} cm)";
             _lblCoverage.Text = $"Coverage: {c.CoveragePerSprinklerM2:0.00} m²/spk  |  Tree: Riser → ZCV → Feed Main → Sub-Mains ({subSpM:0.#}m) → Branches";
@@ -1024,8 +1094,10 @@ namespace HvacDuctPlugin
 
         private void OnGenerateClick(object sender, RoutedEventArgs e)
         {
-            SelectedOptions.MaxSpacingXM = ParseDouble(_txtMaxSx.Text, 3.35);
-            SelectedOptions.MaxSpacingYM = ParseDouble(_txtMaxSy.Text, 3.30);
+            SelectedOptions.MaxSpacingXM = NormalizeSpacingMeters(ParseDouble(_txtMaxSx.Text, 3.35));
+            SelectedOptions.MaxSpacingYM = NormalizeSpacingMeters(ParseDouble(_txtMaxSy.Text, 3.30));
+            SelectedOptions.MmPerDrawingUnit = _mmPerDrwUnit;
+            SelectedOptions.DrawingUnitLabel = Math.Abs(_mmPerDrwUnit - 1000.0) < 1.0 ? "m" : (Math.Abs(_mmPerDrwUnit - 10.0) < 0.5 ? "cm" : "mm");
             SelectedOptions.WallOffsetCm = LatestCalculation != null ? LatestCalculation.WallOffsetCm : (Math.Min(SelectedOptions.MaxSpacingXM, SelectedOptions.MaxSpacingYM) * 50.0);
             SelectedOptions.PipeElevationMm = ParseDouble(_txtPipeElv.Text, 3100.0);
             SelectedOptions.SpkType = (SprinklerType)_cmbSpkType.SelectedIndex;
@@ -1105,10 +1177,10 @@ namespace HvacDuctPlugin
             double sampleSpan = Math.Max(bMaxX - bMinX, bMaxY - bMinY);
             DrawingUnitContext units = DrawingUnitContext.Resolve(db, RevitRoomSettings.Current.UnitOverride, sampleSpan);
 
-            double realAreaM2 = SprinklerPolygonCalculator.ComputeAreaM2(polyPts) * units.MmPerDrawingUnit * units.MmPerDrawingUnit;
-            if (realAreaM2 < 0.5)
+            double rawPolyArea = SprinklerPolygonCalculator.ComputeAreaM2(polyPts) * 1_000_000.0;
+            if (rawPolyArea < 0.25)
             {
-                ed.WriteMessage("\nSelected polyline area is too small (< 0.5 m²).");
+                ed.WriteMessage("\nSelected polyline is degenerate or empty.");
                 return;
             }
 
@@ -1119,6 +1191,10 @@ namespace HvacDuctPlugin
 
             var calc = dlg.LatestCalculation;
             var opt = dlg.SelectedOptions;
+            if (calc.TooManySprinklers) return;
+
+            // اعتماد وحدة الرسم المؤكَّدة من المستخدم داخل النافذة لكل الرشاشات والمواسير والبلوكات
+            units = DrawingUnitContext.FromMmPerUnit(opt.MmPerDrawingUnit, opt.DrawingUnitLabel);
 
             var risers = new List<Point3d>();
             if (opt.AutoDrawPipes)

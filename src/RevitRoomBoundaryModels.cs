@@ -57,6 +57,15 @@ namespace HvacDuctPlugin
         public double DrwAreaToM2(double areaDrw2) => areaDrw2 * (MmPerDrawingUnit * MmPerDrawingUnit) / 1000000.0;
         public double M2ToDrwArea(double areaM2) => areaM2 * 1000000.0 / (MmPerDrawingUnit * MmPerDrawingUnit);
 
+        public static DrawingUnitContext FromMmPerUnit(double mmPerDrawingUnit, string label = null)
+        {
+            double m = mmPerDrawingUnit > 1e-6 ? mmPerDrawingUnit : 1.0;
+            string lbl = !string.IsNullOrWhiteSpace(label)
+                ? label
+                : (Math.Abs(m - 1000.0) < 1.0 ? "m" : (Math.Abs(m - 10.0) < 0.5 ? "cm" : "mm"));
+            return new DrawingUnitContext { MmPerDrawingUnit = m, UnitLabel = lbl };
+        }
+
         public static DrawingUnitContext Resolve(
             Database db,
             RoomUnitOverride unitOverride,
@@ -70,16 +79,31 @@ namespace HvacDuctPlugin
             if (unitOverride == RoomUnitOverride.Meters)
                 return new DrawingUnitContext { MmPerDrawingUnit = 1000.0, UnitLabel = "m" };
 
+            double span = (sampleSpanDrw.HasValue && sampleSpanDrw.Value > 1e-3) ? sampleSpanDrw.Value : 0.0;
+
             if (db != null)
             {
                 switch (db.Insunits)
                 {
                     case UnitsValue.Millimeters:
+                        // فحص هندسي: إذا كان البوليلاين 1.5 إلى 350 وحدة فقط مع INSUNITS=mm فالرسم الفعلي بالمتر!
+                        if (span >= 1.5 && span <= 350.0)
+                            return new DrawingUnitContext { MmPerDrawingUnit = 1000.0, UnitLabel = "m (Auto-Fix from mm)", WasAutoInferred = true };
                         return new DrawingUnitContext { MmPerDrawingUnit = 1.0, UnitLabel = "mm (INSUNITS)" };
+
                     case UnitsValue.Centimeters:
+                        if (span > 50000.0)
+                            return new DrawingUnitContext { MmPerDrawingUnit = 1.0, UnitLabel = "mm (Auto-Fix from cm)", WasAutoInferred = true };
+                        if (span >= 1.5 && span < 150.0)
+                            return new DrawingUnitContext { MmPerDrawingUnit = 1000.0, UnitLabel = "m (Auto-Fix from cm)", WasAutoInferred = true };
                         return new DrawingUnitContext { MmPerDrawingUnit = 10.0, UnitLabel = "cm (INSUNITS)" };
+
                     case UnitsValue.Meters:
+                        // فحص هندسي حاسم: إذا كانت اللوحة INSUNITS=Meters لكن البوليلاين > 1500 وحدة (مثلاً 10,000 أو 100,000) فالرسم بالملليمتر وليس بالكيلومتر!
+                        if (span > 1500.0)
+                            return new DrawingUnitContext { MmPerDrawingUnit = 1.0, UnitLabel = "mm (Auto-Fix from m)", WasAutoInferred = true };
                         return new DrawingUnitContext { MmPerDrawingUnit = 1000.0, UnitLabel = "m (INSUNITS)" };
+
                     case UnitsValue.Inches:
                         return new DrawingUnitContext { MmPerDrawingUnit = 25.4, UnitLabel = "in (INSUNITS)" };
                     case UnitsValue.Feet:
@@ -99,14 +123,19 @@ namespace HvacDuctPlugin
                     return new DrawingUnitContext { MmPerDrawingUnit = 1.0, UnitLabel = "mm (Auto)", WasAutoInferred = true };
             }
 
-            // ثم الاستدلال من الأبعاد الكلية لمسقط المبنى
-            if (sampleSpanDrw.HasValue && sampleSpanDrw.Value > 1e-3)
+            // ثم الاستدلال من الأبعاد الكلية لمسقط المبنى أو الـ Polyline
+            if (span > 1e-3)
             {
-                double span = sampleSpanDrw.Value;
-                if (span >= 2.0 && span <= 280.0)
+                if (span >= 1.5 && span <= 400.0)
                     return new DrawingUnitContext { MmPerDrawingUnit = 1000.0, UnitLabel = "m (Auto)", WasAutoInferred = true };
-                if (span > 280.0 && span <= 3500.0)
-                    return new DrawingUnitContext { MmPerDrawingUnit = 10.0, UnitLabel = "cm (Auto)", WasAutoInferred = true };
+                if (span >= 1500.0)
+                    return new DrawingUnitContext { MmPerDrawingUnit = 1.0, UnitLabel = "mm (Auto)", WasAutoInferred = true };
+                if (span > 400.0 && span < 1500.0)
+                {
+                    if (MepFlowSettings.Current != null && MepFlowSettings.Current.ArchUnit == ArchUnitMode.Centimeters)
+                        return new DrawingUnitContext { MmPerDrawingUnit = 10.0, UnitLabel = "cm (Auto)", WasAutoInferred = true };
+                    return new DrawingUnitContext { MmPerDrawingUnit = 1.0, UnitLabel = "mm (Auto)", WasAutoInferred = true };
+                }
             }
 
             return new DrawingUnitContext { MmPerDrawingUnit = 1.0, UnitLabel = "mm (Default)", WasAutoInferred = true };
