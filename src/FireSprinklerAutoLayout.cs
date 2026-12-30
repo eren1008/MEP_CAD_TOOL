@@ -81,6 +81,21 @@ namespace HvacDuctPlugin
         // Multi-Polyline / Multi-Zone support
         public bool RisersPerPolyline { get; set; } = true;
         public List<int> PerPolylineRiserCounts { get; set; } = new List<int>();
+
+        // Obstacles / Barriers (حواجز اختيارية داخل الـ Polyline الكبير)
+        public bool UseObstacles { get; set; } = false;
+        public int ObstacleCount { get; set; } = 0;
+        public double ObstacleClearanceMm { get; set; } = 250.0;
+    }
+
+    public class FireObstacleZone
+    {
+        public List<Point2d> Polygon { get; set; } = new List<Point2d>();
+        public double MinX { get; set; }
+        public double MinY { get; set; }
+        public double MaxX { get; set; }
+        public double MaxY { get; set; }
+        public double AreaM2 { get; set; }
     }
 
     /// <summary>
@@ -647,6 +662,9 @@ namespace HvacDuctPlugin
         private readonly CheckBox _chkDoubleLine;
         private readonly CheckBox _chkZcvTdv;
         private readonly CheckBox _chkSummary;
+        private readonly CheckBox _chkUseObstacles;
+        private readonly TextBox _txtObstacleCount;
+        private readonly TextBox _txtObstacleClearance;
         private readonly Button _btnGenerate;
 
         private readonly TextBlock _lblArea;
@@ -890,6 +908,45 @@ namespace HvacDuctPlugin
             chkPanel.Children.Add(_chkSummary);
             root.Children.Add(chkPanel);
 
+            // بند جديد اختياري: حواجز (Obstacles / Barriers) داخل الـ Polyline الكبير
+            var obsBorder = new Border
+            {
+                Background = new SolidColorBrush(WpfColor.FromRgb(42, 34, 24)),
+                BorderBrush = new SolidColorBrush(WpfColor.FromRgb(225, 160, 60)),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(12, 8, 12, 8),
+                Margin = new Thickness(0, 0, 0, 10)
+            };
+            var obsStack = new StackPanel();
+            obsStack.Children.Add(new TextBlock
+            {
+                Text = "🚧 حواجز / Obstacles (اختياري — مناطق ممنوع المرور فوقها داخل الـ Polyline)",
+                FontWeight = FontWeights.Bold,
+                FontSize = 12.2,
+                Foreground = new SolidColorBrush(WpfColor.FromRgb(255, 200, 95)),
+                Margin = new Thickness(0, 0, 0, 4)
+            });
+
+            _chkUseObstacles = MakeCheckBox("تفعيل الحواجز (الالتفاف حولها بكيعان 90° ومنع الرشاشات والمواسير فوقها)", false);
+            obsStack.Children.Add(_chkUseObstacles);
+
+            var obsGrid = new Grid { Margin = new Thickness(0, 4, 0, 0) };
+            obsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(250) });
+            obsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            _txtObstacleCount = MakeInputBox("1");
+            _txtObstacleCount.IsEnabled = false;
+            AddFormRow(obsGrid, 0, "عدد الحواجز (Number of Obstacles 1-50):", _txtObstacleCount);
+
+            _txtObstacleClearance = MakeInputBox("250");
+            _txtObstacleClearance.IsEnabled = false;
+            AddFormRow(obsGrid, 1, "مسافة الأمان حول الحاجز (Clearance mm):", _txtObstacleClearance);
+
+            obsStack.Children.Add(obsGrid);
+            obsBorder.Child = obsStack;
+            root.Children.Add(obsBorder);
+
             var resBorder = new Border
             {
                 Background = new SolidColorBrush(WpfColor.FromRgb(36, 42, 52)),
@@ -934,6 +991,18 @@ namespace HvacDuctPlugin
             _txtSubMainSpacing.TextChanged += (s, e) => RecalculateLive();
             _chkPipes.Checked += (s, e) => UpdateGenerateButtonLabel();
             _chkPipes.Unchecked += (s, e) => UpdateGenerateButtonLabel();
+            _chkUseObstacles.Checked += (s, e) =>
+            {
+                _txtObstacleCount.IsEnabled = true;
+                _txtObstacleClearance.IsEnabled = true;
+                UpdateGenerateButtonLabel();
+            };
+            _chkUseObstacles.Unchecked += (s, e) =>
+            {
+                _txtObstacleCount.IsEnabled = false;
+                _txtObstacleClearance.IsEnabled = false;
+                UpdateGenerateButtonLabel();
+            };
 
             UpdateGenerateButtonLabel();
             RecalculateLive();
@@ -1003,17 +1072,23 @@ namespace HvacDuctPlugin
         private void UpdateGenerateButtonLabel()
         {
             if (_btnGenerate == null) return;
+            bool hasObs = _chkUseObstacles != null && _chkUseObstacles.IsChecked == true;
             if (_chkPipes.IsChecked == true)
             {
-                _btnGenerate.Content = _polylines.Count > 1
-                    ? $"Next — Pick Risers for {_polylines.Count} Zones (تحديد الصواعد والرسم)"
-                    : "Next — Pick Riser(s) & Draw (تحديد الصواعد والرسم)";
+                if (hasObs)
+                    _btnGenerate.Content = "Next — Pick Obstacles, Risers & Draw (تحديد الحواجز والصواعد)";
+                else
+                    _btnGenerate.Content = _polylines.Count > 1
+                        ? $"Next — Pick Risers for {_polylines.Count} Zones (تحديد الصواعد والرسم)"
+                        : "Next — Pick Riser(s) & Draw (تحديد الصواعد والرسم)";
             }
             else
             {
-                _btnGenerate.Content = _polylines.Count > 1
-                    ? $"Draw Sprinklers in {_polylines.Count} Zones (رسم الرشاشات فقط)"
-                    : "Draw Sprinkler Heads Only (رسم الرشاشات فقط)";
+                _btnGenerate.Content = hasObs
+                    ? "Next — Pick Obstacles & Draw Sprinklers (تحديد الحواجز والرشاشات)"
+                    : (_polylines.Count > 1
+                        ? $"Draw Sprinklers in {_polylines.Count} Zones (رسم الرشاشات فقط)"
+                        : "Draw Sprinkler Heads Only (رسم الرشاشات فقط)");
             }
         }
 
@@ -1320,6 +1395,11 @@ namespace HvacDuctPlugin
             SelectedOptions.PipeLabelUnit = (FirePipeLabelUnit)Math.Max(0, Math.Min(2, _cmbPipeLabelUnit.SelectedIndex));
             SelectedOptions.LabelEveryPipeSegment = true;
             SelectedOptions.SplitAxisMode = Math.Max(0, _cmbSplitMode.SelectedIndex);
+            SelectedOptions.UseObstacles = _chkUseObstacles != null && _chkUseObstacles.IsChecked == true;
+            SelectedOptions.ObstacleCount = SelectedOptions.UseObstacles
+                ? Math.Max(1, Math.Min(50, (int)Math.Round(ParseDouble(_txtObstacleCount.Text, 1.0))))
+                : 0;
+            SelectedOptions.ObstacleClearanceMm = Math.Max(50.0, Math.Min(1500.0, ParseDouble(_txtObstacleClearance.Text, 250.0)));
 
             RecalculateLive();
             DialogResult = true;
@@ -1348,6 +1428,18 @@ namespace HvacDuctPlugin
             public int SubMainCount;
             public int BranchLineCount;
             public int CrossCount;
+            public int ObstacleBypassCount;
+        }
+
+        private class FireObstacleRouterContext
+        {
+            public List<FireObstacleZone> Obstacles { get; } = new List<FireObstacleZone>();
+            public List<Point2d> OuterPoly { get; set; }
+            public double ClearanceDrw { get; set; }
+            public double LaneStepDrw { get; set; }
+            public Dictionary<long, int> LaneCounters { get; } = new Dictionary<long, int>();
+            public int BypassCount { get; set; }
+            public bool HasObstacles => Obstacles.Count > 0;
         }
 
         [CommandMethod("AUTO_SPRINKLER_LAYOUT")]
@@ -1378,6 +1470,7 @@ namespace HvacDuctPlugin
             int requestedPolys = pCountRes.Value;
 
             var polyIds = new List<ObjectId>();
+            var obstacleIds = new List<ObjectId>();
             var polyList = new List<List<Point2d>>();
 
             try
@@ -1456,6 +1549,132 @@ namespace HvacDuctPlugin
 
                 units = DrawingUnitContext.FromMmPerUnit(opt.MmPerDrawingUnit, opt.DrawingUnitLabel);
 
+                // 3.5 اختيار الحواجز (اختياري) — يمنع وضع رشاشات داخلها ويلف المواسير حولها بكيعان 90° نظيفة
+                var obstacles = new List<FireObstacleZone>();
+                int removedByObstacles = 0;
+
+                if (opt.UseObstacles && opt.ObstacleCount > 0)
+                {
+                    ed.WriteMessage($"
+[حواجز / Obstacles] اختر حتى {opt.ObstacleCount} حاجز (Polyline مغلق أو Circle) داخل المنطقة — أو اضغط Enter للاكتفاء:");
+                    for (int oi = 1; oi <= opt.ObstacleCount; oi++)
+                    {
+                        bool donePickingObstacles = false;
+                        while (true)
+                        {
+                            var peoObs = new PromptEntityOptions(
+                                $"
+Select Obstacle #{oi} of {opt.ObstacleCount} — closed Polyline or Circle (اختر الحاجز رقم {oi} — أو Enter للاكتفاء): ")
+                            {
+                                AllowNone = true
+                            };
+                            peoObs.SetRejectMessage("
+Please select a closed Polyline or Circle for the obstacle.");
+                            peoObs.AddAllowedClass(typeof(DbPolyline), exactMatch: true);
+                            peoObs.AddAllowedClass(typeof(Circle), exactMatch: true);
+
+                            PromptEntityResult perObs = ed.GetEntity(peoObs);
+                            if (perObs.Status == PromptStatus.Cancel) return;
+                            if (perObs.Status == PromptStatus.None)
+                            {
+                                donePickingObstacles = true;
+                                break;
+                            }
+                            if (perObs.Status != PromptStatus.OK) break;
+
+                            if (polyIds.Contains(perObs.ObjectId))
+                            {
+                                ed.WriteMessage("
+⚠️ لا يمكن اختيار حدود المنطقة الخارجية نفسها كحاجز — اختر حاجزاً داخل المنطقة.");
+                                continue;
+                            }
+                            if (obstacleIds.Contains(perObs.ObjectId))
+                            {
+                                ed.WriteMessage("
+⚠️ هذا الحاجز تم اختياره بالفعل — اختر حاجزاً آخر أو اضغط Enter.");
+                                continue;
+                            }
+
+                            FireObstacleZone obsZone = null;
+                            using (Transaction tr = db.TransactionManager.StartTransaction())
+                            {
+                                Entity ent = tr.GetObject(perObs.ObjectId, OpenMode.ForRead) as Entity;
+                                List<Point2d> oPts = null;
+                                if (ent is DbPolyline opl && opl.NumberOfVertices >= 3)
+                                {
+                                    oPts = SprinklerPolygonCalculator.ExtractPolygonPoints(opl);
+                                }
+                                else if (ent is Circle oc && oc.Radius > 1e-4)
+                                {
+                                    oPts = new List<Point2d>(16);
+                                    for (int s = 0; s < 16; s++)
+                                    {
+                                        double ang = (2.0 * Math.PI * s) / 16.0;
+                                        oPts.Add(new Point2d(oc.Center.X + oc.Radius * Math.Cos(ang), oc.Center.Y + oc.Radius * Math.Sin(ang)));
+                                    }
+                                }
+
+                                if (oPts != null && oPts.Count >= 3)
+                                {
+                                    SprinklerPolygonCalculator.GetBounds(oPts, out double ox1, out double oy1, out double ox2, out double oy2);
+                                    double oArea = SprinklerPolygonCalculator.ComputeAreaM2(oPts) * units.MmPerDrawingUnit * units.MmPerDrawingUnit;
+                                    obsZone = new FireObstacleZone
+                                    {
+                                        Polygon = oPts,
+                                        MinX = ox1, MinY = oy1, MaxX = ox2, MaxY = oy2,
+                                        AreaM2 = oArea
+                                    };
+                                    ent.Highlight();
+                                }
+                                tr.Commit();
+                            }
+
+                            if (obsZone != null)
+                            {
+                                obstacleIds.Add(perObs.ObjectId);
+                                obstacles.Add(obsZone);
+                                break;
+                            }
+                        }
+
+                        if (donePickingObstacles) break;
+                    }
+
+                    // استبعاد أي رشاشات تقع داخل الحواجز (مع مسافة أمان 120مم) قبل التقسيم المتساوي على الصواعد
+                    if (obstacles.Count > 0)
+                    {
+                        double spkEdgeBuf = Math.Min(units.MmToDrw(opt.ObstacleClearanceMm), units.MmToDrw(120.0));
+                        for (int ci = 0; ci < calcs.Count; ci++)
+                        {
+                            var gc = calcs[ci];
+                            int before = gc.Points.Count;
+                            gc.Points = gc.Points.Where(pt => !IsPointInsideAnyObstacle(pt, obstacles, spkEdgeBuf)).ToList();
+                            removedByObstacles += (before - gc.Points.Count);
+
+                            double obsAreaInside = 0.0;
+                            foreach (var oz in obstacles)
+                            {
+                                Point2d oCtr = new Point2d((oz.MinX + oz.MaxX) * 0.5, (oz.MinY + oz.MaxY) * 0.5);
+                                if (SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(oCtr, polyList[ci]))
+                                    obsAreaInside += oz.AreaM2;
+                            }
+                            if (obsAreaInside > 0.0 && gc.RoomAreaM2 > obsAreaInside)
+                                gc.RoomAreaM2 -= obsAreaInside;
+                        }
+                        ed.WriteMessage($"
+[حواجز / Obstacles] تم اعتماد {obstacles.Count} حاجز (استبعاد {removedByObstacles} رشاش داخل الحواجز) — سيتم التفاف المواسير حولها بكيعان 90°.");
+                    }
+
+                    SetHighlightForIds(db, obstacleIds, highlight: false);
+                }
+
+                if (calcs.Sum(x => x.TotalCount) == 0)
+                {
+                    ed.WriteMessage("
+⚠️ لا توجد رشاشات صالحة بعد استبعاد الحواجز.");
+                    return;
+                }
+
                 // 4. تحديد أماكن الصواعد ثم توزيع كل منطقة بنفس المحرك ثلاثي المستويات وبأقطار الجدول
                 var allReports = new List<RiserZoneReport>();
 
@@ -1518,7 +1737,7 @@ namespace HvacDuctPlugin
                         string zoneHeader = polyList.Count > 1 ? $"ZONE #{pIdx + 1:00}" : null;
                         var rep = CommitSprinklerNetwork(
                             db, polyList[pIdx], calcs[pIdx], opt, perZoneRisers[pIdx], units,
-                            perZoneStartNo[pIdx], zoneHeader);
+                            perZoneStartNo[pIdx], zoneHeader, obstacles);
                         allReports.AddRange(rep);
                     }
                 }
@@ -1571,7 +1790,7 @@ namespace HvacDuctPlugin
 
                     var rep = CommitSprinklerNetwork(
                         db, combinedBoxPoly, combinedCalc, opt, sharedRisers, units,
-                        startRiserNo: 1, zoneTitle: $"COMBINED ({polyList.Count} ZONES)");
+                        startRiserNo: 1, zoneTitle: $"COMBINED ({polyList.Count} ZONES)", obstacles: obstacles);
                     allReports.AddRange(rep);
                 }
 
@@ -1583,11 +1802,12 @@ namespace HvacDuctPlugin
 
                 ed.WriteMessage(
                     $"\n[Auto Sprinkler Layout] Done! {polyList.Count} Polyline(s) | Total={grandSpks} {opt.SpkType} sprinklers " +
-                    $"(Area={grandArea:0.0} m², Sub-Main Spacing={opt.SubMainSpacingM:0.#}m) -> {splitSummary}");
+                    $"(Area={grandArea:0.0} m², Sub-Main Spacing={opt.SubMainSpacingM:0.#}m, Obstacles={obstacles.Count}) -> {splitSummary}");
             }
             finally
             {
                 SetHighlightForIds(db, polyIds, highlight: false);
+                SetHighlightForIds(db, obstacleIds, highlight: false);
             }
         }
 
@@ -1621,7 +1841,8 @@ namespace HvacDuctPlugin
             List<Point3d> risers,
             DrawingUnitContext units,
             int startRiserNo = 1,
-            string zoneTitle = null)
+            string zoneTitle = null,
+            List<FireObstacleZone> obstacles = null)
         {
             var reports = new List<RiserZoneReport>();
             double blkScale = units.MmToDrw(1.0);
@@ -1724,10 +1945,22 @@ namespace HvacDuctPlugin
                             ? calc.RoomAreaM2 * ((double)zPts.Count / calc.TotalCount)
                             : 0.0;
 
+                        FireObstacleRouterContext obsCtx = null;
+                        if (obstacles != null && obstacles.Count > 0)
+                        {
+                            obsCtx = new FireObstacleRouterContext
+                            {
+                                OuterPoly = polyPts,
+                                ClearanceDrw = Mm(opt.ObstacleClearanceMm),
+                                LaneStepDrw = Mm(180.0)
+                            };
+                            obsCtx.Obstacles.AddRange(obstacles);
+                        }
+
                         var rp = BuildThreeTierZonePiping(
                             tr, db, space,
                             curRiserNo, risers[zIdx], zPts, polyPts, zoneAreaM2,
-                            opt, pipeLayer, riserBlkId, zcvBlkId, tdvBlkId, blkSc3, units);
+                            opt, pipeLayer, riserBlkId, zcvBlkId, tdvBlkId, blkSc3, units, obsCtx);
                         reports.Add(rp);
                     }
                 }
@@ -1744,7 +1977,10 @@ namespace HvacDuctPlugin
                         $"Area: {calc.RoomAreaM2:0.00} m² ({calc.BoxWidthM:0.0}m × {calc.BoxHeightM:0.0}m) | Units: {units.UnitLabel}",
                         $"Exact Spacing: Sx={calc.ActualSxM:0.00}m × Sy={calc.ActualSyM:0.00}m | Coverage: {calc.CoveragePerSprinklerM2:0.00} m²/Spk",
                         $"Total Sprinklers: {calc.TotalCount} Nos ({opt.SpkType}) | Sub-Main Spacing: {opt.SubMainSpacingM:0.#} m",
-                        "Hydraulic Tree: Riser → ZCV → Feed Main → Sub-Mains → Branch Lines (No direct heads on Feed Main)"
+                        "Hydraulic Tree: Riser → ZCV → Feed Main → Sub-Mains → Branch Lines (No direct heads on Feed Main)",
+                        (obstacles != null && obstacles.Count > 0)
+                            ? $"Obstacles Avoided: {obstacles.Count} Barrier(s) (Clearance {opt.ObstacleClearanceMm:0} mm — 90° Elbow Detours)"
+                            : "Obstacles: None"
                     };
 
                     foreach (var rp in reports)
@@ -1931,7 +2167,8 @@ namespace HvacDuctPlugin
             ObjectId zcvBlkId,
             ObjectId tdvBlkId,
             Scale3d blkSc3,
-            DrawingUnitContext units)
+            DrawingUnitContext units,
+            FireObstacleRouterContext obsCtx = null)
         {
             double blkScale = units.MmToDrw(1.0);
             double Mm(double mm) => units.MmToDrw(mm);
@@ -2093,12 +2330,20 @@ namespace HvacDuctPlugin
             subMainPlans = subMainPlans.OrderBy(x => x.SubFeedCoord).ToList();
             report.SubMainCount = subMainPlans.Count;
 
-            // 4. توصيل الصاعد (Riser) -> ZCV -> مدخل الخط الرئيسي (Feed Main)
+            // 4. توصيل الصاعد (Riser) -> ZCV -> مدخل الخط الرئيسي (Feed Main) مع الالتفاف حول الحواجز بكيعان 90°
             Point3d firstSubTap = feedAxisOrigin + uFeed * subMainPlans[0].SubFeedCoord;
             Point3d feedApproachPt = firstSubTap - uFeed * Math.Max(Mm(1400.0), feedMainOd * 5.0);
-
-            var riserRoute = BuildClean2LegOrtho(riserPt, feedApproachPt, uSub, uFeed, Mm(60.0));
             Point3d zcvPt = feedApproachPt + uFeed * Mm(550.0);
+
+            if (obsCtx != null && obsCtx.HasObstacles && IsPointInsideAnyObstacle(new Point2d(zcvPt.X, zcvPt.Y), obsCtx.Obstacles, obsCtx.ClearanceDrw))
+            {
+                zcvPt = NudgePointOutsideObstacles(zcvPt, uSub, obsCtx);
+                feedApproachPt = zcvPt - uFeed * Mm(550.0);
+            }
+
+            var riserRoute = RoutePolylineAroundObstacles(
+                BuildClean2LegOrtho(riserPt, feedApproachPt, uSub, uFeed, Mm(60.0)),
+                obsCtx, feedMainOd);
             double zcvAngleRad = Math.Atan2(uFeed.Y, uFeed.X);
 
             if (opt.PlaceZcvAndTdv)
@@ -2107,7 +2352,7 @@ namespace HvacDuctPlugin
 
                 Point3d zcvInlet = zcvPt - uFeed * Mm(180.0);
                 if ((zcvInlet - feedApproachPt).DotProduct(uFeed) > Mm(20.0))
-                    AppendFirePipeSeg(tr, db, space, feedApproachPt, zcvInlet, feedMainStartDn, opt.PipeElevationMm, opt.DoubleLinePipes, false, blkScale, opt.PipeLabelUnit);
+                    AppendFirePipeRouted(tr, db, space, feedApproachPt, zcvInlet, feedMainStartDn, pipeLayer, opt.PipeElevationMm, opt.DoubleLinePipes, false, blkScale, opt.PipeLabelUnit, obsCtx);
 
                 var zRef = new BlockReference(zcvPt, zcvBlkId)
                 {
@@ -2148,6 +2393,8 @@ namespace HvacDuctPlugin
                 var plan = subMainPlans[sm];
                 bool isLastSubMain = (sm == subMainPlans.Count - 1);
                 Point3d tapPt = feedAxisOrigin + uFeed * plan.SubFeedCoord;
+                if (obsCtx != null && obsCtx.HasObstacles && IsPointInsideAnyObstacle(new Point2d(tapPt.X, tapPt.Y), obsCtx.Obstacles, obsCtx.ClearanceDrw))
+                    tapPt = NudgePointOutsideObstacles(tapPt, uSub, obsCtx);
 
                 double curFeedDn = Math.Max(
                     opt.MinSubMainDnMm,
@@ -2184,8 +2431,7 @@ namespace HvacDuctPlugin
                 {
                     PipeTeeMetrics tm = PipeGeometryBuilder.ComputeTeeMetrics(curFeedOd, subOd);
                     Point3d teeIn = tapPt - uFeed * tm.BodyHalfLen;
-                    if ((teeIn - curFeedPt).DotProduct(uFeed) > Mm(20.0))
-                        AppendFirePipeSeg(tr, db, space, curFeedPt, teeIn, curFeedDn, opt.PipeElevationMm, opt.DoubleLinePipes, true, blkScale, opt.PipeLabelUnit);
+                    ConnectPipeAvoidingObstacles(tr, db, space, curFeedPt, teeIn, uFeed, uSub, curFeedDn, pipeLayer, opt.PipeElevationMm, opt.DoubleLinePipes, true, blkScale, opt.PipeLabelUnit, obsCtx);
 
                     var teeEnts = new List<Entity>();
                     PipeGeometryBuilder.BuildPipeTee90Styled(
@@ -2203,8 +2449,7 @@ namespace HvacDuctPlugin
                     Point3d t1 = tapPt - uFeed * trim;
                     Point3d t2 = tapPt + uSub * trim;
 
-                    if ((t1 - curFeedPt).DotProduct(uFeed) > Mm(20.0))
-                        AppendFirePipeSeg(tr, db, space, curFeedPt, t1, curFeedDn, opt.PipeElevationMm, opt.DoubleLinePipes, true, blkScale, opt.PipeLabelUnit);
+                    ConnectPipeAvoidingObstacles(tr, db, space, curFeedPt, t1, uFeed, uSub, curFeedDn, pipeLayer, opt.PipeElevationMm, opt.DoubleLinePipes, true, blkScale, opt.PipeLabelUnit, obsCtx);
 
                     var elbEnts = new List<Entity>();
                     PipeGeometryBuilder.BuildPipeElbowStyled(
@@ -2236,7 +2481,7 @@ namespace HvacDuctPlugin
                     tr, db, space,
                     subStartPt, tapPt, uSub, uFeed,
                     plan.Pts, subMainDn, opt, pipeLayer, blkScale, units,
-                    ref subBranches, ref subCrosses);
+                    ref subBranches, ref subCrosses, obsCtx);
 
                 report.BranchLineCount += subBranches;
                 report.CrossCount += subCrosses;
@@ -2248,8 +2493,8 @@ namespace HvacDuctPlugin
             // 7. محبس الاختبار والتصريف (TDV DN25) عند أبعد رشاش هيدروليكياً
             if (opt.PlaceZcvAndTdv)
             {
-                Point3d tdvPt = FindSafeTdvPoint(farthestSpk, polyPts, uFeed, uSub, Mm(420.0));
-                AppendFirePipeSeg(tr, db, space, farthestSpk, tdvPt, 25.0, opt.PipeElevationMm, opt.DoubleLinePipes, false, blkScale, opt.PipeLabelUnit);
+                Point3d tdvPt = FindSafeTdvPoint(farthestSpk, polyPts, uFeed, uSub, Mm(420.0), obsCtx);
+                AppendFirePipeRouted(tr, db, space, farthestSpk, tdvPt, 25.0, pipeLayer, opt.PipeElevationMm, opt.DoubleLinePipes, false, blkScale, opt.PipeLabelUnit, obsCtx);
                 var tdvRef = new BlockReference(tdvPt, tdvBlkId)
                 {
                     Layer = PipeAccessoriesBuilder.FireEqLayer,
@@ -2272,6 +2517,7 @@ namespace HvacDuctPlugin
                 tr.AddNewlyCreatedDBObject(tdvTag, true);
             }
 
+            if (obsCtx != null) report.ObstacleBypassCount = obsCtx.BypassCount;
             return report;
         }
 
@@ -2280,7 +2526,7 @@ namespace HvacDuctPlugin
             Point3d subStartPt, Point3d subAxisOrigin, Vector3d uSub, Vector3d uBranchPos,
             List<Point3d> bayPts, double startSubDn,
             SprinklerLayoutOptions opt, string pipeLayer, double blkScale, DrawingUnitContext units,
-            ref int branchCount, ref int crossCount)
+            ref int branchCount, ref int crossCount, FireObstacleRouterContext obsCtx = null)
         {
             if (bayPts == null || bayPts.Count == 0) return;
 
@@ -2327,9 +2573,28 @@ namespace HvacDuctPlugin
                 var st = stations[i];
                 bool isLast = (i == stations.Count - 1);
                 Point3d tapPt = subAxisOrigin + uSub * st.MeanS;
+                bool tapShifted = false;
+                if (obsCtx != null && obsCtx.HasObstacles && IsPointInsideAnyObstacle(new Point2d(tapPt.X, tapPt.Y), obsCtx.Obstacles, obsCtx.ClearanceDrw))
+                {
+                    tapPt = NudgePointOutsideObstacles(tapPt, uBranchPos, obsCtx);
+                    tapShifted = true;
+                }
 
-                var posList = st.PosSide.OrderBy(p => (p - tapPt).DotProduct(uBranchPos)).ToList();
-                var negList = st.NegSide.OrderBy(p => (p - tapPt).DotProduct(-uBranchPos)).ToList();
+                List<Point3d> posList;
+                List<Point3d> negList;
+                if (tapShifted)
+                {
+                    var combinedRow = new List<Point3d>(st.PosSide.Count + st.NegSide.Count);
+                    combinedRow.AddRange(st.PosSide);
+                    combinedRow.AddRange(st.NegSide);
+                    posList = combinedRow.Where(p => (p - tapPt).DotProduct(uBranchPos) >= 0.0).OrderBy(p => (p - tapPt).DotProduct(uBranchPos)).ToList();
+                    negList = combinedRow.Where(p => (p - tapPt).DotProduct(uBranchPos) < 0.0).OrderBy(p => (p - tapPt).DotProduct(-uBranchPos)).ToList();
+                }
+                else
+                {
+                    posList = st.PosSide.OrderBy(p => (p - tapPt).DotProduct(uBranchPos)).ToList();
+                    negList = st.NegSide.OrderBy(p => (p - tapPt).DotProduct(-uBranchPos)).ToList();
+                }
                 int stTotal = posList.Count + negList.Count;
                 if (stTotal == 0) continue;
 
@@ -2342,7 +2607,10 @@ namespace HvacDuctPlugin
                     double prevOd = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, prevSubDn) * blkScale;
                     double redLen = Math.Max(Mm(110.0), Math.Abs(prevOd - curSubOd) * 2.2);
                     double avail = (tapPt - curSubPt).DotProduct(uSub);
-                    if (avail > redLen + Mm(160.0))
+                    double latDiff = Math.Abs((tapPt - curSubPt).DotProduct(uBranchPos));
+                    Point3d chkRedEnd = curSubPt + uSub * (Mm(45.0) + redLen);
+                    bool redClear = latDiff < Mm(25.0) && !SegmentIntersectsAnyObstacle(curSubPt, chkRedEnd, obsCtx, prevOd * 0.5);
+                    if (redClear && avail > redLen + Mm(160.0))
                     {
                         Point3d rStart = curSubPt + uSub * Mm(45.0);
                         Point3d rEnd = rStart + uSub * redLen;
@@ -2369,8 +2637,7 @@ namespace HvacDuctPlugin
 
                     PipeCrossMetrics cm = PipeGeometryBuilder.ComputeCrossMetrics(curSubOd, odPos, odNeg);
                     Point3d inEnd = tapPt - uSub * cm.BodyHalfLen;
-                    if ((inEnd - curSubPt).DotProduct(uSub) > Mm(15.0))
-                        AppendFirePipeSeg(tr, db, space, curSubPt, inEnd, curSubDn, opt.PipeElevationMm, opt.DoubleLinePipes, writeSubTag, blkScale, opt.PipeLabelUnit);
+                    ConnectPipeAvoidingObstacles(tr, db, space, curSubPt, inEnd, uSub, uBranchPos, curSubDn, pipeLayer, opt.PipeElevationMm, opt.DoubleLinePipes, writeSubTag, blkScale, opt.PipeLabelUnit, obsCtx);
 
                     if (!isLast)
                     {
@@ -2398,8 +2665,8 @@ namespace HvacDuctPlugin
                         curSubPt = tapPt;
                     }
 
-                    DrawSingleBranchLine(tr, db, space, tapPt + uBranchPos * cm.OutletDistPos, tapPt, uBranchPos, posList, dnPos, opt, pipeLayer, blkScale, units, writeTag: opt.LabelEveryPipeSegment || (i == 0 || isLast));
-                    DrawSingleBranchLine(tr, db, space, tapPt - uBranchPos * cm.OutletDistNeg, tapPt, -uBranchPos, negList, dnNeg, opt, pipeLayer, blkScale, units, writeTag: opt.LabelEveryPipeSegment || (i == 0 || isLast));
+                    DrawSingleBranchLine(tr, db, space, tapPt + uBranchPos * cm.OutletDistPos, tapPt, uBranchPos, posList, dnPos, opt, pipeLayer, blkScale, units, writeTag: opt.LabelEveryPipeSegment || (i == 0 || isLast), obsCtx: obsCtx);
+                    DrawSingleBranchLine(tr, db, space, tapPt - uBranchPos * cm.OutletDistNeg, tapPt, -uBranchPos, negList, dnNeg, opt, pipeLayer, blkScale, units, writeTag: opt.LabelEveryPipeSegment || (i == 0 || isLast), obsCtx: obsCtx);
                     branchCount += 2;
                 }
                 else
@@ -2416,8 +2683,7 @@ namespace HvacDuctPlugin
                     {
                         PipeTeeMetrics tm = PipeGeometryBuilder.ComputeTeeMetrics(curSubOd, brOd);
                         Point3d inEnd = tapPt - uSub * tm.BodyHalfLen;
-                        if ((inEnd - curSubPt).DotProduct(uSub) > Mm(15.0))
-                            AppendFirePipeSeg(tr, db, space, curSubPt, inEnd, curSubDn, opt.PipeElevationMm, opt.DoubleLinePipes, writeSubTag, blkScale, opt.PipeLabelUnit);
+                        ConnectPipeAvoidingObstacles(tr, db, space, curSubPt, inEnd, uSub, uBranchPos, curSubDn, pipeLayer, opt.PipeElevationMm, opt.DoubleLinePipes, writeSubTag, blkScale, opt.PipeLabelUnit, obsCtx);
 
                         var teeEnts = new List<Entity>();
                         PipeGeometryBuilder.BuildPipeTee90Styled(
@@ -2435,8 +2701,7 @@ namespace HvacDuctPlugin
                         Point3d t1 = tapPt - uSub * trim;
                         Point3d t2 = tapPt + bDir * trim;
 
-                        if ((t1 - curSubPt).DotProduct(uSub) > Mm(15.0))
-                            AppendFirePipeSeg(tr, db, space, curSubPt, t1, curSubDn, opt.PipeElevationMm, opt.DoubleLinePipes, writeSubTag, blkScale, opt.PipeLabelUnit);
+                        ConnectPipeAvoidingObstacles(tr, db, space, curSubPt, t1, uSub, uBranchPos, curSubDn, pipeLayer, opt.PipeElevationMm, opt.DoubleLinePipes, writeSubTag, blkScale, opt.PipeLabelUnit, obsCtx);
 
                         var elbEnts = new List<Entity>();
                         PipeGeometryBuilder.BuildPipeElbowStyled(
@@ -2447,7 +2712,7 @@ namespace HvacDuctPlugin
                         curSubPt = tapPt;
                     }
 
-                    DrawSingleBranchLine(tr, db, space, brStart, tapPt, bDir, bList, brDn, opt, pipeLayer, blkScale, units, writeTag: opt.LabelEveryPipeSegment || (i == 0 || isLast));
+                    DrawSingleBranchLine(tr, db, space, brStart, tapPt, bDir, bList, brDn, opt, pipeLayer, blkScale, units, writeTag: opt.LabelEveryPipeSegment || (i == 0 || isLast), obsCtx: obsCtx);
                     branchCount++;
                 }
 
@@ -2461,7 +2726,7 @@ namespace HvacDuctPlugin
             Point3d brStartPt, Point3d tapOrigin, Vector3d brDir,
             List<Point3d> heads, double startDn,
             SprinklerLayoutOptions opt, string pipeLayer, double blkScale, DrawingUnitContext units,
-            bool writeTag)
+            bool writeTag, FireObstacleRouterContext obsCtx = null)
         {
             if (heads == null || heads.Count == 0) return;
             double Mm(double mm) => units.MmToDrw(mm);
@@ -2488,7 +2753,9 @@ namespace HvacDuctPlugin
                     double redLen = Math.Max(Mm(90.0), Math.Abs(odPrev - odNext) * 2.2);
                     double avail = (projPt - curPt).DotProduct(brDir);
 
-                    if (avail > spkClear + redLen + Mm(75.0))
+                    Point3d chkBrRedEnd = curPt + brDir * (spkClear + redLen);
+                    bool brRedClear = !SegmentIntersectsAnyObstacle(curPt, chkBrRedEnd, obsCtx, odPrev * 0.5);
+                    if (brRedClear && avail > spkClear + redLen + Mm(75.0))
                     {
                         Point3d rStart = curPt + brDir * spkClear;
                         Point3d rEnd = rStart + brDir * redLen;
@@ -2505,10 +2772,10 @@ namespace HvacDuctPlugin
 
                 bool showSegTag = writeTag;
                 if ((projPt - curPt).DotProduct(brDir) > Mm(15.0))
-                    AppendFirePipeSeg(tr, db, space, curPt, projPt, curDn, opt.PipeElevationMm, opt.DoubleLinePipes, showSegTag, blkScale, opt.PipeLabelUnit);
+                    AppendFirePipeRouted(tr, db, space, curPt, projPt, curDn, pipeLayer, opt.PipeElevationMm, opt.DoubleLinePipes, showSegTag, blkScale, opt.PipeLabelUnit, obsCtx);
 
                 if (sideShift > Mm(50.0))
-                    AppendFirePipeSeg(tr, db, space, projPt, heads[k], 25.0, opt.PipeElevationMm, opt.DoubleLinePipes, false, blkScale, opt.PipeLabelUnit);
+                    AppendFirePipeRouted(tr, db, space, projPt, heads[k], 25.0, pipeLayer, opt.PipeElevationMm, opt.DoubleLinePipes, false, blkScale, opt.PipeLabelUnit, obsCtx);
 
                 curPt = projPt;
             }
@@ -2708,13 +2975,317 @@ namespace HvacDuctPlugin
             }
         }
 
-        private static Point3d FindSafeTdvPoint(Point3d spkPos, List<Point2d> poly, Vector3d ax1, Vector3d ax2, double off)
+        // =====================================================================
+        // محرك تفادي الحواجز والالتفاف حولها بكيعان 90° نظيفة (Obstacle Detour Engine)
+        // =====================================================================
+        private static bool IsPointInsideAnyObstacle(Point2d pt, List<FireObstacleZone> obstacles, double marginDrw)
+        {
+            if (obstacles == null || obstacles.Count == 0) return false;
+            foreach (var obs in obstacles)
+            {
+                if (pt.X < obs.MinX - marginDrw || pt.X > obs.MaxX + marginDrw ||
+                    pt.Y < obs.MinY - marginDrw || pt.Y > obs.MaxY + marginDrw)
+                    continue;
+                if (SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(pt, obs.Polygon))
+                    return true;
+                if (marginDrw > 1e-4 && SprinklerPolygonCalculator.DistanceToEdgesMm(pt, obs.Polygon) <= marginDrw)
+                    return true;
+            }
+            return false;
+        }
+
+        private static bool SegmentIntersectsAnyObstacle(Point3d p1, Point3d p2, FireObstacleRouterContext obsCtx, double extraMarginDrw)
+        {
+            if (obsCtx == null || !obsCtx.HasObstacles) return false;
+            Vector3d vec = p2 - p1;
+            double len = vec.Length;
+            if (len < 1e-4) return false;
+            Vector3d u = vec.GetNormal();
+            Vector3d v = new Vector3d(-u.Y, u.X, 0.0);
+            double clr = obsCtx.ClearanceDrw + extraMarginDrw;
+
+            foreach (var obs in obsCtx.Obstacles)
+            {
+                double uMin = double.MaxValue, uMax = double.MinValue;
+                double vMin = double.MaxValue, vMax = double.MinValue;
+                foreach (var pt in obs.Polygon)
+                {
+                    double dx = pt.X - p1.X, dy = pt.Y - p1.Y;
+                    double pu = dx * u.X + dy * u.Y;
+                    double pv = dx * v.X + dy * v.Y;
+                    if (pu < uMin) uMin = pu;
+                    if (pu > uMax) uMax = pu;
+                    if (pv < vMin) vMin = pv;
+                    if (pv > vMax) vMax = pv;
+                }
+                if (uMax + clr > 1e-3 && uMin - clr < len - 1e-3 && vMin - clr < -1e-3 && vMax + clr > 1e-3)
+                    return true;
+            }
+            return false;
+        }
+
+        private static Point3d NudgePointOutsideObstacles(Point3d pt, Vector3d perpAxis, FireObstacleRouterContext obsCtx)
+        {
+            if (obsCtx == null || !obsCtx.HasObstacles) return pt;
+            Vector3d pDir = perpAxis.GetNormal();
+            double clr = obsCtx.ClearanceDrw;
+            Point3d cur = pt;
+
+            for (int iter = 0; iter < 4; iter++)
+            {
+                FireObstacleZone hit = null;
+                foreach (var obs in obsCtx.Obstacles)
+                {
+                    Point2d p2 = new Point2d(cur.X, cur.Y);
+                    if (p2.X >= obs.MinX - clr && p2.X <= obs.MaxX + clr &&
+                        p2.Y >= obs.MinY - clr && p2.Y <= obs.MaxY + clr &&
+                        (SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(p2, obs.Polygon) ||
+                         SprinklerPolygonCalculator.DistanceToEdgesMm(p2, obs.Polygon) <= clr))
+                    {
+                        hit = obs;
+                        break;
+                    }
+                }
+                if (hit == null) return cur;
+
+                double minP = double.MaxValue, maxP = double.MinValue;
+                foreach (var v in hit.Polygon)
+                {
+                    double proj = (v.X - cur.X) * pDir.X + (v.Y - cur.Y) * pDir.Y;
+                    if (proj < minP) minP = proj;
+                    if (proj > maxP) maxP = proj;
+                }
+
+                Point3d candPos = cur + pDir * (maxP + clr + obsCtx.LaneStepDrw * 0.4);
+                Point3d candNeg = cur + pDir * (minP - clr - obsCtx.LaneStepDrw * 0.4);
+                bool posIn = obsCtx.OuterPoly == null || SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(new Point2d(candPos.X, candPos.Y), obsCtx.OuterPoly);
+                bool negIn = obsCtx.OuterPoly == null || SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(new Point2d(candNeg.X, candNeg.Y), obsCtx.OuterPoly);
+
+                if (posIn && !negIn) cur = candPos;
+                else if (negIn && !posIn) cur = candNeg;
+                else cur = (candPos.DistanceTo(pt) <= candNeg.DistanceTo(pt)) ? candPos : candNeg;
+            }
+            return cur;
+        }
+
+        private static List<Point3d> RouteSegmentAroundObstacles(
+            Point3d p1, Point3d p2, FireObstacleRouterContext obsCtx, double pipeOdDrw, int depth = 0)
+        {
+            if (obsCtx == null || !obsCtx.HasObstacles || depth > 2)
+                return new List<Point3d> { p1, p2 };
+
+            Vector3d vec = p2 - p1;
+            double len = vec.Length;
+            if (len < 1e-3) return new List<Point3d> { p1, p2 };
+
+            Vector3d u = vec.GetNormal();
+            Vector3d v = new Vector3d(-u.Y, u.X, 0.0);
+            double clr = obsCtx.ClearanceDrw + pipeOdDrw * 0.5;
+            double minEndLeg = Math.Max(pipeOdDrw * 1.2, obsCtx.ClearanceDrw * 0.35);
+
+            var hits = new List<(double UMin, double UMax, double VMin, double VMax, int ObsIdx)>();
+            for (int oi = 0; oi < obsCtx.Obstacles.Count; oi++)
+            {
+                var obs = obsCtx.Obstacles[oi];
+                double uMin = double.MaxValue, uMax = double.MinValue;
+                double vMin = double.MaxValue, vMax = double.MinValue;
+                foreach (var pt in obs.Polygon)
+                {
+                    double dx = pt.X - p1.X, dy = pt.Y - p1.Y;
+                    double pu = dx * u.X + dy * u.Y;
+                    double pv = dx * v.X + dy * v.Y;
+                    if (pu < uMin) uMin = pu;
+                    if (pu > uMax) uMax = pu;
+                    if (pv < vMin) vMin = pv;
+                    if (pv > vMax) vMax = pv;
+                }
+                double iuMin = uMin - clr, iuMax = uMax + clr;
+                double ivMin = vMin - clr, ivMax = vMax + clr;
+                if (iuMax > minEndLeg * 0.3 && iuMin < len - minEndLeg * 0.3 && ivMin < -1e-3 && ivMax > 1e-3)
+                    hits.Add((iuMin, iuMax, ivMin, ivMax, oi));
+            }
+
+            if (hits.Count == 0)
+                return new List<Point3d> { p1, p2 };
+
+            hits = hits.OrderBy(h => h.UMin).ToList();
+
+            var merged = new List<(double UMin, double UMax, double VMin, double VMax, int ObsIdx)> { hits[0] };
+            for (int hi = 1; hi < hits.Count; hi++)
+            {
+                var prev = merged[merged.Count - 1];
+                var cur = hits[hi];
+                if (cur.UMin <= prev.UMax + Math.Max(clr * 1.5, obsCtx.LaneStepDrw * 1.5))
+                {
+                    merged[merged.Count - 1] = (
+                        prev.UMin,
+                        Math.Max(prev.UMax, cur.UMax),
+                        Math.Min(prev.VMin, cur.VMin),
+                        Math.Max(prev.VMax, cur.VMax),
+                        prev.ObsIdx);
+                }
+                else
+                {
+                    merged.Add(cur);
+                }
+            }
+
+            var rawPts = new List<Point3d> { p1 };
+            double laneStep = Math.Max(obsCtx.LaneStepDrw, pipeOdDrw * 2.2);
+
+            foreach (var h in merged)
+            {
+                Point3d testPosMid = p1 + u * ((h.UMin + h.UMax) * 0.5) + v * h.VMax;
+                Point3d testNegMid = p1 + u * ((h.UMin + h.UMax) * 0.5) + v * h.VMin;
+
+                bool posInPoly = obsCtx.OuterPoly == null || SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(new Point2d(testPosMid.X, testPosMid.Y), obsCtx.OuterPoly);
+                bool negInPoly = obsCtx.OuterPoly == null || SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(new Point2d(testNegMid.X, testNegMid.Y), obsCtx.OuterPoly);
+
+                double scorePos = Math.Abs(h.VMax) + (posInPoly ? 0.0 : len * 5.0);
+                double scoreNeg = Math.Abs(h.VMin) + (negInPoly ? 0.0 : len * 5.0);
+
+                Point3d pPosA = p1 + u * Math.Max(0.0, h.UMin) + v * h.VMax;
+                Point3d pPosB = p1 + u * Math.Min(len, h.UMax) + v * h.VMax;
+                Point3d pNegA = p1 + u * Math.Max(0.0, h.UMin) + v * h.VMin;
+                Point3d pNegB = p1 + u * Math.Min(len, h.UMax) + v * h.VMin;
+                if (SegmentIntersectsAnyObstacle(pPosA, pPosB, obsCtx, 0.0)) scorePos += len * 1.5;
+                if (SegmentIntersectsAnyObstacle(pNegA, pNegB, obsCtx, 0.0)) scoreNeg += len * 1.5;
+
+                int side = scorePos <= scoreNeg ? 1 : -1;
+
+                int orientBucket = Math.Abs(u.X) >= Math.Abs(u.Y) ? 0 : 1;
+                long laneKey = ((long)h.ObsIdx << 4) | ((long)orientBucket << 1) | (side > 0 ? 1L : 0L);
+                obsCtx.LaneCounters.TryGetValue(laneKey, out int laneIdx);
+                obsCtx.LaneCounters[laneKey] = laneIdx + 1;
+                double stagger = Math.Min(laneIdx, 5) * laneStep;
+
+                double uA = Math.Max(minEndLeg, h.UMin - stagger);
+                double uB = Math.Min(len - minEndLeg, h.UMax + stagger);
+                if (uB <= uA + minEndLeg * 0.5) continue;
+
+                double vBypass = side > 0 ? (h.VMax + stagger) : (h.VMin - stagger);
+
+                Point3d c1 = p1 + u * uA;
+                Point3d c2 = c1 + v * vBypass;
+                Point3d c3 = p1 + u * uB + v * vBypass;
+                Point3d c4 = p1 + u * uB;
+
+                rawPts.Add(c1);
+                rawPts.Add(c2);
+                rawPts.Add(c3);
+                rawPts.Add(c4);
+                obsCtx.BypassCount++;
+            }
+
+            rawPts.Add(p2);
+
+            var refined = new List<Point3d> { rawPts[0] };
+            for (int i = 0; i < rawPts.Count - 1; i++)
+            {
+                if (rawPts[i].DistanceTo(rawPts[i + 1]) < 1e-3) continue;
+                var sub = RouteSegmentAroundObstacles(rawPts[i], rawPts[i + 1], obsCtx, pipeOdDrw, depth + 1);
+                for (int k = 1; k < sub.Count; k++)
+                    refined.Add(sub[k]);
+            }
+
+            return SimplifyOrthogonalPolyline(refined, Math.Max(15.0 * (pipeOdDrw > 1e-4 ? pipeOdDrw / 35.0 : 1.0), 1e-3));
+        }
+
+        private static List<Point3d> RoutePolylineAroundObstacles(
+            List<Point3d> pts, FireObstacleRouterContext obsCtx, double pipeOdDrw)
+        {
+            if (pts == null || pts.Count < 2 || obsCtx == null || !obsCtx.HasObstacles)
+                return pts;
+
+            var routed = new List<Point3d> { pts[0] };
+            for (int i = 0; i < pts.Count - 1; i++)
+            {
+                var leg = RouteSegmentAroundObstacles(pts[i], pts[i + 1], obsCtx, pipeOdDrw, 0);
+                for (int k = 1; k < leg.Count; k++)
+                    routed.Add(leg[k]);
+            }
+            return SimplifyOrthogonalPolyline(routed, Math.Max(pipeOdDrw * 0.25, 1e-3));
+        }
+
+        private static List<Point3d> SimplifyOrthogonalPolyline(List<Point3d> pts, double tol)
+        {
+            if (pts == null || pts.Count <= 2) return pts;
+            var dedup = new List<Point3d> { pts[0] };
+            for (int i = 1; i < pts.Count; i++)
+            {
+                if (pts[i].DistanceTo(dedup[dedup.Count - 1]) > tol)
+                    dedup.Add(pts[i]);
+            }
+            if (dedup.Count <= 2) return dedup;
+
+            var clean = new List<Point3d> { dedup[0] };
+            for (int i = 1; i < dedup.Count - 1; i++)
+            {
+                Vector3d v1 = (dedup[i] - clean[clean.Count - 1]).GetNormal();
+                Vector3d v2 = (dedup[i + 1] - dedup[i]).GetNormal();
+                if (Math.Abs(v1.DotProduct(v2)) > 0.999)
+                    continue;
+                clean.Add(dedup[i]);
+            }
+            clean.Add(dedup[dedup.Count - 1]);
+            return clean;
+        }
+
+        private static void AppendFirePipeRouted(
+            Transaction tr, Database db, BlockTableRecord space,
+            Point3d p1, Point3d p2, double dnMm, string pipeLayer, double elvMm, bool doubleLine,
+            bool addTag, double blkScale, FirePipeLabelUnit labelUnit, FireObstacleRouterContext obsCtx)
+        {
+            double len = p1.DistanceTo(p2);
+            if (len < 15.0 * blkScale) return;
+
+            if (obsCtx == null || !obsCtx.HasObstacles)
+            {
+                AppendFirePipeSeg(tr, db, space, p1, p2, dnMm, elvMm, doubleLine, addTag, blkScale, labelUnit);
+                return;
+            }
+
+            double odDrw = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, dnMm) * blkScale;
+            var path = RouteSegmentAroundObstacles(p1, p2, obsCtx, odDrw, 0);
+            if (path.Count <= 2)
+                AppendFirePipeSeg(tr, db, space, p1, p2, dnMm, elvMm, doubleLine, addTag, blkScale, labelUnit);
+            else
+                DrawTrimmedFirePolyline(tr, db, space, path, dnMm, pipeLayer, elvMm, doubleLine, addTag, blkScale, labelUnit);
+        }
+
+        private static void ConnectPipeAvoidingObstacles(
+            Transaction tr, Database db, BlockTableRecord space,
+            Point3d fromPt, Point3d toPt, Vector3d primaryAxis, Vector3d perpAxis,
+            double dnMm, string pipeLayer, double elvMm, bool doubleLine,
+            bool addTag, double blkScale, FirePipeLabelUnit labelUnit, FireObstacleRouterContext obsCtx)
+        {
+            double dPrim = (toPt - fromPt).DotProduct(primaryAxis);
+            double dPerp = Math.Abs((toPt - fromPt).DotProduct(perpAxis));
+            if (dPrim <= 15.0 * blkScale && dPerp <= 15.0 * blkScale) return;
+
+            double odDrw = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, dnMm) * blkScale;
+            if (dPerp > 25.0 * blkScale)
+            {
+                var twoLeg = BuildClean2LegOrtho(fromPt, toPt, primaryAxis, perpAxis, 25.0 * blkScale);
+                var routed = RoutePolylineAroundObstacles(twoLeg, obsCtx, odDrw);
+                DrawTrimmedFirePolyline(tr, db, space, routed, dnMm, pipeLayer, elvMm, doubleLine, addTag, blkScale, labelUnit);
+            }
+            else if (dPrim > 15.0 * blkScale)
+            {
+                AppendFirePipeRouted(tr, db, space, fromPt, toPt, dnMm, pipeLayer, elvMm, doubleLine, addTag, blkScale, labelUnit, obsCtx);
+            }
+        }
+
+        private static Point3d FindSafeTdvPoint(
+            Point3d spkPos, List<Point2d> poly, Vector3d ax1, Vector3d ax2, double off, FireObstacleRouterContext obsCtx = null)
         {
             Vector3d[] dirs = { ax1, -ax1, ax2, -ax2 };
             foreach (var d in dirs)
             {
                 Point3d cand = spkPos + d * off;
-                if (SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(new Point2d(cand.X, cand.Y), poly))
+                Point2d c2 = new Point2d(cand.X, cand.Y);
+                if (SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(c2, poly) &&
+                    (obsCtx == null || !IsPointInsideAnyObstacle(c2, obsCtx.Obstacles, obsCtx.ClearanceDrw * 0.5)))
                     return cand;
             }
             return spkPos + ax1 * off;
