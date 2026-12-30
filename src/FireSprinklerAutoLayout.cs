@@ -1555,21 +1555,18 @@ namespace HvacDuctPlugin
 
                 if (opt.UseObstacles && opt.ObstacleCount > 0)
                 {
-                    ed.WriteMessage($"
-[حواجز / Obstacles] اختر حتى {opt.ObstacleCount} حاجز (Polyline مغلق أو Circle) داخل المنطقة — أو اضغط Enter للاكتفاء:");
+                    ed.WriteMessage($"\n[حواجز / Obstacles] اختر حتى {opt.ObstacleCount} حاجز (Polyline مغلق أو Circle) داخل المنطقة — أو اضغط Enter للاكتفاء:");
                     for (int oi = 1; oi <= opt.ObstacleCount; oi++)
                     {
                         bool donePickingObstacles = false;
                         while (true)
                         {
                             var peoObs = new PromptEntityOptions(
-                                $"
-Select Obstacle #{oi} of {opt.ObstacleCount} — closed Polyline or Circle (اختر الحاجز رقم {oi} — أو Enter للاكتفاء): ")
+                                $"\nSelect Obstacle #{oi} of {opt.ObstacleCount} — closed Polyline or Circle (اختر الحاجز رقم {oi} — أو Enter للاكتفاء): ")
                             {
                                 AllowNone = true
                             };
-                            peoObs.SetRejectMessage("
-Please select a closed Polyline or Circle for the obstacle.");
+                            peoObs.SetRejectMessage("\nPlease select a closed Polyline or Circle for the obstacle.");
                             peoObs.AddAllowedClass(typeof(DbPolyline), exactMatch: true);
                             peoObs.AddAllowedClass(typeof(Circle), exactMatch: true);
 
@@ -1584,14 +1581,12 @@ Please select a closed Polyline or Circle for the obstacle.");
 
                             if (polyIds.Contains(perObs.ObjectId))
                             {
-                                ed.WriteMessage("
-⚠️ لا يمكن اختيار حدود المنطقة الخارجية نفسها كحاجز — اختر حاجزاً داخل المنطقة.");
+                                ed.WriteMessage("\n⚠️ لا يمكن اختيار حدود المنطقة الخارجية نفسها كحاجز — اختر حاجزاً داخل المنطقة.");
                                 continue;
                             }
                             if (obstacleIds.Contains(perObs.ObjectId))
                             {
-                                ed.WriteMessage("
-⚠️ هذا الحاجز تم اختياره بالفعل — اختر حاجزاً آخر أو اضغط Enter.");
+                                ed.WriteMessage("\n⚠️ هذا الحاجز تم اختياره بالفعل — اختر حاجزاً آخر أو اضغط Enter.");
                                 continue;
                             }
 
@@ -1661,8 +1656,7 @@ Please select a closed Polyline or Circle for the obstacle.");
                             if (obsAreaInside > 0.0 && gc.RoomAreaM2 > obsAreaInside)
                                 gc.RoomAreaM2 -= obsAreaInside;
                         }
-                        ed.WriteMessage($"
-[حواجز / Obstacles] تم اعتماد {obstacles.Count} حاجز (استبعاد {removedByObstacles} رشاش داخل الحواجز) — سيتم التفاف المواسير حولها بكيعان 90°.");
+                        ed.WriteMessage($"\n[حواجز / Obstacles] تم اعتماد {obstacles.Count} حاجز (استبعاد {removedByObstacles} رشاش داخل الحواجز) — سيتم التفاف المواسير حولها بكيعان 90°.");
                     }
 
                     SetHighlightForIds(db, obstacleIds, highlight: false);
@@ -1670,8 +1664,7 @@ Please select a closed Polyline or Circle for the obstacle.");
 
                 if (calcs.Sum(x => x.TotalCount) == 0)
                 {
-                    ed.WriteMessage("
-⚠️ لا توجد رشاشات صالحة بعد استبعاد الحواجز.");
+                    ed.WriteMessage("\n⚠️ لا توجد رشاشات صالحة بعد استبعاد الحواجز.");
                     return;
                 }
 
