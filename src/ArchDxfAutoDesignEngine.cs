@@ -131,6 +131,7 @@ namespace HvacDuctPlugin
         private readonly ComboBox _cmbHazard;
         private readonly ComboBox _cmbSubMainSize;
         private readonly TextBox _txtRiserCount;
+        private readonly TextBox _txtMaxSpksPerRiser;
         private readonly TextBox _txtMaxSx;
         private readonly TextBox _txtMaxSy;
         private readonly TextBox _txtFhcReachM;
@@ -144,6 +145,7 @@ namespace HvacDuctPlugin
         public string HazardName { get; private set; } = "Ordinary Hazard";
         public FireSubMainDiameterMode SubMainMode { get; private set; } = FireSubMainDiameterMode.Fixed3InchDn80;
         public int RiserCount { get; private set; } = 1;
+        public int MaxSprinklersPerRiser { get; private set; } = 0;
         public double MaxSxM { get; private set; } = 3.40;
         public double MaxSyM { get; private set; } = 3.40;
         public double FhcCoverageRadiusM { get; private set; } = 30.0;
@@ -170,20 +172,26 @@ namespace HvacDuctPlugin
             var root = new StackPanel { Margin = new Thickness(18, 14, 18, 12) };
             root.Children.Add(MakeTitle("Auto Fire Fighting from Architectural Plan / DXF", WpfColor.FromRgb(255, 115, 115)));
 
-            int wetRooms = scan.AllSpaces.Count(s => s.Kind != ArchSpaceKind.ElectricalRoom && s.Kind != ArchSpaceKind.ExitStair && s.Kind != ArchSpaceKind.ElevatorShaft && s.Kind != ArchSpaceKind.ServiceShaft);
+            var wetList = scan.AllSpaces.Where(s => s.Kind != ArchSpaceKind.ElectricalRoom && s.Kind != ArchSpaceKind.ExitStair && s.Kind != ArchSpaceKind.ElevatorShaft && s.Kind != ArchSpaceKind.ServiceShaft).ToList();
+            int wetRooms = wetList.Count;
+            double totalWetAreaM2 = wetList.Sum(s => s.AreaM2);
+            int recRisers = Math.Max(1, Math.Min(6, (int)Math.Ceiling(totalWetAreaM2 / 4831.0)));
             int elecRooms = scan.AllSpaces.Count(s => s.Kind == ArchSpaceKind.ElectricalRoom);
             int retailShops = scan.AllSpaces.Count(s => s.Kind == ArchSpaceKind.Mercantile);
 
             root.Children.Add(MakeScanBanner(
                 $"Source: {sourceLabel}  ({(scan.ExtractedFromLooseLines ? "Wall-Snapped Loose Lines" : "Closed Polylines")})\n" +
-                $"• Wet Zones (Rooms/Corridors/Shops): {wetRooms}  (Corridors: {scan.Corridors.Count}, Shops: {retailShops})  |  Electrical (FM-200): {elecRooms}\n" +
-                $"• Escape Stairs: {scan.Stairs.Count}  |  Shafts: {scan.Shafts.Count}  |  Columns Avoided: {scan.Columns.Count}  |  Doors: {scan.Doors.Count}"));
+                $"• Wet Spaces: {wetRooms}  |  Total Wet Area: {totalWetAreaM2:0} m²  |  Recommended Risers (NFPA 13): {recRisers}\n" +
+                $"• Columns Detected: {scan.Columns.Count}  |  Corridors: {scan.Corridors.Count}  |  Stairs: {scan.Stairs.Count}  |  Elec (FM-200): {elecRooms}  |  Doors: {scan.Doors.Count}"));
 
-            var grid = Create2ColGrid(255);
+            var grid = Create2ColGrid(270);
             int r = 0;
 
-            _txtRiserCount = MakeHighlightBox("1");
+            _txtRiserCount = MakeHighlightBox(recRisers.ToString(CultureInfo.InvariantCulture));
             AddRow(grid, r++, "Number of Fire Risers (عدد الصواعد 1-6):", _txtRiserCount);
+
+            _txtMaxSpksPerRiser = MakeBox("0");
+            AddRow(grid, r++, "Max Sprinklers / Riser (0=توزيع متوازن، أو 200 مثلاً):", _txtMaxSpksPerRiser);
 
             _cmbHazard = new ComboBox { Height = 26 };
             _cmbHazard.Items.Add("Ordinary Hazard — Shops/Offices/Corridors (NFPA 13: 3.4m × 3.4m)");
@@ -239,6 +247,8 @@ namespace HvacDuctPlugin
         {
             SubMainMode = (FireSubMainDiameterMode)Math.Max(0, _cmbSubMainSize.SelectedIndex);
             RiserCount = Math.Max(1, Math.Min(6, (int)Math.Round(ParsePos(_txtRiserCount.Text, 1.0))));
+            double rawMaxSpk = ParsePos(_txtMaxSpksPerRiser.Text, 0.0);
+            MaxSprinklersPerRiser = rawMaxSpk >= 10.0 ? (int)Math.Round(rawMaxSpk) : 0;
             MaxSxM = ParsePos(_txtMaxSx.Text, 3.40);
             MaxSyM = ParsePos(_txtMaxSy.Text, 3.40);
             FhcCoverageRadiusM = ParsePos(_txtFhcReachM.Text, 30.0);
@@ -924,7 +934,6 @@ namespace HvacDuctPlugin
             LabelCollisionGuard labelGuard,
             AutoFireFromArchDialog dlg)
         {
-            // دعم تلقائي لوحدات اللوحة (mm / cm / m)
             DrawingUnitContext units = DrawingUnitContext.Resolve(db, RevitRoomSettings.Current.UnitOverride);
             double Mm(double mm) => units.MmToDrw(mm);
             double mmPerUnit = units.MmPerDrawingUnit;
@@ -937,29 +946,22 @@ namespace HvacDuctPlugin
                 s.Kind != ArchSpaceKind.ServiceShaft &&
                 s.AreaM2 >= 2.0).ToList();
 
-            // مضلعات العوائق المحظور اختراقها بالمواسير (سلالم هروب + مناور + غرف كهرباء FM-200)
             var forbiddenPolys = new List<List<Point2d>>();
             foreach (var st in scan.Stairs) if (st.Polygon?.Count >= 3) forbiddenPolys.Add(st.Polygon);
             foreach (var sh in scan.Shafts) if (sh.Polygon?.Count >= 3) forbiddenPolys.Add(sh.Polygon);
             if (dlg.ProtectElecWithFm200)
                 foreach (var er in elecRooms) if (er.Polygon?.Count >= 3) forbiddenPolys.Add(er.Polygon);
 
-            var zoneRooms = new List<List<DetectedArchSpace>>();
-            for (int i = 0; i < risers.Count; i++) zoneRooms.Add(new List<DetectedArchSpace>());
-            foreach (var rm in wetZones)
-                zoneRooms[NearestRiserIndex(rm.Centroid, risers)].Add(rm);
-
             var corridorSpaces = scan.AllSpaces
                 .Where(s => s.Kind == ArchSpaceKind.Corridor || s.Kind == ArchSpaceKind.ElevatorLobby)
                 .ToList();
 
-            // =========================================================================
-            // 1. تحديد أماكن صناديق الحريق FHC (100 GPM) حصرياً على جدران الطرقات الواسعة
-            // =========================================================================
+            // 1. تحديد أماكن صناديق الحريق FHC (100 GPM) — على جدران الطرقات أو محيط الصالة المفتوحة
             var fhcLocations = new List<(Point3d Pos, int RiserIdx, string LocationDesc, double MaxReachM)>();
             if (dlg.PlaceFhc100Gpm)
             {
                 double reachDrw = Mm(dlg.FhcCoverageRadiusM * 1000.0);
+                var wallHostSpaces = corridorSpaces.Count > 0 ? corridorSpaces : wetZones;
 
                 foreach (var st in scan.Stairs)
                 {
@@ -977,23 +979,35 @@ namespace HvacDuctPlugin
                         rawAnchor = new Point3d(st.Centroid.X, st.MinY - Mm(300.0), 0.0);
                     }
 
-                    Point3d wallSnap = SnapStrictlyToCorridorWall(rawAnchor, corridorSpaces, scan.Doors, Mm(220.0));
-                    Point2d safe2 = router.NudgePointAwayFromColumns(new Point2d(wallSnap.X, wallSnap.Y), null, Mm(320.0));
+                    Point3d wallSnap = SnapStrictlyToCorridorWall(rawAnchor, wallHostSpaces, scan.Doors, Mm(220.0));
+                    Point2d safe2 = router.NudgePointAwayFromColumns(new Point2d(wallSnap.X, wallSnap.Y), null, 320.0);
                     Point3d pos = new Point3d(safe2.X, safe2.Y, 0.0);
                     if (!fhcLocations.Any(f => f.Pos.DistanceTo(pos) < Mm(8500.0)))
-                        fhcLocations.Add((pos, NearestRiserIndex(pos, risers), $"Corridor @ {st.CleanTitle}", 0.0));
+                        fhcLocations.Add((pos, NearestRiserIndex(pos, risers), $"Wall @ {st.CleanTitle}", 0.0));
                 }
 
                 var checkPoints = new List<Point3d>();
-                foreach (var sp in scan.AllSpaces)
+                foreach (var sp in wetZones)
                 {
-                    if (sp.Kind == ArchSpaceKind.ExitStair || sp.Kind == ArchSpaceKind.ElevatorShaft || sp.Kind == ArchSpaceKind.ServiceShaft)
-                        continue;
                     checkPoints.Add(sp.Centroid);
+                    if (sp.AreaM2 >= 800.0 && sp.Polygon != null && sp.Polygon.Count >= 3)
+                    {
+                        // نقاط فحص إضافية على أركان الصالة الكبيرة لضمان تغطية خرطوم 30م بالكامل
+                        double inset = Mm(1500.0);
+                        double xL = sp.MinX + inset, xR = sp.MaxX - inset;
+                        double yB = sp.MinY + inset, yT = sp.MaxY - inset;
+                        if (xR > xL && yT > yB)
+                        {
+                            Point2d[] corners = { new Point2d(xL, yB), new Point2d(xR, yB), new Point2d(xR, yT), new Point2d(xL, yT) };
+                            foreach (var cp2 in corners)
+                                if (SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(cp2, sp.Polygon))
+                                    checkPoints.Add(new Point3d(cp2.X, cp2.Y, 0.0));
+                        }
+                    }
                 }
 
                 int guard = 0;
-                while (guard++ < 10)
+                while (guard++ < 12)
                 {
                     Point3d uncovered = Point3d.Origin;
                     double worstWalkDrw = 0.0;
@@ -1002,7 +1016,9 @@ namespace HvacDuctPlugin
                         double minWalk = double.MaxValue;
                         foreach (var f in fhcLocations)
                         {
-                            double walkDrw = ComputePolylineLenMm(router.Route(f.Pos, cp));
+                            double walkDrw = corridorSpaces.Count > 0
+                                ? ComputePolylineLenMm(router.Route(f.Pos, cp))
+                                : f.Pos.DistanceTo(cp);
                             if (walkDrw < minWalk) minWalk = walkDrw;
                         }
                         if (minWalk > worstWalkDrw) { worstWalkDrw = minWalk; uncovered = cp; }
@@ -1011,18 +1027,18 @@ namespace HvacDuctPlugin
                     if (fhcLocations.Count > 0 && worstWalkDrw <= reachDrw)
                         break;
 
-                    Point3d corrTarget = uncovered;
-                    if (corridorSpaces.Count > 0)
+                    Point3d wallTarget = uncovered;
+                    if (wallHostSpaces.Count > 0)
                     {
-                        var nearestCorr = corridorSpaces.OrderBy(c => c.Centroid.DistanceTo(uncovered)).First();
-                        corrTarget = WorstCaseTravelSolver.NearestPointOnPolygon(uncovered, nearestCorr.Polygon);
+                        var nearestHost = wallHostSpaces.OrderBy(c => c.Centroid.DistanceTo(uncovered)).First();
+                        wallTarget = WorstCaseTravelSolver.NearestPointOnPolygon(uncovered, nearestHost.Polygon);
                     }
 
-                    Point3d wallSnap = SnapStrictlyToCorridorWall(corrTarget, corridorSpaces, scan.Doors, Mm(220.0));
-                    Point2d safe2 = router.NudgePointAwayFromColumns(new Point2d(wallSnap.X, wallSnap.Y), null, Mm(320.0));
+                    Point3d wallSnap = SnapStrictlyToCorridorWall(wallTarget, wallHostSpaces, scan.Doors, Mm(220.0));
+                    Point2d safe2 = router.NudgePointAwayFromColumns(new Point2d(wallSnap.X, wallSnap.Y), null, 320.0);
                     Point3d pos = new Point3d(safe2.X, safe2.Y, 0.0);
                     if (fhcLocations.Any(f => f.Pos.DistanceTo(pos) < Mm(6000.0))) break;
-                    fhcLocations.Add((pos, NearestRiserIndex(pos, risers), "Corridor Mid-Zone (30m Reach)", 0.0));
+                    fhcLocations.Add((pos, NearestRiserIndex(pos, risers), "Perimeter / Corridor (30m Reach)", 0.0));
                 }
 
                 if (fhcLocations.Count > 0)
@@ -1034,7 +1050,9 @@ namespace HvacDuctPlugin
                         double bestW = double.MaxValue;
                         for (int i = 0; i < fhcLocations.Count; i++)
                         {
-                            double wDrw = ComputePolylineLenMm(router.Route(fhcLocations[i].Pos, cp));
+                            double wDrw = corridorSpaces.Count > 0
+                                ? ComputePolylineLenMm(router.Route(fhcLocations[i].Pos, cp))
+                                : fhcLocations[i].Pos.DistanceTo(cp);
                             if (wDrw < bestW) { bestW = wDrw; bestIdx = i; }
                         }
                         double walkM = units.DrwToMeters(bestW);
@@ -1059,6 +1077,46 @@ namespace HvacDuctPlugin
             double maxNfpaZoneAreaM2 = dlg.HazardName.ToUpperInvariant().Contains("EXTRA") ? 2323.0 : 4831.0;
             var zoneStats = new List<(int RiserNo, int Rooms, double AreaM2, int Spks, int Fhcs, double MainDn, bool AreaOk)>();
 
+            // =========================================================================
+            // 2. توليد شبكة الرشاشات بالكامل أولاً مع تفادي الأعمدة بدقة ثم تقسيمها على الصواعد بدون أي تعارض!
+            // =========================================================================
+            double buildingAngleRad = Math.Abs(scan.DominantAngleRad) > (1.0 * Math.PI / 180.0) ? scan.DominantAngleRad : 0.0;
+            var globalSprinklers = new List<PlacedFireSprinkler>();
+            var roomTotalSpks = new Dictionary<DetectedArchSpace, int>();
+
+            foreach (var rm in wetZones)
+            {
+                string rmHazard = (rm.Kind == ArchSpaceKind.StorageRoom || rm.Kind == ArchSpaceKind.MechanicalRoom)
+                    ? "Extra Hazard" : dlg.HazardName;
+
+                var calc = SprinklerPolygonCalculator.ComputeGridExactSpacingAligned(
+                    rm.Polygon, dlg.MaxSxM, dlg.MaxSyM, buildingAngleRad, mmPerUnit);
+                if (calc.Points.Count == 0) continue;
+
+                if ((calc.Cols > 1 && calc.ActualSxM < 1.80) || (calc.Rows > 1 && calc.ActualSyM < 1.80))
+                    coldSolderWarnings++;
+
+                int addedForRm = 0;
+                foreach (var p2 in calc.Points)
+                {
+                    Point2d safeP = router.NudgePointAwayFromColumns(p2, rm.Polygon, 380.0);
+                    globalSprinklers.Add(new PlacedFireSprinkler
+                    {
+                        Pos = new Point3d(safeP.X, safeP.Y, 0.0),
+                        Room = rm,
+                        HazardName = rmHazard
+                    });
+                    addedForRm++;
+                }
+                roomTotalSpks[rm] = addedForRm;
+            }
+
+            // تقسيم الرشاشات إلى زونات مستقلة تماماً (يدعم الصالة المفتوحة 7,000م² على رايزرين أو حد 200 رشاش/رايزر!)
+            var zoneSprinklers = PartitionSprinklersAcrossRisers(
+                globalSprinklers, wetZones, risers, buildingAngleRad, dlg.MaxSxM, maxNfpaZoneAreaM2,
+                dlg.MaxSprinklersPerRiser, units,
+                out Vector3d splitAxis, out List<double> zoneDividers, out Point3d splitOrigin, out bool usedSpatialSplit);
+
             using (Transaction tr = db.TransactionManager.StartTransaction())
             {
                 BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
@@ -1082,72 +1140,65 @@ namespace HvacDuctPlugin
                 double blkScale = units.MmToDrw(1.0);
                 Scale3d blkSc3 = new Scale3d(blkScale, blkScale, blkScale);
 
+                // رسم خطوط فاصل الزونات المنقّطة عند تقسيم المساحات الكبيرة بين عدة صواعد
+                if (usedSpatialSplit && zoneDividers.Count > 0 && globalSprinklers.Count > 0)
+                {
+                    EnsureZoneDividerLayer(tr, db);
+                    Vector3d divPerp = new Vector3d(-splitAxis.Y, splitAxis.X, 0.0);
+                    double minPerp = globalSprinklers.Min(sp => (sp.Pos - splitOrigin).DotProduct(divPerp)) - Mm(1800.0);
+                    double maxPerp = globalSprinklers.Max(sp => (sp.Pos - splitOrigin).DotProduct(divPerp)) + Mm(1800.0);
+
+                    for (int di = 0; di < zoneDividers.Count; di++)
+                    {
+                        double divCoord = zoneDividers[di];
+                        Point3d dA = splitOrigin + splitAxis * divCoord + divPerp * minPerp;
+                        Point3d dB = splitOrigin + splitAxis * divCoord + divPerp * maxPerp;
+                        var divLine = new DbPolyline(2);
+                        divLine.AddVertexAt(0, new Point2d(dA.X, dA.Y), 0.0, Mm(45.0), Mm(45.0));
+                        divLine.AddVertexAt(1, new Point2d(dB.X, dB.Y), 0.0, Mm(45.0), Mm(45.0));
+                        divLine.Layer = "P-FIRE-ZONE-DIV";
+                        divLine.ColorIndex = 2;
+                        space.AppendEntity(divLine); tr.AddNewlyCreatedDBObject(divLine, true);
+
+                        Point3d divMid = splitOrigin + splitAxis * divCoord + divPerp * (maxPerp + Mm(450.0));
+                        PlaceGuardedTag(tr, space, "P-FIRE-ZONE-DIV", divMid,
+                            $"◀ ZONE {di + 1} | ZONE {di + 2} ▶\\PFIRE RISER BOUNDARY", Mm(140.0), 2, labelGuard);
+                    }
+                }
+
                 for (int rIdx = 0; rIdx < risers.Count; rIdx++)
                 {
                     Point3d riserPt = risers[rIdx];
-                    var roomsInZone = zoneRooms[rIdx];
+                    var allZoneSprinklers = zoneSprinklers[rIdx];
                     var zoneFhcList = fhcLocations.Where(f => f.RiserIdx == rIdx).ToList();
-                    double zoneAreaM2 = roomsInZone.Sum(rm => rm.AreaM2);
 
-                    // -----------------------------------------------------------------
-                    // [أ] تحديد المحور الحقيقي للطرقة الرئيسية بمحاذاة زاوية المبنى (يدعم 1°–180°!)
-                    // -----------------------------------------------------------------
-                    ComputeCorridorSpineFrameAligned(
-                        riserPt, corridorSpaces, roomsInZone, scan.DominantAngleRad, units,
-                        out DetectedArchSpace primaryCorridor, out Point3d spineAnchor, out Vector3d uSpine, out Vector3d nSpine);
-                    double spineAngleRad = Math.Atan2(uSpine.Y, uSpine.X);
-
-                    // -----------------------------------------------------------------
-                    // [ب] توزيع الرشاشات بمحاذاة زاوية المبنى وتجميعها في شبكة NFPA 13 موحدة
-                    //     (بدون سحب خط منفرد لكل غرفة من الصاعد!)
-                    // -----------------------------------------------------------------
-                    var allZoneSprinklers = new List<PlacedFireSprinkler>();
-                    foreach (var rm in roomsInZone)
+                    // حساب المساحة الفعلية للزون (تناسبياً إذا كانت صالة واحدة مقسّمة بين عدة صواعد!)
+                    double zoneAreaM2 = 0.0;
+                    var zoneRoomGroups = allZoneSprinklers.Where(s => s.Room != null).GroupBy(s => s.Room).ToList();
+                    foreach (var grp in zoneRoomGroups)
                     {
-                        string rmHazard = (rm.Kind == ArchSpaceKind.StorageRoom || rm.Kind == ArchSpaceKind.MechanicalRoom)
-                            ? "Extra Hazard" : dlg.HazardName;
+                        int tot = roomTotalSpks.TryGetValue(grp.Key, out int cTot) && cTot > 0 ? cTot : grp.Count();
+                        zoneAreaM2 += grp.Key.AreaM2 * ((double)grp.Count() / tot);
+                    }
+                    var roomsInZone = zoneRoomGroups.Select(g => g.Key).ToList();
 
-                        var calc = SprinklerPolygonCalculator.ComputeGridExactSpacingAligned(
-                            rm.Polygon, dlg.MaxSxM, dlg.MaxSyM, spineAngleRad, mmPerUnit);
-                        if (calc.Points.Count == 0) continue;
-
-                        if ((calc.Cols > 1 && calc.ActualSxM < 1.80) || (calc.Rows > 1 && calc.ActualSyM < 1.80))
-                            coldSolderWarnings++;
-
-                        foreach (var p2 in calc.Points)
+                    // إدراج بلوكات الرشاشات الخاصة بهذا الصاعد فقط
+                    foreach (var sp in allZoneSprinklers)
+                    {
+                        var spRef = new BlockReference(sp.Pos, spkBlkId)
                         {
-                            Point2d safeP = router.NudgePointAwayFromColumns(p2, rm.Polygon, Mm(380.0));
-                            Point3d sp3 = new Point3d(safeP.X, safeP.Y, 0.0);
-                            var spRef = new BlockReference(sp3, spkBlkId)
-                            {
-                                Layer = PipeAccessoriesBuilder.SprinklerLayer,
-                                ScaleFactors = blkSc3
-                            };
-                            space.AppendEntity(spRef); tr.AddNewlyCreatedDBObject(spRef, true);
-                            PipeAccessoryXDataHelper.Attach(tr, db, spRef, "SPRINKLER", "PEND", $"SPK-Z{rIdx + 1}", 15.0, 0.0);
-
-                            double sCoord = (sp3 - spineAnchor).DotProduct(uSpine);
-                            double latCoord = (sp3 - spineAnchor).DotProduct(nSpine);
-                            allZoneSprinklers.Add(new PlacedFireSprinkler
-                            {
-                                Pos = sp3,
-                                Room = rm,
-                                HazardName = rmHazard,
-                                S = sCoord,
-                                Lat = latCoord,
-                                SideSign = latCoord >= 0.0 ? 1 : -1
-                            });
-                            totalSprinklers++;
-                        }
+                            Layer = PipeAccessoriesBuilder.SprinklerLayer,
+                            ScaleFactors = blkSc3
+                        };
+                        space.AppendEntity(spRef); tr.AddNewlyCreatedDBObject(spRef, true);
+                        PipeAccessoryXDataHelper.Attach(tr, db, spRef, "SPRINKLER", "PEND", $"SPK-Z{rIdx + 1}", 15.0, 0.0);
+                        totalSprinklers++;
                     }
 
                     int zoneSpkCount = allZoneSprinklers.Count;
                     double riserDn = zoneSpkCount > 100 ? 150.0 : (zoneSpkCount > 40 || zoneFhcList.Count >= 2 ? 100.0 : 80.0);
 
-                    // -----------------------------------------------------------------
-                    // [ج] التسلسل الهيدروليكي الصحيح بدون أي تداخل (Zero Overlap):
-                    //     1) FIRE RISER -> 2) Pre-ZCV DN65 FHC Tee -> 3) ZCV -> 4) Split Tee -> Cross-Main (3") -> Branch Lines
-                    // -----------------------------------------------------------------
+                    // إدراج الصاعد (FIRE RISER)
                     var rRef = new BlockReference(riserPt, riserBlkId)
                     {
                         Layer = PipeAccessoriesBuilder.FireEqLayer,
@@ -1155,6 +1206,84 @@ namespace HvacDuctPlugin
                     };
                     space.AppendEntity(rRef); tr.AddNewlyCreatedDBObject(rRef, true);
                     PipeAccessoryXDataHelper.Attach(tr, db, rRef, "RISER", "FF_RISER_UP", $"FIRE-RISER-{rIdx + 1:00} (DN{riserDn:0})", riserDn, 0.0);
+
+                    PlaceGuardedTag(tr, space, PipeCatalog.PipeTagLayer, riserPt + new Vector3d(0, Mm(360.0), 0),
+                        $"%%C{(riserDn >= 140 ? "6" : (riserDn >= 95 ? "4" : "3"))}\" FIRE RISER #{rIdx + 1:00}\\PZONE {rIdx + 1} ({zoneSpkCount} SPK | {zoneAreaM2:0} m²)", Mm(110.0), 1, labelGuard);
+
+                    if (zoneSpkCount == 0)
+                    {
+                        zoneStats.Add((rIdx + 1, 0, 0.0, 0, zoneFhcList.Count, riserDn, true));
+                        continue;
+                    }
+
+                    // تحديد هل الزون يحتاج شبكة صالة مفتوحة (خط رئيسي في المنتصف أو عدة Cross-Mains متوازية بدون أي تراكب فروع!)
+                    bool isExtraZone = dlg.HazardName.ToUpperInvariant().Contains("EXTRA");
+                    int maxPerBranchSide = isExtraZone ? 6 : 8;
+                    bool hasZoneCorridor = corridorSpaces.Count > 0 && !usedSpatialSplit;
+
+                    Vector3d uSpine, nSpine;
+                    Point3d spineAnchor;
+                    DetectedArchSpace primaryCorridor = null;
+
+                    if (!hasZoneCorridor)
+                    {
+                        // صالة مفتوحة / مستودع / زون مقسّم:
+                        // نختار اتجاه Cross-Main (uSpine) بحيث يكون الامتداد العمودي (الفروع) أنظف وأقل عدداً من الـ Cross-Mains
+                        Vector3d ax1 = new Vector3d(Math.Cos(buildingAngleRad), Math.Sin(buildingAngleRad), 0.0).GetNormal();
+                        Vector3d ax2 = new Vector3d(-ax1.Y, ax1.X, 0.0);
+                        Point3d zCtr = new Point3d(
+                            allZoneSprinklers.Average(x => x.Pos.X),
+                            allZoneSprinklers.Average(x => x.Pos.Y), 0.0);
+
+                        double span1 = allZoneSprinklers.Max(x => (x.Pos - zCtr).DotProduct(ax1)) - allZoneSprinklers.Min(x => (x.Pos - zCtr).DotProduct(ax1));
+                        double span2 = allZoneSprinklers.Max(x => (x.Pos - zCtr).DotProduct(ax2)) - allZoneSprinklers.Min(x => (x.Pos - zCtr).DotProduct(ax2));
+                        uSpine = span1 >= span2 ? ax1 : ax2;
+                        if (uSpine.X < -0.05 || (Math.Abs(uSpine.X) <= 0.05 && uSpine.Y < 0.0)) uSpine = -uSpine;
+                        nSpine = new Vector3d(-uSpine.Y, uSpine.X, 0.0);
+
+                        // تنفيذ الشبكة الشجرية النظيفة للصالة المفتوحة (Riser -> FHC -> ZCV -> Feed Main -> 1..N Cross-Mains -> Branches <= 8 Spk/side -> TDV)
+                        PlacedFireSprinkler openFarthest = null;
+                        double openFarthestDist = -1.0;
+
+                        DrawOpenZoneMultiCrossMainNetwork(
+                            tr, db, space, rIdx, riserPt, allZoneSprinklers, zoneFhcList,
+                            uSpine, nSpine, riserDn, maxPerBranchSide,
+                            dlg, scan.Columns, forbiddenPolys,
+                            fhcBlkId, zcvBlkId, blkSc3, pipeLayer, labelGuard, units,
+                            ref totalBranchLines, ref totalCrossFittings, ref totalSubMainWings,
+                            ref openFarthest, ref openFarthestDist);
+
+                        if (openFarthest != null)
+                        {
+                            Point3d tdvPt = FindSafeInsidePointForTdv(openFarthest.Pos, openFarthest.Room?.Polygon, uSpine, nSpine, Mm(420.0));
+                            AppendModonFireSegment(tr, db, space, openFarthest.Pos, tdvPt, 25.0, dlg.PipeElevationMm, dlg.DoubleLinePipes, false, labelGuard, blkScale);
+                            var tdvRef = new BlockReference(tdvPt, tdvBlkId) { Layer = PipeAccessoriesBuilder.FireEqLayer, ScaleFactors = blkSc3 };
+                            space.AppendEntity(tdvRef); tr.AddNewlyCreatedDBObject(tdvRef, true);
+                            PipeAccessoryXDataHelper.Attach(tr, db, tdvRef, "FIRE_VALVE", "TDV", $"TDV-Z{rIdx + 1:00} (DN25)", 25.0, dlg.PipeElevationMm);
+                            PlaceGuardedTag(tr, space, PipeCatalog.PipeTagLayer, tdvPt + new Vector3d(0, Mm(220.0), 0),
+                                $"INSPECTOR TEST (TDV-Z{rIdx + 1:00})\\PDN25 To Nearest Drain", Mm(80.0), 2, labelGuard);
+                        }
+
+                        double openMainDn = SprinklerPolygonCalculator.GetNfpaPipeDn(Math.Max(1, zoneSpkCount), dlg.HazardName);
+                        bool openAreaOk = zoneAreaM2 <= maxNfpaZoneAreaM2 + 5.0;
+                        zoneStats.Add((rIdx + 1, Math.Max(1, roomsInZone.Count), zoneAreaM2, zoneSpkCount, zoneFhcList.Count, openMainDn, openAreaOk));
+                        continue;
+                    }
+
+                    // -----------------------------------------------------------------
+                    // المسار الكلاسيكي للمباني متعددة الغرف ذات الطرقات الداخلية (Corridors)
+                    // -----------------------------------------------------------------
+                    ComputeCorridorSpineFrameAligned(
+                        riserPt, corridorSpaces, roomsInZone, scan.DominantAngleRad, units,
+                        out primaryCorridor, out spineAnchor, out uSpine, out nSpine);
+                    double spineAngleRad = Math.Atan2(uSpine.Y, uSpine.X);
+
+                    foreach (var sp in allZoneSprinklers)
+                    {
+                        sp.S = (sp.Pos - spineAnchor).DotProduct(uSpine);
+                        sp.Lat = (sp.Pos - spineAnchor).DotProduct(nSpine);
+                        sp.SideSign = sp.Lat >= 0.0 ? 1 : -1;
+                    }
 
                     double riserOd = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, riserDn) * blkScale;
                     double fhcOd = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, 65.0) * blkScale;
@@ -1164,7 +1293,6 @@ namespace HvacDuctPlugin
                     Point3d preZcvPt = spineAnchor;
                     PipeTeeMetrics preM = PipeGeometryBuilder.ComputeTeeMetrics(riserOd, fhcOd);
 
-                    // توصيل الصاعد إلى مدخل الـ Pre-ZCV Tee (مع قص دقيق عند حافة المشترك!)
                     Point3d riserTarget = zoneFhcList.Count > 0 ? (preZcvPt - uSpine * preM.BodyHalfLen) : preZcvPt;
                     if (riserPt.DistanceTo(riserTarget) > Mm(120.0))
                     {
@@ -1172,7 +1300,6 @@ namespace HvacDuctPlugin
                         DrawTrimmedPipePolyline(tr, db, space, riserStub, riserDn, pipeLayer, dlg.PipeElevationMm, dlg.DoubleLinePipes, false, labelGuard, blkScale);
                     }
 
-                    // 1) تفريعة صناديق الحريق FHC (DN65) قبل الـ ZCV مع تفرع Tee نظيف للجناحين (بدون تراكب!)
                     Point3d zcvEntryStart = preZcvPt;
                     if (zoneFhcList.Count > 0)
                     {
@@ -1193,7 +1320,6 @@ namespace HvacDuctPlugin
                         zcvEntryStart = preZcvPt + uSpine * preM.BodyHalfLen;
                     }
 
-                    // 2) تركيب مجموعة محبس التحكم بالزون ZCV بعد تفريعة الصناديق بمسافة آمنة
                     Vector3d spineAxis = uSpine;
                     Point3d zcvPt = preZcvPt + spineAxis * Math.Max(Mm(850.0), preM.BodyHalfLen + Mm(520.0));
                     Point3d zcvInlet = zcvPt - uSpine * Mm(180.0);
@@ -1211,12 +1337,9 @@ namespace HvacDuctPlugin
                     space.AppendEntity(zRef); tr.AddNewlyCreatedDBObject(zRef, true);
                     PipeAccessoryXDataHelper.Attach(tr, db, zRef, "ZCV", "ZCV", $"ZCV-{rIdx + 1:00} (DN{riserDn:0})", riserDn, 0.0);
 
-                    PlaceGuardedTag(tr, space, PipeCatalog.PipeTagLayer, riserPt + new Vector3d(0, Mm(360.0), 0),
-                        $"%%C{(riserDn >= 140 ? "6" : (riserDn >= 95 ? "4" : "3"))}\" FIRE RISER #{rIdx + 1:00}\\PTO SPRINKLER SYSTEM", Mm(105.0), 1, labelGuard);
                     PlaceGuardedTag(tr, space, PipeCatalog.PipeTagLayer, zcvPt - nSpine * Mm(380.0),
                         $"ZONE CONTROL VALVE (ZCV-{rIdx + 1:00})\\P{FormatDnAsModonInch(riserDn)} B.S. SCH40", Mm(95.0), 2, labelGuard);
 
-                    // 3) فصل الطرقات الثانوية (L / T Wings) + تجميع الرشاشات في خطوط فروع NFPA 13 موحدة على الجناحين
                     Point3d zcvOutlet = zcvPt + uSpine * Mm(340.0);
                     double zcvOutletS = (zcvOutlet - spineAnchor).DotProduct(uSpine);
 
@@ -1235,7 +1358,6 @@ namespace HvacDuctPlugin
 
                     if (fwdStations.Count > 0 && bwdStations.Count > 0)
                     {
-                        // مشترك تقسيم واحد نظيف بعد الـ ZCV: الأمامي يخرج من مخرج المشترك (BodyHalfLen)، والخلفي ينعطف بكوع 90° مقوس!
                         int fwdSpks = fwdStations.Sum(x => x.TotalSpks);
                         int bwdSpks = bwdStations.Sum(x => x.TotalSpks);
                         double fwdMainDn = ResolveFireSubMainDn(Math.Max(1, fwdSpks), dlg.HazardName, dlg.SubMainMode, riserDn);
@@ -1250,13 +1372,11 @@ namespace HvacDuctPlugin
                             FireSingleLineWidth(splitMainDn, blkScale), FireSingleLineWidth(bwdMainDn, blkScale));
                         foreach (var e in splitEnts) { space.AppendEntity(e); tr.AddNewlyCreatedDBObject(e, true); }
 
-                        // خط قصير من مخرج الـ ZCV حتى مدخل مشترك التقسيم (إن لزم)
                         Point3d zcvBodyEnd = zcvPt + uSpine * Mm(180.0);
                         Point3d splitIn = zcvOutlet - uSpine * sm.BodyHalfLen;
                         if ((splitIn - zcvBodyEnd).DotProduct(uSpine) > Mm(15.0))
                             AppendModonFireSegment(tr, db, space, zcvBodyEnd, splitIn, splitMainDn, dlg.PipeElevationMm, dlg.DoubleLinePipes, false, labelGuard, blkScale);
 
-                        // [1] الجناح الأمامي يبدأ بعد جسم الـ Tee تماماً (Zero Overlap!)
                         Point3d fwdStart = zcvOutlet + uSpine * sm.BodyHalfLen;
                         DrawEngineeredFireCrossMainWing(
                             tr, db, space, fwdStart, spineAnchor, uSpine, nSpine, +1,
@@ -1265,7 +1385,6 @@ namespace HvacDuctPlugin
                             ref totalBranchLines, ref totalCrossFittings, ref totalSubMainWings,
                             ref farthestRemote, ref farthestRemoteDist);
 
-                        // [2] الجناح الخلفي يخرج من فرعة الـ Tee -> ينعطف بكوع 90° نظيف عند -340مم -> يكمل باتجاه -uSpine
                         double bwdOff = Math.Max(Mm(360.0), sm.BranchOutletDist + bOd * 1.6);
                         Point3d bwdAnchor = spineAnchor - nSpine * bwdOff;
                         Point3d bwdCorner = zcvOutlet - nSpine * bwdOff;
@@ -1303,7 +1422,6 @@ namespace HvacDuctPlugin
                     }
                     else if (bwdStations.Count > 0)
                     {
-                        // التفاف U نظيف بكوعين مقوسين خلف الـ ZCV بدون أي تراكب!
                         int bwdSpks = bwdStations.Sum(x => x.TotalSpks);
                         double bwdMainDn = ResolveFireSubMainDn(Math.Max(1, bwdSpks), dlg.HazardName, dlg.SubMainMode, riserDn);
                         double bOd = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, bwdMainDn) * blkScale;
@@ -1324,16 +1442,11 @@ namespace HvacDuctPlugin
                             ref farthestRemote, ref farthestRemoteDist);
                     }
 
-                    // 4) محبس الاختبار والتصريف (TDV DN25) عند أبعد رشاش هيدروليكياً — داخل حدود الغرفة بأمان!
                     if (farthestRemote != null)
                     {
                         Point3d tdvPt = FindSafeInsidePointForTdv(farthestRemote.Pos, farthestRemote.Room?.Polygon, uSpine, nSpine, Mm(420.0));
                         AppendModonFireSegment(tr, db, space, farthestRemote.Pos, tdvPt, 25.0, dlg.PipeElevationMm, dlg.DoubleLinePipes, false, labelGuard, blkScale);
-                        var tdvRef = new BlockReference(tdvPt, tdvBlkId)
-                        {
-                            Layer = PipeAccessoriesBuilder.FireEqLayer,
-                            ScaleFactors = blkSc3
-                        };
+                        var tdvRef = new BlockReference(tdvPt, tdvBlkId) { Layer = PipeAccessoriesBuilder.FireEqLayer, ScaleFactors = blkSc3 };
                         space.AppendEntity(tdvRef); tr.AddNewlyCreatedDBObject(tdvRef, true);
                         PipeAccessoryXDataHelper.Attach(tr, db, tdvRef, "FIRE_VALVE", "TDV", $"TDV-Z{rIdx + 1:00} (DN25)", 25.0, dlg.PipeElevationMm);
                         PlaceGuardedTag(tr, space, PipeCatalog.PipeTagLayer, tdvPt + new Vector3d(0, Mm(220.0), 0),
@@ -1341,7 +1454,7 @@ namespace HvacDuctPlugin
                     }
 
                     double zoneMainDn = SprinklerPolygonCalculator.GetNfpaPipeDn(Math.Max(1, zoneSpkCount), dlg.HazardName);
-                    bool areaOk = zoneAreaM2 <= maxNfpaZoneAreaM2;
+                    bool areaOk = zoneAreaM2 <= maxNfpaZoneAreaM2 + 5.0;
                     zoneStats.Add((rIdx + 1, roomsInZone.Count, zoneAreaM2, zoneSpkCount, zoneFhcList.Count, zoneMainDn, areaOk));
                 }
 
@@ -1358,20 +1471,12 @@ namespace HvacDuctPlugin
                     int bNo = 1;
                     foreach (var er in elecRooms)
                     {
-                        var nRef = new BlockReference(er.Centroid, nozId)
-                        {
-                            Layer = FireSuppressionBuilder.GasEquipLayer,
-                            ScaleFactors = blkSc3
-                        };
+                        var nRef = new BlockReference(er.Centroid, nozId) { Layer = FireSuppressionBuilder.GasEquipLayer, ScaleFactors = blkSc3 };
                         space.AppendEntity(nRef); tr.AddNewlyCreatedDBObject(nRef, true);
                         PipeAccessoryXDataHelper.Attach(tr, db, nRef, "GAS_NOZZLE", "FM200", "FM200-NOZ (360°)", 360.0, 0.0);
 
                         Point3d cPt = new Point3d(er.MinX + Mm(420.0), er.MinY + Mm(380.0), 0.0);
-                        var cRef = new BlockReference(cPt, cylId)
-                        {
-                            Layer = FireSuppressionBuilder.GasEquipLayer,
-                            ScaleFactors = blkSc3
-                        };
+                        var cRef = new BlockReference(cPt, cylId) { Layer = FireSuppressionBuilder.GasEquipLayer, ScaleFactors = blkSc3 };
                         space.AppendEntity(cRef); tr.AddNewlyCreatedDBObject(cRef, true);
                         PipeAccessoryXDataHelper.Attach(tr, db, cRef, "GAS_CYL", "FM200", $"FM200-BANK-{bNo:00}", 2.0, 120.0);
 
@@ -1387,16 +1492,23 @@ namespace HvacDuctPlugin
                 {
                     var rows = new List<(string K, string V, short Col)>
                     {
-                        ("Hazard & Exact User Spacing", $"{dlg.HazardName} | Sx={dlg.MaxSxM:0.00}m × Sy={dlg.MaxSyM:0.00}m (Aligned to Building Angle) | Units: {units.UnitLabel}", 7),
-                        ("Hydraulic Tree Architecture", $"Riser -> Pre-ZCV DN65 FHC | ZCV -> {FormatFireSubMainModeLabel(dlg.SubMainMode)} -> {totalBranchLines} Shared NFPA 13 Branch Lines ({totalCrossFittings} Crosses, {totalSubMainWings} Sub-Main Wings)", 4)
+                        ("Hazard & Exact User Spacing", $"{dlg.HazardName} | Sx={dlg.MaxSxM:0.00}m × Sy={dlg.MaxSyM:0.00}m | Columns Avoided: {scan.Columns.Count} | Units: {units.UnitLabel}", 7),
+                        ("Hydraulic Tree Architecture", $"Riser -> Pre-ZCV DN65 FHC | ZCV -> Feed Main -> {FormatFireSubMainModeLabel(dlg.SubMainMode)} -> {totalBranchLines} Shared Branch Lines ({totalCrossFittings} Crosses, {totalSubMainWings} Sub-Mains)", 4)
                     };
+                    if (dlg.MaxSprinklersPerRiser > 0)
+                    {
+                        int needed = (int)Math.Ceiling((double)totalSprinklers / dlg.MaxSprinklersPerRiser);
+                        rows.Add(("Max Sprinklers / Riser Cap", $"Target <= {dlg.MaxSprinklersPerRiser} Spk/Riser | Total {totalSprinklers} Spk (Recommended Risers: {needed})", needed > risers.Count ? (short)1 : (short)3));
+                    }
                     foreach (var zs in zoneStats)
                     {
                         string areaTag = zs.AreaOk ? "OK" : $"EXCEEDS {maxNfpaZoneAreaM2:0}m²!";
+                        bool capOk = dlg.MaxSprinklersPerRiser <= 0 || zs.Spks <= dlg.MaxSprinklersPerRiser;
+                        string capNote = capOk ? "" : $" [OVER CAP {dlg.MaxSprinklersPerRiser}]";
                         rows.Add((
                             $"FIRE RISER #{zs.RiserNo:00} (ZCV+TDV)",
-                            $"{zs.Rooms} Zones ({zs.AreaM2:0}m² [{areaTag}]) | {zs.Spks} Spk (Main DN{zs.MainDn:0}) | {zs.Fhcs} FHC",
-                            zs.AreaOk ? (short)3 : (short)1));
+                            $"{zs.Rooms} Space(s) ({zs.AreaM2:0}m² [{areaTag}]) | {zs.Spks} Spk{capNote} (Main DN{zs.MainDn:0}) | {zs.Fhcs} FHC",
+                            (zs.AreaOk && capOk) ? (short)3 : (short)1));
                     }
                     for (int i = 0; i < fhcLocations.Count; i++)
                     {
@@ -1420,8 +1532,468 @@ namespace HvacDuctPlugin
             }
 
             ed.WriteMessage(
-                $"\n[Auto Fire DXF v14.14] Complete! {risers.Count} Riser(s) -> Pre-ZCV FHC DN65 ({fhcLocations.Count} FHC) + ZCV -> " +
-                $"{totalBranchLines} Shared NFPA 13 Branch Lines ({totalCrossFittings} 4-Way Crosses, {totalSubMainWings} Sub-Main Wings), {totalSprinklers} Sprinklers, {totalFm200} FM-200 room(s).");
+                $"\n[Auto Fire DXF v14.18] Complete! {risers.Count} Riser(s), {scan.Columns.Count} Column(s) avoided -> " +
+                $"{totalBranchLines} Shared Branch Lines ({totalCrossFittings} 4-Way Crosses, {totalSubMainWings} Sub-Mains), {totalSprinklers} Sprinklers, {fhcLocations.Count} FHC.");
+        }
+
+        private static void EnsureZoneDividerLayer(Transaction tr, Database db)
+        {
+            LayerTable lt = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
+            if (lt.Has("P-FIRE-ZONE-DIV")) return;
+            lt.UpgradeOpen();
+            var ltr = new LayerTableRecord
+            {
+                Name = "P-FIRE-ZONE-DIV",
+                Color = AcadColor.FromColorIndex(ColorMethod.ByAci, 2)
+            };
+            LinetypeTable ltt = (LinetypeTable)tr.GetObject(db.LinetypeTableId, OpenMode.ForRead);
+            if (ltt.Has("DASHED")) ltr.LinetypeObjectId = ltt["DASHED"];
+            else if (ltt.Has("CENTER")) ltr.LinetypeObjectId = ltt["CENTER"];
+            lt.Add(ltr);
+            tr.AddNewlyCreatedDBObject(ltr, true);
+        }
+
+        /// <summary>
+        /// يقسّم الرشاشات بين الصواعد المتعددة بفاصل هندسي نظيف بدون أي تداخل (يدعم الصالات المفتوحة 7000م²+ وحد الرشاشات لكل صاعد)
+        /// </summary>
+        private static List<List<PlacedFireSprinkler>> PartitionSprinklersAcrossRisers(
+            List<PlacedFireSprinkler> allSpks,
+            List<DetectedArchSpace> wetZones,
+            List<Point3d> risers,
+            double buildingAngleRad,
+            double userSxM,
+            double maxNfpaZoneAreaM2,
+            int maxSpksPerRiser,
+            DrawingUnitContext units,
+            out Vector3d splitAxis,
+            out List<double> dividerCoords,
+            out Point3d splitOrigin,
+            out bool usedSpatialSplit)
+        {
+            int nR = risers.Count;
+            var result = new List<List<PlacedFireSprinkler>>(nR);
+            for (int i = 0; i < nR; i++) result.Add(new List<PlacedFireSprinkler>());
+            dividerCoords = new List<double>();
+            splitAxis = new Vector3d(Math.Cos(buildingAngleRad), Math.Sin(buildingAngleRad), 0.0).GetNormal();
+            splitOrigin = allSpks.Count > 0
+                ? new Point3d(allSpks.Average(s => s.Pos.X), allSpks.Average(s => s.Pos.Y), 0.0)
+                : Point3d.Origin;
+            usedSpatialSplit = false;
+
+            if (allSpks.Count == 0 || nR == 0) return result;
+            if (nR == 1)
+            {
+                result[0].AddRange(allSpks);
+                return result;
+            }
+
+            bool hasOversizedRoom = wetZones.Any(r => r.AreaM2 > maxNfpaZoneAreaM2);
+            bool needSpatialSplit = (wetZones.Count < nR) || hasOversizedRoom || (maxSpksPerRiser > 0);
+
+            if (!needSpatialSplit)
+            {
+                foreach (var sp in allSpks)
+                {
+                    Point3d refPt = sp.Room != null ? sp.Room.Centroid : sp.Pos;
+                    result[NearestRiserIndex(refPt, risers)].Add(sp);
+                }
+                if (result.All(z => z.Count > 0))
+                    return result;
+                for (int i = 0; i < nR; i++) result[i].Clear();
+            }
+
+            // التقسيم المكاني النظيف على طول المحور الرئيسي للفصل بين الصواعد (بدون أي تقاطع بين الزونات!)
+            usedSpatialSplit = true;
+            Vector3d ax1 = new Vector3d(Math.Cos(buildingAngleRad), Math.Sin(buildingAngleRad), 0.0).GetNormal();
+            Vector3d ax2 = new Vector3d(-ax1.Y, ax1.X, 0.0);
+
+            double rSpan1 = risers.Max(p => (p - splitOrigin).DotProduct(ax1)) - risers.Min(p => (p - splitOrigin).DotProduct(ax1));
+            double rSpan2 = risers.Max(p => (p - splitOrigin).DotProduct(ax2)) - risers.Min(p => (p - splitOrigin).DotProduct(ax2));
+            double sSpan1 = allSpks.Max(s => (s.Pos - splitOrigin).DotProduct(ax1)) - allSpks.Min(s => (s.Pos - splitOrigin).DotProduct(ax1));
+            double sSpan2 = allSpks.Max(s => (s.Pos - splitOrigin).DotProduct(ax2)) - allSpks.Min(s => (s.Pos - splitOrigin).DotProduct(ax2));
+
+            if (Math.Max(rSpan1, rSpan2) > units.MmToDrw(2000.0))
+                splitAxis = rSpan1 >= rSpan2 ? ax1 : ax2;
+            else
+                splitAxis = sSpan1 >= sSpan2 ? ax1 : ax2;
+
+            // ترتيب الصواعد على محور التقسيم مع الاحتفاظ برقم كل صاعد الأصلي
+            var orderedRisers = risers
+                .Select((pt, idx) => new { Pt = pt, OrigIdx = idx, Coord = (pt - splitOrigin).DotProduct(splitAxis) })
+                .OrderBy(x => x.Coord)
+                .ToList();
+
+            // تجميع الرشاشات في شرائح صفّية نظيفة على طول محور التقسيم حتى لا نقسم منتصف صف رشاشات أبداً
+            double stripTol = units.MmToDrw(Math.Max(userSxM * 1000.0 * 0.45, 700.0));
+            var sortedSpks = allSpks
+                .Select(s => new { Spk = s, Coord = (s.Pos - splitOrigin).DotProduct(splitAxis) })
+                .OrderBy(x => x.Coord)
+                .ToList();
+
+            var strips = new List<(double MeanCoord, List<PlacedFireSprinkler> Items)>();
+            foreach (var it in sortedSpks)
+            {
+                if (strips.Count == 0 || Math.Abs(it.Coord - strips[strips.Count - 1].MeanCoord) > stripTol)
+                {
+                    strips.Add((it.Coord, new List<PlacedFireSprinkler> { it.Spk }));
+                }
+                else
+                {
+                    var cur = strips[strips.Count - 1];
+                    cur.Items.Add(it.Spk);
+                    strips[strips.Count - 1] = (cur.Items.Average(p => (p.Pos - splitOrigin).DotProduct(splitAxis)), cur.Items);
+                }
+            }
+
+            // توزيع الشرائح المتتالية على الصواعد (إما حسب حد الرشاشات MaxSprinklersPerRiser أو توزيع متوازن 100%)
+            int stripCursor = 0;
+            int remainingTotal = allSpks.Count;
+            for (int ri = 0; ri < nR; ri++)
+            {
+                int targetRiserIdx = orderedRisers[ri].OrigIdx;
+                int zonesLeft = nR - ri;
+
+                if (ri == nR - 1)
+                {
+                    while (stripCursor < strips.Count)
+                    {
+                        result[targetRiserIdx].AddRange(strips[stripCursor].Items);
+                        stripCursor++;
+                    }
+                    break;
+                }
+
+                int targetCount = maxSpksPerRiser > 0
+                    ? maxSpksPerRiser
+                    : (int)Math.Round((double)remainingTotal / zonesLeft);
+
+                int acc = 0;
+                int maxAllowedStripIdx = strips.Count - (zonesLeft - 1);
+                while (stripCursor < maxAllowedStripIdx)
+                {
+                    int nextStripCnt = strips[stripCursor].Items.Count;
+                    if (acc > 0)
+                    {
+                        if (maxSpksPerRiser > 0 && acc + nextStripCnt > maxSpksPerRiser)
+                            break;
+                        if (maxSpksPerRiser <= 0 && Math.Abs((acc + nextStripCnt) - targetCount) > Math.Abs(acc - targetCount))
+                            break;
+                    }
+                    result[targetRiserIdx].AddRange(strips[stripCursor].Items);
+                    acc += nextStripCnt;
+                    stripCursor++;
+                }
+
+                remainingTotal = Math.Max(0, remainingTotal - acc);
+                if (stripCursor > 0 && stripCursor < strips.Count)
+                {
+                    double divC = (strips[stripCursor - 1].MeanCoord + strips[stripCursor].MeanCoord) * 0.5;
+                    dividerCoords.Add(divC);
+                }
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// يزيح محور الخط الرئيسي أو خط التغذية بعيداً عن أي عمود إنشائي يقع على مساره
+        /// </summary>
+        private static double NudgeCoordinateAwayFromColumns(
+            double targetCoord, double minSpanAlong, double maxSpanAlong,
+            Point3d origin, Vector3d runAxis, Vector3d perpAxis,
+            List<DetectedArchColumn> columns, DrawingUnitContext units)
+        {
+            if (columns == null || columns.Count == 0) return targetCoord;
+            double clearDrw = units.MmToDrw(320.0);
+            double cur = targetCoord;
+
+            for (int iter = 0; iter < 4; iter++)
+            {
+                bool hit = false;
+                double shiftPos = 0.0, shiftNeg = 0.0;
+                foreach (var col in columns)
+                {
+                    double cRun = (col.Center - origin).DotProduct(runAxis);
+                    double cHalfRun = units.MmToDrw(Math.Max(col.WidthMm, col.HeightMm) * 0.5) + clearDrw;
+                    if (cRun + cHalfRun < minSpanAlong || cRun - cHalfRun > maxSpanAlong) continue;
+
+                    double cPerp = (col.Center - origin).DotProduct(perpAxis);
+                    double cHalfPerp = units.MmToDrw(Math.Max(col.WidthMm, col.HeightMm) * 0.5) + clearDrw;
+                    if (Math.Abs(cur - cPerp) < cHalfPerp)
+                    {
+                        hit = true;
+                        shiftPos = Math.Max(shiftPos, (cPerp + cHalfPerp + units.MmToDrw(120.0)) - cur);
+                        shiftNeg = Math.Max(shiftNeg, cur - (cPerp - cHalfPerp - units.MmToDrw(120.0)));
+                    }
+                }
+                if (!hit) break;
+                cur += (shiftPos <= shiftNeg) ? shiftPos : -shiftNeg;
+            }
+            return cur;
+        }
+
+        /// <summary>
+        /// محرك الشبكة الشجرية الاحترافي للصالات والمستودعات المفتوحة (مثل 7,000م²):
+        /// يخرج خط رئيسي واحد (Feed Main) من الصاعد -> ZCV -> يغذي 1 أو عدة Cross-Mains متوازية بعيداً عن الأعمدة ->
+        /// تفريعات عمودية متوازية (بحد أقصى 8 رشاشات لكل جهة = صفر تراكب!) حتى كل رشاش.
+        /// </summary>
+        private static void DrawOpenZoneMultiCrossMainNetwork(
+            Transaction tr, Database db, BlockTableRecord space,
+            int rIdx, Point3d riserPt,
+            List<PlacedFireSprinkler> zoneSpks,
+            List<(Point3d Pos, int RiserIdx, string LocationDesc, double MaxReachM)> zoneFhcList,
+            Vector3d uMain, Vector3d nMain,
+            double riserDn, int maxPerBranchSide,
+            AutoFireFromArchDialog dlg,
+            List<DetectedArchColumn> columns,
+            List<List<Point2d>> forbiddenPolys,
+            ObjectId fhcBlkId, ObjectId zcvBlkId, Scale3d blkSc3,
+            string pipeLayer, LabelCollisionGuard labelGuard, DrawingUnitContext units,
+            ref int totalBranchLines, ref int totalCrossFittings, ref int totalSubMainWings,
+            ref PlacedFireSprinkler farthestRemote, ref double farthestRemoteDist)
+        {
+            if (zoneSpks == null || zoneSpks.Count == 0) return;
+
+            double blkScale = units.MmToDrw(1.0);
+            double Mm(double mm) => units.MmToDrw(mm);
+            double riserOd = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, riserDn) * blkScale;
+            double fhcOd = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, 65.0) * blkScale;
+            double riserLw = FireSingleLineWidth(riserDn, blkScale);
+            double fhcLw = FireSingleLineWidth(65.0, blkScale);
+
+            Point3d origin = new Point3d(zoneSpks.Average(s => s.Pos.X), zoneSpks.Average(s => s.Pos.Y), 0.0);
+
+            // 1. فرز الرشاشات في صفوف عرضية على طول nMain لحساب عدد الـ Cross-Mains اللازمة بحيث لا يتجاوز أي فرع 8 رشاشات (أو 6 للخطورة العالية)
+            double latTol = Mm(Math.Max(dlg.MaxSyM * 1000.0 * 0.45, 700.0));
+            var latOrdered = zoneSpks
+                .Select(s => new { Spk = s, Lat = (s.Pos - origin).DotProduct(nMain), Run = (s.Pos - origin).DotProduct(uMain) })
+                .OrderBy(x => x.Lat)
+                .ToList();
+
+            var latRows = new List<(double MeanLat, List<PlacedFireSprinkler> Items)>();
+            foreach (var it in latOrdered)
+            {
+                if (latRows.Count == 0 || Math.Abs(it.Lat - latRows[latRows.Count - 1].MeanLat) > latTol)
+                {
+                    latRows.Add((it.Lat, new List<PlacedFireSprinkler> { it.Spk }));
+                }
+                else
+                {
+                    var cur = latRows[latRows.Count - 1];
+                    cur.Items.Add(it.Spk);
+                    latRows[latRows.Count - 1] = (cur.Items.Average(p => (p.Pos - origin).DotProduct(nMain)), cur.Items);
+                }
+            }
+
+            int maxRowsPerCrossMain = Math.Max(2, maxPerBranchSide * 2); // مثلاً 16 رشاشاً (8 يمين + 8 يسار) لكل Cross-Main
+            int numMains = Math.Max(1, (int)Math.Ceiling((double)latRows.Count / maxRowsPerCrossMain));
+
+            double minRunAll = latOrdered.Min(x => x.Run);
+            double maxRunAll = latOrdered.Max(x => x.Run);
+            double riserRun = (riserPt - origin).DotProduct(uMain);
+            double riserLat = (riserPt - origin).DotProduct(nMain);
+
+            // توجيه uMain بعيداً عن جهة الصاعد ليبدأ الخط الرئيسي من أقرب طرف للصاعد ويمتد إلى أبعد طرف
+            bool startAtMinRun = Math.Abs(riserRun - minRunAll) <= Math.Abs(riserRun - maxRunAll);
+            Vector3d uFlow = startAtMinRun ? uMain : -uMain;
+            Vector3d nFlow = new Vector3d(-uFlow.Y, uFlow.X, 0.0);
+
+            // إعادة حساب الإحداثيات في إطار (uFlow, nFlow)
+            var spkData = zoneSpks.Select(s => new { Spk = s, Run = (s.Pos - origin).DotProduct(uFlow), Lat = (s.Pos - origin).DotProduct(nFlow) }).ToList();
+            double minFlowRun = spkData.Min(x => x.Run);
+            double maxFlowRun = spkData.Max(x => x.Run);
+
+            // تجميع صفوف nFlow وتوزيعها بالتساوي على numMains من الـ Cross-Mains المتوازية
+            var flowLatRows = new List<(double MeanLat, List<PlacedFireSprinkler> Items)>();
+            foreach (var it in spkData.OrderBy(x => x.Lat))
+            {
+                if (flowLatRows.Count == 0 || Math.Abs(it.Lat - flowLatRows[flowLatRows.Count - 1].MeanLat) > latTol)
+                    flowLatRows.Add((it.Lat, new List<PlacedFireSprinkler> { it.Spk }));
+                else
+                {
+                    var cur = flowLatRows[flowLatRows.Count - 1];
+                    cur.Items.Add(it.Spk);
+                    flowLatRows[flowLatRows.Count - 1] = (cur.Items.Average(p => (p.Pos - origin).DotProduct(nFlow)), cur.Items);
+                }
+            }
+
+            var mainPlans = new List<(double MainLat, List<PlacedFireSprinkler> Spks)>();
+            int rowStart = 0;
+            for (int m = 0; m < numMains; m++)
+            {
+                int rowsLeft = flowLatRows.Count - rowStart;
+                int mainsLeft = numMains - m;
+                int takeRows = (int)Math.Ceiling((double)rowsLeft / mainsLeft);
+                var bandSpks = new List<PlacedFireSprinkler>();
+                double bMinLat = double.MaxValue, bMaxLat = double.MinValue;
+                for (int k = 0; k < takeRows && rowStart < flowLatRows.Count; k++, rowStart++)
+                {
+                    var rr = flowLatRows[rowStart];
+                    bandSpks.AddRange(rr.Items);
+                    if (rr.MeanLat < bMinLat) bMinLat = rr.MeanLat;
+                    if (rr.MeanLat > bMaxLat) bMaxLat = rr.MeanLat;
+                }
+                if (bandSpks.Count == 0) continue;
+
+                // وضع محور الـ Cross-Main في المنتصف الهندسي للشريحة (بين صفي الرشاشات الوسطيين حتى لا يصطدم برشاش أو عمود!)
+                double midLat = (bMinLat + bMaxLat) * 0.5;
+                // إذا كان عدد الصفوف فردياً نزيح قليلاً بـ 450مم ليمر نظيفاً بجانب الرشاشات
+                bool hitsRow = flowLatRows.Any(r => Math.Abs(r.MeanLat - midLat) < Mm(260.0));
+                if (hitsRow) midLat += Mm(450.0);
+
+                midLat = NudgeCoordinateAwayFromColumns(midLat, minFlowRun, maxFlowRun, origin, uFlow, nFlow, columns, units);
+                mainPlans.Add((midLat, bandSpks));
+            }
+            if (mainPlans.Count == 0) return;
+
+            // ترتيب الـ Cross-Mains من الأقرب للصاعد إلى الأبعد على محور nFlow
+            double riserFlowLat = (riserPt - origin).DotProduct(nFlow);
+            bool feedFromLowLat = Math.Abs(riserFlowLat - mainPlans.First().MainLat) <= Math.Abs(riserFlowLat - mainPlans.Last().MainLat);
+            if (!feedFromLowLat) mainPlans.Reverse();
+            Vector3d headerDir = mainPlans.Count >= 2
+                ? (mainPlans[1].MainLat >= mainPlans[0].MainLat ? nFlow : -nFlow)
+                : (mainPlans[0].MainLat >= riserFlowLat ? nFlow : -nFlow);
+
+            // خط التغذية الرئيسي (Feed Header) يمر عند بداية الزون قبل أول صف رشاشات بـ 700مم بعيداً عن الأعمدة
+            double feedRun = minFlowRun - Mm(750.0);
+            double minLatAll = mainPlans.Min(mp => mp.MainLat);
+            double maxLatAll = mainPlans.Max(mp => mp.MainLat);
+            feedRun = NudgeCoordinateAwayFromColumns(feedRun, minLatAll, maxLatAll, origin, nFlow, uFlow, columns, units);
+
+            Point3d firstMainEntry = origin + uFlow * feedRun + nFlow * mainPlans[0].MainLat;
+
+            // توصيل الصاعد -> Pre-ZCV FHC (إن وُجد) -> ZCV -> مدخل خط التغذية الرئيسي
+            Point3d preZcvPt = riserPt + (firstMainEntry - riserPt).GetNormal() * Math.Min(Mm(950.0), riserPt.DistanceTo(firstMainEntry) * 0.25);
+            if (riserPt.DistanceTo(firstMainEntry) < Mm(1600.0))
+                preZcvPt = riserPt + uFlow * Mm(500.0);
+
+            Vector3d feedStepDir = (firstMainEntry - riserPt).Length > Mm(50.0)
+                ? (Math.Abs((firstMainEntry - riserPt).DotProduct(uFlow)) >= Math.Abs((firstMainEntry - riserPt).DotProduct(nFlow))
+                    ? ((firstMainEntry - riserPt).DotProduct(uFlow) >= 0 ? uFlow : -uFlow)
+                    : ((firstMainEntry - riserPt).DotProduct(nFlow) >= 0 ? nFlow : -nFlow))
+                : uFlow;
+            Vector3d feedStepPerp = new Vector3d(-feedStepDir.Y, feedStepDir.X, 0.0);
+            double zcvAngle = Math.Atan2(feedStepDir.Y, feedStepDir.X);
+
+            preZcvPt = riserPt + feedStepDir * Mm(550.0);
+            PipeTeeMetrics preM = PipeGeometryBuilder.ComputeTeeMetrics(riserOd, fhcOd);
+            Point3d riserStop = zoneFhcList.Count > 0 ? (preZcvPt - feedStepDir * preM.BodyHalfLen) : preZcvPt;
+            if (riserPt.DistanceTo(riserStop) > Mm(50.0))
+                AppendModonFireSegment(tr, db, space, riserPt, riserStop, riserDn, dlg.PipeElevationMm, dlg.DoubleLinePipes, false, labelGuard, blkScale);
+
+            Point3d zcvInStart = preZcvPt;
+            if (zoneFhcList.Count > 0)
+            {
+                var preTeeEnts = new List<Entity>();
+                preM = PipeGeometryBuilder.BuildPipeTee90Styled(
+                    preTeeEnts, preZcvPt, feedStepDir, feedStepPerp, riserOd, fhcOd, pipeLayer, dlg.DoubleLinePipes, riserLw, fhcLw);
+                foreach (var e in preTeeEnts) { space.AppendEntity(e); tr.AddNewlyCreatedDBObject(e, true); }
+
+                Point3d fhcTeeOut = preZcvPt + feedStepPerp * preM.BranchOutletDist;
+                Point3d fhcAnchor = preZcvPt + feedStepPerp * Mm(360.0);
+                DrawPreZcvFhcCorridorNetwork(
+                    tr, db, space, fhcTeeOut, fhcAnchor, feedStepDir, feedStepPerp, zoneFhcList,
+                    fhcBlkId, blkSc3, pipeLayer, dlg.PipeElevationMm - 150.0, dlg.DoubleLinePipes, dlg.ShowFhcCoverageCircles,
+                    Mm(dlg.FhcCoverageRadiusM * 1000.0), labelGuard, blkScale);
+                zcvInStart = preZcvPt + feedStepDir * preM.BodyHalfLen;
+            }
+
+            Point3d zcvPt = preZcvPt + feedStepDir * Math.Max(Mm(850.0), preM.BodyHalfLen + Mm(520.0));
+            Point3d zcvInlet = zcvPt - feedStepDir * Mm(180.0);
+            if ((zcvInlet - zcvInStart).DotProduct(feedStepDir) > Mm(30.0))
+                AppendModonFireSegment(tr, db, space, zcvInStart, zcvInlet, riserDn, dlg.PipeElevationMm, dlg.DoubleLinePipes, false, labelGuard, blkScale);
+
+            var zRef = new BlockReference(zcvPt, zcvBlkId)
+            {
+                Layer = PipeAccessoriesBuilder.FireEqLayer,
+                Rotation = zcvAngle,
+                ScaleFactors = blkSc3
+            };
+            space.AppendEntity(zRef); tr.AddNewlyCreatedDBObject(zRef, true);
+            PipeAccessoryXDataHelper.Attach(tr, db, zRef, "ZCV", "ZCV", $"ZCV-{rIdx + 1:00} (DN{riserDn:0})", riserDn, 0.0);
+            PlaceGuardedTag(tr, space, PipeCatalog.PipeTagLayer, zcvPt - feedStepPerp * Mm(380.0),
+                $"ZONE CONTROL VALVE (ZCV-{rIdx + 1:00})\\P{FormatDnAsModonInch(riserDn)} B.S. SCH40", Mm(95.0), 2, labelGuard);
+
+            Point3d zcvOut = zcvPt + feedStepDir * Mm(180.0);
+
+            // توصيل مخرج الـ ZCV إلى نقطة بداية أول Cross-Main بمسار متعامد نظيف (بدون أي تقاطع!)
+            if (zcvOut.DistanceTo(firstMainEntry) > Mm(80.0))
+            {
+                var feedPts = BuildClean2LegOrtho(zcvOut, firstMainEntry, uFlow, nFlow);
+                DrawTrimmedPipePolyline(tr, db, space, feedPts, riserDn, pipeLayer, dlg.PipeElevationMm, dlg.DoubleLinePipes, true, labelGuard, blkScale);
+            }
+
+            // رسم كل Cross-Main (1 أو أكثر بالتوازي) + خط الهيدر الرئيسي الرابط بينها عبر مشتركات 90° وكوع أخير نظيف
+            int remZoneSpks = zoneSpks.Count;
+            Point3d curHeaderPt = firstMainEntry;
+
+            for (int m = 0; m < mainPlans.Count; m++)
+            {
+                var mp = mainPlans[m];
+                bool isLastMain = (m == mainPlans.Count - 1);
+                Point3d mainTapPt = origin + uFlow * feedRun + nFlow * mp.MainLat;
+                double headerDn = Math.Max(80.0, SprinklerPolygonCalculator.GetNfpaPipeDn(Math.Max(1, remZoneSpks), dlg.HazardName));
+                double subMainDn = ResolveFireSubMainDn(mp.Spks.Count, dlg.HazardName, dlg.SubMainMode, headerDn);
+
+                Point3d wingStartPt = mainTapPt;
+                if (mainPlans.Count > 1)
+                {
+                    double hOd = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, headerDn) * blkScale;
+                    double sOd = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, subMainDn) * blkScale;
+                    double hLw = FireSingleLineWidth(headerDn, blkScale);
+                    double sLw = FireSingleLineWidth(subMainDn, blkScale);
+
+                    if (!isLastMain)
+                    {
+                        PipeTeeMetrics tm = PipeGeometryBuilder.ComputeTeeMetrics(hOd, sOd);
+                        Point3d hInEnd = mainTapPt - headerDir * tm.BodyHalfLen;
+                        if (m > 0 && (hInEnd - curHeaderPt).DotProduct(headerDir) > Mm(20.0))
+                            AppendPipeWithGuardedTag(tr, db, space, curHeaderPt, hInEnd, headerDn, dlg.PipeElevationMm, dlg.DoubleLinePipes, labelGuard, blkScale);
+
+                        var teeEnts = new List<Entity>();
+                        PipeGeometryBuilder.BuildPipeTee90Styled(teeEnts, mainTapPt, headerDir, uFlow, hOd, sOd, pipeLayer, dlg.DoubleLinePipes, hLw, sLw);
+                        foreach (var e in teeEnts) { space.AppendEntity(e); tr.AddNewlyCreatedDBObject(e, true); }
+
+                        curHeaderPt = mainTapPt + headerDir * tm.BodyHalfLen;
+                        wingStartPt = mainTapPt + uFlow * tm.BranchOutletDist;
+                    }
+                    else
+                    {
+                        double rc = Math.Max(sOd * 1.5, Mm(75.0));
+                        double avail = Math.Max(Mm(60.0), (mainTapPt - curHeaderPt).DotProduct(headerDir));
+                        double trim = Math.Min(rc, Math.Max(sOd * 0.65, avail * 0.40));
+                        Point3d eT1 = mainTapPt - headerDir * trim;
+                        Point3d eT2 = mainTapPt + uFlow * trim;
+
+                        if ((eT1 - curHeaderPt).DotProduct(headerDir) > Mm(20.0))
+                            AppendPipeWithGuardedTag(tr, db, space, curHeaderPt, eT1, headerDn, dlg.PipeElevationMm, dlg.DoubleLinePipes, labelGuard, blkScale);
+
+                        var elbEnts = new List<Entity>();
+                        PipeGeometryBuilder.BuildPipeElbowStyled(elbEnts, headerDir, uFlow, eT1, eT2, sOd, trim, PipeMaterial.SteelFire, pipeLayer, dlg.DoubleLinePipes, sLw);
+                        foreach (var e in elbEnts) { space.AppendEntity(e); tr.AddNewlyCreatedDBObject(e, true); }
+
+                        wingStartPt = eT2;
+                    }
+                    totalSubMainWings++;
+                }
+
+                // بناء محطات الفروع المشتركة على هذا الـ Cross-Main (كل فرع <= 8 رشاشات بدون أي تراكب!)
+                Point3d mainAxisOrigin = origin + nFlow * mp.MainLat;
+                var stations = BuildMainCrossMainStations(
+                    mp.Spks, null, mainAxisOrigin, uFlow, nFlow,
+                    dlg.MaxSxM, dlg.MaxSyM, dlg.HazardName, forbiddenPolys, units)
+                    .OrderBy(st => st.TapS)
+                    .ToList();
+
+                DrawEngineeredFireCrossMainWing(
+                    tr, db, space, wingStartPt, mainAxisOrigin, uFlow, nFlow, +1,
+                    stations, dlg.HazardName, dlg.SubMainMode, subMainDn, forbiddenPolys,
+                    pipeLayer, dlg.PipeElevationMm, dlg.DoubleLinePipes, labelGuard, units,
+                    ref totalBranchLines, ref totalCrossFittings, ref totalSubMainWings,
+                    ref farthestRemote, ref farthestRemoteDist);
+
+                remZoneSpks = Math.Max(1, remZoneSpks - mp.Spks.Count);
+            }
         }
 
         private static double FireSingleLineWidth(double dnMm, double blkScale) =>

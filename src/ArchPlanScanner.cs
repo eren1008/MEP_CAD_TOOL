@@ -241,7 +241,31 @@ namespace HvacDuctPlugin
                 IEnumerable<ObjectId> sourceIds = selectedIds != null ? selectedIds : space.Cast<ObjectId>();
                 var idList = sourceIds.ToList();
 
-                // 1. جمع كل العناصر (مع تفجير افتراضي للبلوكات المعمارية حتى عمق 3 مستويات)
+                // 0.5 تحديد معامل وحدات اللوحة (mm / cm / m) بدقة لقراءة الأعمدة والغرف بأي وحدة رسم
+                double scanMinX = double.MaxValue, scanMinY = double.MaxValue;
+                double scanMaxX = double.MinValue, scanMaxY = double.MinValue;
+                foreach (ObjectId id in idList)
+                {
+                    if (id.IsNull || id.IsErased) continue;
+                    Entity ent = tr.GetObject(id, OpenMode.ForRead) as Entity;
+                    if (ent == null) continue;
+                    try
+                    {
+                        Extents3d ex = ent.GeometricExtents;
+                        if (ex.MinPoint.X < scanMinX) scanMinX = ex.MinPoint.X;
+                        if (ex.MinPoint.Y < scanMinY) scanMinY = ex.MinPoint.Y;
+                        if (ex.MaxPoint.X > scanMaxX) scanMaxX = ex.MaxPoint.X;
+                        if (ex.MaxPoint.Y > scanMaxY) scanMaxY = ex.MaxPoint.Y;
+                    }
+                    catch { }
+                }
+                double? sampleSpan = (scanMaxX > scanMinX || scanMaxY > scanMinY)
+                    ? (double?)Math.Max(scanMaxX - scanMinX, scanMaxY - scanMinY)
+                    : null;
+                DrawingUnitContext scanUnits = DrawingUnitContext.Resolve(db, RevitRoomSettings.Current.UnitOverride, sampleSpan);
+                double mmPerDrw = scanUnits.MmPerDrawingUnit;
+
+                // 1. جمع كل العناصر (مع تفجير افتراضي للبلوكات المعمارية حتى عمق 4 مستويات + كشف جميع أنواع الأعمدة)
                 foreach (ObjectId id in idList)
                 {
                     if (id.IsNull || id.IsErased) continue;
@@ -250,8 +274,11 @@ namespace HvacDuctPlugin
 
                     CollectEntityRecursive(
                         tr, ent, Matrix3d.Identity, depth: 0,
-                        textItems, closedPolySpaces, allSegments, allArcs, res.Doors, doorSealSegments, res);
+                        textItems, closedPolySpaces, allSegments, allArcs, res.Doors, doorSealSegments, res, mmPerDrw);
                 }
+
+                // 1.2 كشف الأعمدة المستطيلة المرسومة كـ 4 خطوط مفككة (Loose Lines)
+                DetectRectangularColumnsFromLooseLines(allSegments, res.Columns, mmPerDrw);
 
                 tr.Commit();
             }
@@ -299,7 +326,7 @@ namespace HvacDuctPlugin
                 }
             }
 
-            // 4. استخراج الغرف والطرقات من الخطوط المفككة + لصق الحواف بدقة على خطوط الجدران المعمارية
+            // 4. استخراج الغرف والطرقات (يدعم الصالات المفتوحة الواحدة 7000م²+ بـ Polyline مغلق أو الخطوط المفككة!)
             List<DetectedArchSpace> activeSpaces;
             if (interiorClosedSpaces.Count >= 2)
             {
@@ -310,6 +337,32 @@ namespace HvacDuctPlugin
                 {
                     if (!doorLeafIndices.Contains(i) && (allSegments[i].IsWallLayer || LooksLikeWindowOrGlazingLayer(allSegments[i].Layer)))
                         res.WallSegments.Add((allSegments[i].A, allSegments[i].B));
+                }
+            }
+            else if (interiorClosedSpaces.Count == 1 && interiorClosedSpaces[0].AreaM2 >= 20.0)
+            {
+                // صالة مفتوحة واحدة كبيرة (مثل 7000م² + أعمدة): نحتفظ بالبوليلاين المغلق النظيف إلا إذا وُجدت غرف داخلية حقيقية مقسّمة بالخطوط
+                var extracted = ExtractSpacesFromLooseLines(allSegments, doorLeafIndices, doorSealSegments, res.Doors.Count, res, out DetectedArchSpace outerExtracted);
+                var realRooms = extracted.Where(sp =>
+                    sp.AreaM2 >= 4.0 &&
+                    !res.Columns.Any(c => sp.AreaM2 <= 4.5 && c.Center.DistanceTo(sp.Centroid) < Math.Max(c.WidthMm, c.HeightMm) * 0.75)).ToList();
+
+                if (realRooms.Count >= 2)
+                {
+                    activeSpaces = realRooms;
+                    res.OuterFloor = existingOuter ?? outerExtracted ?? interiorClosedSpaces[0];
+                    res.ExtractedFromLooseLines = true;
+                }
+                else
+                {
+                    activeSpaces = interiorClosedSpaces;
+                    res.OuterFloor = existingOuter ?? interiorClosedSpaces[0];
+                    res.ExtractedFromLooseLines = false;
+                    for (int i = 0; i < allSegments.Count; i++)
+                    {
+                        if (!doorLeafIndices.Contains(i) && (allSegments[i].IsWallLayer || LooksLikeWindowOrGlazingLayer(allSegments[i].Layer)))
+                            res.WallSegments.Add((allSegments[i].A, allSegments[i].B));
+                    }
                 }
             }
             else
@@ -777,7 +830,8 @@ namespace HvacDuctPlugin
             List<Arc2D> allArcs,
             List<DetectedArchDoor> doors,
             List<(Point2d A, Point2d B)> doorSeals,
-            ArchPlanScanResult res)
+            ArchPlanScanResult res,
+            double mmPerDrw = 1.0)
         {
             if (ent == null || depth > 4) return;
             string rawLayer = ent.Layer ?? "0";
@@ -864,6 +918,29 @@ namespace HvacDuctPlugin
                     return;
                 }
 
+                if (LooksLikeColumnLayer(lyr) || LooksLikeColumnBlock(bName))
+                {
+                    try
+                    {
+                        Extents3d bex = blk.GeometricExtents;
+                        Point3d bp1 = bex.MinPoint.TransformBy(xform);
+                        Point3d bp2 = bex.MaxPoint.TransformBy(xform);
+                        double bx1 = Math.Min(bp1.X, bp2.X), by1 = Math.Min(bp1.Y, bp2.Y);
+                        double bx2 = Math.Max(bp1.X, bp2.X), by2 = Math.Max(bp1.Y, bp2.Y);
+                        double bwMm = (bx2 - bx1) * mmPerDrw;
+                        double bhMm = (by2 - by1) * mmPerDrw;
+                        double bAreaM2 = (bwMm * bhMm) / 1000000.0;
+                        if (bwMm >= 140.0 && bwMm <= 2600.0 && bhMm >= 140.0 && bhMm <= 2600.0 &&
+                            bAreaM2 >= 0.02 && bAreaM2 <= 5.0 &&
+                            Math.Max(bwMm, bhMm) / Math.Max(1.0, Math.Min(bwMm, bhMm)) <= 5.0)
+                        {
+                            AddColumnIfUnique(res.Columns, blk.ObjectId, bx1, by1, bx2, by2, rawLayer, null, mmPerDrw);
+                            return;
+                        }
+                    }
+                    catch { }
+                }
+
                 if (IsIgnoredNonWallLayer(lyr) || IsIgnoredNonWallLayer(bName)) return;
 
                 try
@@ -880,7 +957,7 @@ namespace HvacDuctPlugin
                             {
                                 CollectEntityRecursive(
                                     tr, childEnt, childXform, depth + 1,
-                                    textItems, closedPolySpaces, allSegments, allArcs, doors, doorSeals, res);
+                                    textItems, closedPolySpaces, allSegments, allArcs, doors, doorSeals, res, mmPerDrw);
                             }
                         }
                     }
@@ -903,7 +980,7 @@ namespace HvacDuctPlugin
                                     subEnt.Layer = rawLayer;
                                 CollectEntityRecursive(
                                     tr, subEnt, xform, depth + 1,
-                                    textItems, closedPolySpaces, allSegments, allArcs, doors, doorSeals, res);
+                                    textItems, closedPolySpaces, allSegments, allArcs, doors, doorSeals, res, mmPerDrw);
                             }
                             dbo?.Dispose();
                         }
@@ -927,7 +1004,7 @@ namespace HvacDuctPlugin
                                     subEnt.Layer = rawLayer;
                                 CollectEntityRecursive(
                                     tr, subEnt, xform, depth + 1,
-                                    textItems, closedPolySpaces, allSegments, allArcs, doors, doorSeals, res);
+                                    textItems, closedPolySpaces, allSegments, allArcs, doors, doorSeals, res, mmPerDrw);
                             }
                             dbo?.Dispose();
                         }
@@ -935,13 +1012,117 @@ namespace HvacDuctPlugin
                 }
                 catch { }
             }
+            else if (ent is Hatch hatch)
+            {
+                // كشف الأعمدة المهشّرة أو المصمتة (حتى لو كان هاتش واحد يضم عشرات الأعمدة كحلقات منفصلة!)
+                string pat = (hatch.PatternName ?? "").ToUpperInvariant();
+                bool maybeColHatch = hatch.IsSolidFill || LooksLikeColumnLayer(lyr) ||
+                                     pat == "SOLID" || pat.Contains("CONC") || pat.Contains("ANSI") || pat.Contains("NET");
+                if (maybeColHatch)
+                {
+                    int addedFromLoops = 0;
+                    try
+                    {
+                        int loopCount = hatch.NumberOfLoops;
+                        for (int li = 0; li < loopCount; li++)
+                        {
+                            try
+                            {
+                                HatchLoop loop = hatch.GetLoopAt(li);
+                                var pts = new List<Point2d>();
+                                if (loop.IsPolyline && loop.Polyline != null)
+                                {
+                                    foreach (BulgeVertex bv in loop.Polyline)
+                                    {
+                                        Point3d tp = new Point3d(bv.Vertex.X, bv.Vertex.Y, 0.0).TransformBy(xform);
+                                        pts.Add(new Point2d(tp.X, tp.Y));
+                                    }
+                                }
+                                else if (loop.Curves != null)
+                                {
+                                    foreach (Curve2d cv in loop.Curves)
+                                    {
+                                        Point3d tp1 = new Point3d(cv.StartPoint.X, cv.StartPoint.Y, 0.0).TransformBy(xform);
+                                        Point3d tp2 = new Point3d(cv.EndPoint.X, cv.EndPoint.Y, 0.0).TransformBy(xform);
+                                        pts.Add(new Point2d(tp1.X, tp1.Y));
+                                        pts.Add(new Point2d(tp2.X, tp2.Y));
+                                    }
+                                }
+
+                                if (pts.Count >= 3)
+                                {
+                                    SprinklerPolygonCalculator.GetBounds(pts, out double hx1, out double hy1, out double hx2, out double hy2);
+                                    double hwMm = (hx2 - hx1) * mmPerDrw;
+                                    double hhMm = (hy2 - hy1) * mmPerDrw;
+                                    double hAreaM2 = (hwMm * hhMm) / 1000000.0;
+                                    if (hwMm >= 140.0 && hwMm <= 2400.0 && hhMm >= 140.0 && hhMm <= 2400.0 &&
+                                        hAreaM2 >= 0.02 && hAreaM2 <= 4.0 &&
+                                        Math.Max(hwMm, hhMm) / Math.Max(1.0, Math.Min(hwMm, hhMm)) <= 4.5)
+                                    {
+                                        AddColumnIfUnique(res.Columns, hatch.ObjectId, hx1, hy1, hx2, hy2, rawLayer, pts, mmPerDrw);
+                                        addedFromLoops++;
+                                    }
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                    catch { }
+
+                    if (addedFromLoops == 0)
+                    {
+                        try
+                        {
+                            Extents3d hex = hatch.GeometricExtents;
+                            Point3d hp1 = hex.MinPoint.TransformBy(xform);
+                            Point3d hp2 = hex.MaxPoint.TransformBy(xform);
+                            double hx1 = Math.Min(hp1.X, hp2.X), hy1 = Math.Min(hp1.Y, hp2.Y);
+                            double hx2 = Math.Max(hp1.X, hp2.X), hy2 = Math.Max(hp1.Y, hp2.Y);
+                            double hwMm = (hx2 - hx1) * mmPerDrw;
+                            double hhMm = (hy2 - hy1) * mmPerDrw;
+                            double hAreaM2 = (hwMm * hhMm) / 1000000.0;
+                            if (hwMm >= 140.0 && hwMm <= 2400.0 && hhMm >= 140.0 && hhMm <= 2400.0 &&
+                                hAreaM2 >= 0.02 && hAreaM2 <= 4.0 &&
+                                Math.Max(hwMm, hhMm) / Math.Max(1.0, Math.Min(hwMm, hhMm)) <= 4.5)
+                            {
+                                AddColumnIfUnique(res.Columns, hatch.ObjectId, hx1, hy1, hx2, hy2, rawLayer, null, mmPerDrw);
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+            else if (ent is Solid sol)
+            {
+                try
+                {
+                    var pts = new List<Point2d>(4);
+                    for (short vi = 0; vi < 4; vi++)
+                    {
+                        Point3d vp = sol.GetPointAt(vi).TransformBy(xform);
+                        pts.Add(new Point2d(vp.X, vp.Y));
+                    }
+                    SprinklerPolygonCalculator.GetBounds(pts, out double sx1, out double sy1, out double sx2, out double sy2);
+                    double swMm = (sx2 - sx1) * mmPerDrw;
+                    double shMm = (sy2 - sy1) * mmPerDrw;
+                    double sAreaM2 = (swMm * shMm) / 1000000.0;
+                    if (swMm >= 140.0 && swMm <= 2400.0 && shMm >= 140.0 && shMm <= 2400.0 &&
+                        sAreaM2 >= 0.02 && sAreaM2 <= 4.0 &&
+                        Math.Max(swMm, shMm) / Math.Max(1.0, Math.Min(swMm, shMm)) <= 4.5)
+                    {
+                        AddColumnIfUnique(res.Columns, sol.ObjectId, sx1, sy1, sx2, sy2, rawLayer, null, mmPerDrw);
+                    }
+                }
+                catch { }
+            }
             else if (ent is Line ln)
             {
-                if (IsIgnoredNonWallLayer(lyr)) return;
+                if (IsIgnoredNonWallLayer(lyr) && !LooksLikeColumnLayer(lyr)) return;
                 Point3d p1 = ln.StartPoint.TransformBy(xform);
                 Point3d p2 = ln.EndPoint.TransformBy(xform);
                 double len = Math.Sqrt(Math.Pow(p2.X - p1.X, 2) + Math.Pow(p2.Y - p1.Y, 2));
-                if (len < 60.0 || len > 300000.0) return;
+                double lenMm = len * mmPerDrw;
+                if (lenMm < 60.0 || lenMm > 300000.0) return;
 
                 bool isWall = LooksLikeWallLayer(lyr);
                 if (isWall) res.WallEntityCount++;
@@ -956,13 +1137,14 @@ namespace HvacDuctPlugin
             }
             else if (ent is Circle cir)
             {
-                if (IsIgnoredNonWallLayer(lyr)) return;
+                if (IsIgnoredNonWallLayer(lyr) && !LooksLikeColumnLayer(lyr)) return;
                 Point3d c3 = cir.Center.TransformBy(xform);
                 Point3d rim3 = (cir.Center + new Vector3d(cir.Radius, 0, 0)).TransformBy(xform);
                 double r = Math.Sqrt(Math.Pow(rim3.X - c3.X, 2) + Math.Pow(rim3.Y - c3.Y, 2));
-                if (r >= 100.0 && r <= 650.0 && (LooksLikeColumnLayer(lyr) || r >= 150.0))
+                double rMm = r * mmPerDrw;
+                if (rMm >= 90.0 && rMm <= 1200.0 && (LooksLikeColumnLayer(lyr) || rMm >= 140.0))
                 {
-                    AddColumnIfUnique(res.Columns, cir.ObjectId, c3.X - r, c3.Y - r, c3.X + r, c3.Y + r, cir.Layer ?? "0");
+                    AddColumnIfUnique(res.Columns, cir.ObjectId, c3.X - r, c3.Y - r, c3.X + r, c3.Y + r, cir.Layer ?? "0", null, mmPerDrw);
                 }
             }
             else if (ent is Arc arc)
@@ -977,7 +1159,7 @@ namespace HvacDuctPlugin
                     Point2d s2 = new Point2d(s3.X, s3.Y);
                     Point2d e2 = new Point2d(e3.X, e3.Y);
                     double r = c2.GetDistanceTo(s2);
-                    if (r >= 450.0 && r <= 1600.0)
+                    if (r * mmPerDrw >= 450.0 && r * mmPerDrw <= 1600.0)
                     {
                         double sa = Math.Atan2(s2.Y - c2.Y, s2.X - c2.X);
                         double ea = Math.Atan2(e2.Y - c2.Y, e2.X - c2.X);
@@ -1021,7 +1203,7 @@ namespace HvacDuctPlugin
                         Point2d e2 = new Point2d(e3.X, e3.Y);
                         double r = c2.GetDistanceTo(s2);
                         double sweep = Math.Abs(ca.EndAngle - ca.StartAngle);
-                        if (r >= 450.0 && r <= 1600.0 && sweep >= 0.9 && sweep <= 2.3)
+                        if (r * mmPerDrw >= 450.0 && r * mmPerDrw <= 1600.0 && sweep >= 0.9 && sweep <= 2.3)
                         {
                             allArcs.Add(new Arc2D
                             {
@@ -1038,7 +1220,7 @@ namespace HvacDuctPlugin
                         Point3d p1 = new Point3d(pa2.X, pa2.Y, 0.0).TransformBy(xform);
                         Point3d p2 = new Point3d(pb2.X, pb2.Y, 0.0).TransformBy(xform);
                         double len = Math.Sqrt(Math.Pow(p2.X - p1.X, 2) + Math.Pow(p2.Y - p1.Y, 2));
-                        if (len >= 60.0 && len <= 300000.0)
+                        if (len * mmPerDrw >= 60.0 && len * mmPerDrw <= 300000.0)
                         {
                             allSegments.Add(new Seg2D
                             {
@@ -1054,7 +1236,7 @@ namespace HvacDuctPlugin
 
                 if (pl.NumberOfVertices >= 3)
                 {
-                    bool isClosed = pl.Closed || pl.StartPoint.DistanceTo(pl.EndPoint) <= 50.0;
+                    bool isClosed = pl.Closed || (pl.StartPoint.DistanceTo(pl.EndPoint) * mmPerDrw) <= 50.0;
                     if (isClosed)
                     {
                         var rawPoly = SprinklerPolygonCalculator.ExtractPolygonPoints(pl);
@@ -1064,17 +1246,19 @@ namespace HvacDuctPlugin
                             return new Point2d(tp.X, tp.Y);
                         }).ToList();
 
-                        double areaM2 = SprinklerPolygonCalculator.ComputeAreaM2(poly);
+                        double areaM2 = SprinklerPolygonCalculator.ComputeAreaM2(poly) * mmPerDrw * mmPerDrw;
                         SprinklerPolygonCalculator.GetBounds(poly, out double cMinX, out double cMinY, out double cMaxX, out double cMaxY);
-                        double cwMm = cMaxX - cMinX;
-                        double chMm = cMaxY - cMinY;
-                        if (areaM2 >= 0.03 && areaM2 <= 1.45 &&
-                            cwMm >= 160.0 && cwMm <= 1350.0 && chMm >= 160.0 && chMm <= 1350.0 &&
-                            (LooksLikeColumnLayer(lyr) || (Math.Max(cwMm, chMm) / Math.Max(1.0, Math.Min(cwMm, chMm)) <= 4.5)))
+                        double cwMm = (cMaxX - cMinX) * mmPerDrw;
+                        double chMm = (cMaxY - cMinY) * mmPerDrw;
+                        double aspect = Math.Max(cwMm, chMm) / Math.Max(1.0, Math.Min(cwMm, chMm));
+                        bool isCol =
+                            (LooksLikeColumnLayer(lyr) && areaM2 >= 0.02 && areaM2 <= 5.0 && cwMm >= 140.0 && cwMm <= 2800.0 && chMm >= 140.0 && chMm <= 2800.0) ||
+                            (areaM2 >= 0.02 && areaM2 <= 2.4 && cwMm >= 150.0 && cwMm <= 2000.0 && chMm >= 150.0 && chMm <= 2000.0 && aspect <= 4.5);
+                        if (isCol)
                         {
-                            AddColumnIfUnique(res.Columns, pl.ObjectId, cMinX, cMinY, cMaxX, cMaxY, pl.Layer ?? "0", poly);
+                            AddColumnIfUnique(res.Columns, pl.ObjectId, cMinX, cMinY, cMaxX, cMaxY, pl.Layer ?? "0", poly, mmPerDrw);
                         }
-                        else if (areaM2 >= 1.5 && areaM2 <= 50000.0)
+                        else if (areaM2 >= 1.5 && areaM2 <= 100000.0)
                         {
                             SprinklerPolygonCalculator.GetBounds(poly, out double minX, out double minY, out double maxX, out double maxY);
                             double cx = (minX + maxX) * 0.5;
@@ -3242,7 +3426,17 @@ namespace HvacDuctPlugin
         {
             return upperLayer.Contains("COL") || upperLayer.Contains("PILLAR") ||
                    upperLayer.Contains("STRUCT") || upperLayer.Contains("STR-") ||
+                   upperLayer.Contains("S-COL") || upperLayer.Contains("A-COL") ||
+                   upperLayer.Contains("RC-COL") || upperLayer.Contains("CONC") ||
                    upperLayer.Contains("عمود") || upperLayer.Contains("اعمدة") || upperLayer.Contains("أعمدة");
+        }
+
+        private static bool LooksLikeColumnBlock(string upperBlock)
+        {
+            if (string.IsNullOrWhiteSpace(upperBlock)) return false;
+            return upperBlock.Contains("COL") || upperBlock.Contains("PILLAR") ||
+                   upperBlock.Contains("عمود") ||
+                   Regex.IsMatch(upperBlock, @"^C[-_ ]?\d{1,3}[A-Z]?$");
         }
 
         private static void AddColumnIfUnique(
@@ -3250,10 +3444,12 @@ namespace HvacDuctPlugin
             ObjectId oid,
             double minX, double minY, double maxX, double maxY,
             string layerName,
-            List<Point2d> customPoly = null)
+            List<Point2d> customPoly = null,
+            double mmPerDrw = 1.0)
         {
             Point3d ctr = new Point3d((minX + maxX) * 0.5, (minY + maxY) * 0.5, 0.0);
-            if (cols.Any(c => c.Center.DistanceTo(ctr) < 200.0)) return;
+            double dedupTol = 200.0 / Math.Max(1e-6, mmPerDrw);
+            if (cols.Any(c => c.Center.DistanceTo(ctr) < dedupTol)) return;
             var poly = customPoly ?? new List<Point2d>
             {
                 new Point2d(minX, minY), new Point2d(maxX, minY),
@@ -3265,10 +3461,129 @@ namespace HvacDuctPlugin
                 Polygon = poly,
                 Center = ctr,
                 MinX = minX, MinY = minY, MaxX = maxX, MaxY = maxY,
-                WidthMm = maxX - minX,
-                HeightMm = maxY - minY,
+                WidthMm = (maxX - minX) * mmPerDrw,
+                HeightMm = (maxY - minY) * mmPerDrw,
                 LayerName = layerName
             });
+        }
+
+        /// <summary>
+        /// يكتشف الأعمدة المستطيلة المرسومة كـ 4 خطوط مفككة (Lines) غير مربوطة في Polyline واحد
+        /// </summary>
+        private static void DetectRectangularColumnsFromLooseLines(
+            List<Seg2D> allSegments,
+            List<DetectedArchColumn> cols,
+            double mmPerDrw)
+        {
+            if (allSegments == null || allSegments.Count < 4) return;
+            double scale = 1.0 / Math.Max(1e-6, mmPerDrw);
+            double minSideDrw = 140.0 * scale;
+            double maxSideDrw = 2200.0 * scale;
+            double snapTol = 25.0 * scale;
+
+            var shortSegs = new List<Seg2D>();
+            for (int i = 0; i < allSegments.Count; i++)
+            {
+                var s = allSegments[i];
+                if (s.Length >= minSideDrw && s.Length <= maxSideDrw)
+                    shortSegs.Add(s);
+            }
+            if (shortSegs.Count < 4 || shortSegs.Count > 12000) return;
+
+            // تجميع نقاط النهايات في عقد متقاربة (Vertex Clustering)
+            double cellSz = Math.Max(snapTol * 2.0, 1e-4);
+            var nodes = new List<Point2d>();
+            var grid = new Dictionary<long, List<int>>();
+
+            int GetOrAddNode(Point2d pt)
+            {
+                int gx = (int)Math.Floor(pt.X / cellSz);
+                int gy = (int)Math.Floor(pt.Y / cellSz);
+                for (int dx = -1; dx <= 1; dx++)
+                {
+                    for (int dy = -1; dy <= 1; dy++)
+                    {
+                        long key = (((long)(gx + dx)) << 32) ^ (uint)(gy + dy);
+                        if (grid.TryGetValue(key, out var list))
+                        {
+                            foreach (int idx in list)
+                            {
+                                if (nodes[idx].GetDistanceTo(pt) <= snapTol)
+                                    return idx;
+                            }
+                        }
+                    }
+                }
+                int newIdx = nodes.Count;
+                nodes.Add(pt);
+                long k0 = (((long)gx) << 32) ^ (uint)gy;
+                if (!grid.TryGetValue(k0, out var bucket)) { bucket = new List<int>(); grid[k0] = bucket; }
+                bucket.Add(newIdx);
+                return newIdx;
+            }
+
+            var adj = new Dictionary<int, List<(int Next, string Layer)>>();
+            foreach (var s in shortSegs)
+            {
+                int u = GetOrAddNode(s.A);
+                int v = GetOrAddNode(s.B);
+                if (u == v) continue;
+                if (!adj.TryGetValue(u, out var lu)) { lu = new List<(int, string)>(); adj[u] = lu; }
+                if (!adj.TryGetValue(v, out var lv)) { lv = new List<(int, string)>(); adj[v] = lv; }
+                if (!lu.Any(x => x.Next == v)) lu.Add((v, s.Layer));
+                if (!lv.Any(x => x.Next == u)) lv.Add((u, s.Layer));
+            }
+
+            // البحث عن الحلقات الرباعية المغلقة (4-cycles) التي تشكّل مستطيلاً بزاوية ~90°
+            foreach (var kv in adj)
+            {
+                int a = kv.Key;
+                var nA = kv.Value;
+                if (nA.Count < 2 || nA.Count > 6) continue;
+
+                for (int i = 0; i < nA.Count; i++)
+                {
+                    int b = nA[i].Next;
+                    if (b <= a) continue;
+                    for (int j = i + 1; j < nA.Count; j++)
+                    {
+                        int d = nA[j].Next;
+                        if (d <= a) continue;
+
+                        // فحص التعامد عند الزاوية A
+                        Vector2d vAB = nodes[b] - nodes[a];
+                        Vector2d vAD = nodes[d] - nodes[a];
+                        double lAB = vAB.Length, lAD = vAD.Length;
+                        if (lAB < minSideDrw || lAD < minSideDrw) continue;
+                        double cosA = Math.Abs(vAB.DotProduct(vAD) / (lAB * lAD));
+                        if (cosA > 0.14) continue; // زاوية قريبة من 90°
+
+                        if (!adj.TryGetValue(b, out var nB) || !adj.TryGetValue(d, out var nD)) continue;
+                        foreach (var eb in nB)
+                        {
+                            int c = eb.Next;
+                            if (c == a || c == d) continue;
+                            if (!nD.Any(x => x.Next == c)) continue;
+
+                            // تحقق أن c يكمل المستطيل
+                            Point2d expectedC = nodes[b] + vAD;
+                            if (nodes[c].GetDistanceTo(expectedC) > Math.Max(snapTol * 2.5, Math.Min(lAB, lAD) * 0.15))
+                                continue;
+
+                            var poly = new List<Point2d> { nodes[a], nodes[b], nodes[c], nodes[d] };
+                            SprinklerPolygonCalculator.GetBounds(poly, out double x1, out double y1, out double x2, out double y2);
+                            double wMm = lAB * mmPerDrw;
+                            double hMm = lAD * mmPerDrw;
+                            double areaM2 = (wMm * hMm) / 1000000.0;
+                            double aspect = Math.Max(wMm, hMm) / Math.Max(1.0, Math.Min(wMm, hMm));
+                            if (areaM2 >= 0.02 && areaM2 <= 2.4 && aspect <= 4.5)
+                            {
+                                AddColumnIfUnique(cols, ObjectId.Null, x1, y1, x2, y2, nA[i].Layer ?? "0", poly, mmPerDrw);
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         private static string CleanMText(string raw)
@@ -4932,35 +5247,79 @@ namespace HvacDuctPlugin
             }
         }
 
-        public Point2d NudgePointAwayFromColumns(Point2d pt, List<Point2d> roomPoly, double clearanceMm = 380.0)
+        public bool HitsAnyColumn(Point2d pt, double clearanceMm = 350.0)
         {
             double clr = clearanceMm * _drwPerMm;
-            double extra = 50.0 * _drwPerMm;
             foreach (var col in _columns)
             {
                 if (pt.X >= col.MinX - clr && pt.X <= col.MaxX + clr &&
                     pt.Y >= col.MinY - clr && pt.Y <= col.MaxY + clr)
+                    return true;
+            }
+            return false;
+        }
+
+        public Point2d NudgePointAwayFromColumns(Point2d pt, List<Point2d> roomPoly, double clearanceMm = 380.0)
+        {
+            if (_columns == null || _columns.Count == 0) return pt;
+            double clr = clearanceMm * _drwPerMm;
+            double extra = 60.0 * _drwPerMm;
+            Point2d cur = pt;
+
+            for (int pass = 0; pass < 3; pass++)
+            {
+                DetectedArchColumn hit = null;
+                foreach (var col in _columns)
                 {
-                    Point2d[] cands =
+                    if (cur.X >= col.MinX - clr && cur.X <= col.MaxX + clr &&
+                        cur.Y >= col.MinY - clr && cur.Y <= col.MaxY + clr)
                     {
-                        new Point2d(col.MaxX + clr + extra, pt.Y),
-                        new Point2d(col.MinX - clr - extra, pt.Y),
-                        new Point2d(pt.X, col.MaxY + clr + extra),
-                        new Point2d(pt.X, col.MinY - clr - extra)
-                    };
-                    Point2d best = pt;
-                    double bestD = double.MaxValue;
+                        hit = col;
+                        break;
+                    }
+                }
+                if (hit == null) return cur;
+
+                double off = clr + extra;
+                Point2d[] cands =
+                {
+                    new Point2d(hit.MaxX + off, cur.Y),
+                    new Point2d(hit.MinX - off, cur.Y),
+                    new Point2d(cur.X, hit.MaxY + off),
+                    new Point2d(cur.X, hit.MinY - off),
+                    new Point2d(hit.MaxX + off, hit.MaxY + off),
+                    new Point2d(hit.MinX - off, hit.MaxY + off),
+                    new Point2d(hit.MaxX + off, hit.MinY - off),
+                    new Point2d(hit.MinX - off, hit.MinY - off)
+                };
+
+                Point2d best = cur;
+                double bestD = double.MaxValue;
+                bool found = false;
+                foreach (var cand in cands)
+                {
+                    if (roomPoly != null && !SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(cand, roomPoly))
+                        continue;
+                    if (HitsAnyColumn(cand, clearanceMm * 0.9))
+                        continue;
+                    double d = pt.GetDistanceTo(cand);
+                    if (d < bestD) { bestD = d; best = cand; found = true; }
+                }
+
+                if (!found)
+                {
                     foreach (var cand in cands)
                     {
                         if (roomPoly != null && !SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(cand, roomPoly))
                             continue;
                         double d = pt.GetDistanceTo(cand);
-                        if (d < bestD) { bestD = d; best = cand; }
+                        if (d < bestD) { bestD = d; best = cand; found = true; }
                     }
-                    return best;
                 }
+                if (!found) break;
+                cur = best;
             }
-            return pt;
+            return cur;
         }
 
         /// <summary>
