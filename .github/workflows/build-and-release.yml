@@ -160,11 +160,15 @@ jobs:
         run: |
           Set-Location $env:PROJ_DIR
           $ver = $env:NEW_VER.TrimStart('v', 'V')
+          $baseUrl = "https://github.com/$($env:REPO_SLUG)/releases/latest/download"
           $manifest = [ordered]@{
             version      = $ver
             releaseDate  = (Get-Date).ToString("yyyy-MM-dd")
             notes        = $env:NOTES
-            installerUrl = "https://github.com/$($env:REPO_SLUG)/releases/latest/download/MepCadTool_Setup_Latest.exe"
+            installerUrl = "$baseUrl/MepCadTool_Setup_Latest.exe"
+            dll2020Url   = "$baseUrl/HvacDuctPlugin_2020_2024.dll"
+            dll2025Url   = "$baseUrl/HvacDuctPlugin_2025_2026.dll"
+            dll2027Url   = "$baseUrl/HvacDuctPlugin_2027.dll"
           }
           $manifest | ConvertTo-Json -Depth 3 | Set-Content "Installer/Output/version.json" -Encoding UTF8
 
@@ -173,6 +177,9 @@ jobs:
           Copy-Item "Installer/Output/MepCadTool_Setup_Latest.exe" $stageDir -Force
           Copy-Item "Installer/Output/MepCadTool_Setup_AutoCAD_2020_2027_v*.exe" $stageDir -Force
           Copy-Item "Installer/Output/version.json" $stageDir -Force
+          Copy-Item "Installer/HvacDuctTool.bundle/Contents/2020_2024/HvacDuctPlugin.dll" "$stageDir/HvacDuctPlugin_2020_2024.dll" -Force
+          Copy-Item "Installer/HvacDuctTool.bundle/Contents/2025_2026/HvacDuctPlugin.dll" "$stageDir/HvacDuctPlugin_2025_2026.dll" -Force
+          Copy-Item "Installer/HvacDuctTool.bundle/Contents/2027/HvacDuctPlugin.dll" "$stageDir/HvacDuctPlugin_2027.dll" -Force
           Get-Content "Installer/Output/version.json"
 
       - name: Publish GitHub Release
@@ -184,4 +191,7 @@ jobs:
           files: |
             release_artifacts/MepCadTool_Setup_Latest.exe
             release_artifacts/MepCadTool_Setup_AutoCAD_2020_2027_v*.exe
+            release_artifacts/HvacDuctPlugin_2020_2024.dll
+            release_artifacts/HvacDuctPlugin_2025_2026.dll
+            release_artifacts/HvacDuctPlugin_2027.dll
             release_artifacts/version.json
