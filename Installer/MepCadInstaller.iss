@@ -1,5 +1,5 @@
 #define MyAppName "MEP, Fire Fighting, Fire Alarm & Life Safety Tool (AutoCAD 2020-2027)"
-#define MyAppVersion "14.19.0"
+#define MyAppVersion "14.19.2"
 #define MyAppPublisher "Eng. Ahmed Reda"
 #define BundleFolder "HvacDuctTool.bundle"
 
@@ -27,7 +27,7 @@ WizardStyle=modern
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [InstallDelete]
-; Remove any stale/duplicate bundle from Program Files or AppData to prevent AutoCAD Autoloader ProductCode conflicts
+; Remove stale/duplicate bundles so AutoCAD Autoloader never sees conflicting ProductCodes
 Type: filesandordirs; Name: "{commonpf}\Autodesk\ApplicationPlugins\{#BundleFolder}"
 Type: filesandordirs; Name: "{userappdata}\Autodesk\ApplicationPlugins\{#BundleFolder}"
 Type: filesandordirs; Name: "{app}"
@@ -38,3 +38,99 @@ Source: "{#BundleFolder}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdi
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}"
 Type: filesandordirs; Name: "{commonpf}\Autodesk\ApplicationPlugins\{#BundleFolder}"
+
+[Code]
+function ResolveDllForAcadSeries(SeriesKey: string): string;
+var
+  UpperKey: string;
+begin
+  UpperKey := Uppercase(SeriesKey);
+  Result := '';
+
+  // AutoCAD 2020 (R23.1) - 2024 (R24.3) -> .NET Framework 4.7
+  if (Pos('R23.1', UpperKey) = 1) or
+     (Pos('R24.', UpperKey) = 1) then
+  begin
+    Result := ExpandConstant('{app}\Contents\2020_2024\HvacDuctPlugin.dll');
+  end
+  // AutoCAD 2025 (R25.0) - 2026 (R25.1) -> .NET 8.0
+  else if (Pos('R25.0', UpperKey) = 1) or
+          (Pos('R25.1', UpperKey) = 1) then
+  begin
+    Result := ExpandConstant('{app}\Contents\2025_2026\HvacDuctPlugin.dll');
+  end
+  // AutoCAD 2027+ (R25.2 / R26.x+) -> .NET 10.0 (fallback to 2025_2026 if 2027 DLL absent)
+  else if (Pos('R25.', UpperKey) = 1) or
+          (Pos('R26.', UpperKey) = 1) or
+          (Pos('R27.', UpperKey) = 1) then
+  begin
+    Result := ExpandConstant('{app}\Contents\2027\HvacDuctPlugin.dll');
+    if not FileExists(Result) then
+      Result := ExpandConstant('{app}\Contents\2025_2026\HvacDuctPlugin.dll');
+  end;
+end;
+
+procedure RegisterDemandLoadInRoot(RootKey: Integer; IsInstall: Boolean);
+var
+  BasePath, SeriesPath, ProdPath, AppKeyPath, DllPath: string;
+  SeriesNames, ProdNames: TArrayOfString;
+  i, j: Integer;
+begin
+  BasePath := 'SOFTWARE\Autodesk\AutoCAD';
+  if not RegGetSubkeyNames(RootKey, BasePath, SeriesNames) then
+    Exit;
+
+  for i := 0 to GetArrayLength(SeriesNames) - 1 do
+  begin
+    DllPath := ResolveDllForAcadSeries(SeriesNames[i]);
+    if DllPath = '' then
+      Continue;
+
+    SeriesPath := BasePath + '\' + SeriesNames[i];
+    if not RegGetSubkeyNames(RootKey, SeriesPath, ProdNames) then
+      Continue;
+
+    for j := 0 to GetArrayLength(ProdNames) - 1 do
+    begin
+      if Pos('ACAD-', Uppercase(ProdNames[j])) <> 1 then
+        Continue;
+
+      ProdPath := SeriesPath + '\' + ProdNames[j];
+      AppKeyPath := ProdPath + '\Applications\HvacDuctPlugin';
+
+      if IsInstall then
+      begin
+        if FileExists(DllPath) then
+        begin
+          RegWriteStringValue(RootKey, AppKeyPath, 'DESCRIPTION', 'MEP CAD Tool (Eng. Ahmed Reda)');
+          RegWriteStringValue(RootKey, AppKeyPath, 'LOADER', DllPath);
+          RegWriteDWordValue(RootKey, AppKeyPath, 'LOADCTRLS', 2);
+          RegWriteDWordValue(RootKey, AppKeyPath, 'MANAGED', 1);
+        end;
+      end
+      else
+      begin
+        RegDeleteKeyIncludingSubkeys(RootKey, AppKeyPath);
+      end;
+    end;
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+  begin
+    // Register startup Demand-Loading for EVERY installed AutoCAD 2020-2027+ (HKLM64 & HKCU64)
+    RegisterDemandLoadInRoot(HKLM64, True);
+    RegisterDemandLoadInRoot(HKCU64, True);
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usPostUninstall then
+  begin
+    RegisterDemandLoadInRoot(HKLM64, False);
+    RegisterDemandLoadInRoot(HKCU64, False);
+  end;
+end;
