@@ -29,9 +29,18 @@ namespace HvacDuctPlugin
 
     public enum AutoDuctPathMode
     {
-        ShortPerimeter = 0,  // أقصر مسار بجوار حدود الـ Polyline
-        LongPerimeter = 1,   // المسار الأطول حول حدود الـ Polyline
-        DirectOrthogonal = 2 // مسار متعامد مباشر (L-Shape)
+        CustomPolyline = 0,  // مسار Polyline مرسوم لكل مروحة (تختاره بنفسك بدون مسار محيطي تلقائي)
+        ShortPerimeter = 1,  // أقصر مسار بجوار حدود الـ Polyline
+        LongPerimeter = 2,   // المسار الأطول حول حدود الـ Polyline
+        DirectOrthogonal = 3 // مسار متعامد مباشر (L-Shape)
+    }
+
+    public enum GrilleBranchSideMode
+    {
+        AutoInward = 0,   // تلقائي نحو مركز المساحة
+        LeftOfPath = 1,   // يسار اتجاه المسار
+        RightOfPath = 2,  // يمين اتجاه المسار
+        Alternating = 3   // تبادلي يمين ويسار
     }
 
     public enum MultiFanDialogAction
@@ -39,7 +48,8 @@ namespace HvacDuctPlugin
         Cancel = 0,
         PickSingleFan = 1,
         PickAllThenDraw = 2,
-        DrawAllNow = 3
+        DrawAllNow = 3,
+        PickSingleFanPolyline = 4
     }
 
     public enum GrilleSizingMode
@@ -49,7 +59,7 @@ namespace HvacDuctPlugin
     }
 
     /// <summary>
-    /// بيانات كل مروحة داخل التوزيع متعدد المراوح (المساحة + نقطة البداية والنهاية)
+    /// بيانات كل مروحة داخل التوزيع متعدد المراوح (المساحة + مسار الـ Polyline المخصص أو نقطتا البداية والنهاية)
     /// </summary>
     public class AutoFanUnitState
     {
@@ -59,6 +69,8 @@ namespace HvacDuctPlugin
         public bool HasPath { get; set; }
         public Point3d StartPt { get; set; }
         public Point3d EndPt { get; set; }
+        public List<Point3d> CustomPathVertices { get; set; } = new List<Point3d>();
+        public bool HasCustomPolyline => CustomPathVertices != null && CustomPathVertices.Count >= 2;
         public List<ObjectId> TempMarkerIds { get; } = new List<ObjectId>();
     }
 
@@ -310,6 +322,58 @@ namespace HvacDuctPlugin
             return CleanPathVertices(outPts);
         }
 
+        /// <summary>
+        /// استخراج مسار Polyline مرسوم بدقة تامة بدون تغيير زواياه أو سحبه لحدود الغرفة
+        /// </summary>
+        public static List<Point3d> ExtractOpenPolylinePath3d(DbPolyline pl)
+        {
+            var raw = new List<Point3d>();
+            if (pl == null || pl.NumberOfVertices < 2) return raw;
+            int n = pl.NumberOfVertices;
+            for (int i = 0; i < n; i++)
+            {
+                Point2d p2 = pl.GetPoint2dAt(i);
+                raw.Add(new Point3d(p2.X, p2.Y, 0.0));
+
+                double bulge = pl.GetBulgeAt(i);
+                if (Math.Abs(bulge) > 1e-6 && (i < n - 1 || pl.Closed))
+                {
+                    CircularArc2d arc = pl.GetArcSegment2dAt(i);
+                    Point2d[] samples = arc.GetSamplePoints(8);
+                    for (int k = 1; k < samples.Length - 1; k++)
+                        raw.Add(new Point3d(samples[k].X, samples[k].Y, 0.0));
+                }
+            }
+            if (pl.Closed && raw.Count >= 2 && raw[0].DistanceTo(raw[raw.Count - 1]) > 25.0)
+                raw.Add(raw[0]);
+
+            return CleanCustomPolylineVertices(raw);
+        }
+
+        public static List<Point3d> CleanCustomPolylineVertices(List<Point3d> pts)
+        {
+            if (pts == null || pts.Count < 2) return pts ?? new List<Point3d>();
+            var dedup = new List<Point3d> { pts[0] };
+            for (int i = 1; i < pts.Count; i++)
+            {
+                if (pts[i].DistanceTo(dedup[dedup.Count - 1]) > 25.0)
+                    dedup.Add(pts[i]);
+            }
+            if (dedup.Count <= 2) return dedup;
+
+            var clean = new List<Point3d> { dedup[0] };
+            for (int i = 1; i < dedup.Count - 1; i++)
+            {
+                Vector3d v1 = (dedup[i] - clean[clean.Count - 1]).GetNormal();
+                Vector3d v2 = (dedup[i + 1] - dedup[i]).GetNormal();
+                if (v1.DotProduct(v2) > 0.9995)
+                    continue;
+                clean.Add(dedup[i]);
+            }
+            clean.Add(dedup[dedup.Count - 1]);
+            return clean;
+        }
+
         private static List<Point3d> CleanPathVertices(List<Point3d> pts)
         {
             if (pts.Count <= 2) return pts;
@@ -478,7 +542,8 @@ namespace HvacDuctPlugin
             double wallOffsetMm,
             double safetyPercent,
             double manualGrilleWMm = 0.0,
-            double manualGrilleHMm = 0.0)
+            double manualGrilleHMm = 0.0,
+            double reducerOffsetFromGrilleMm = 250.0)
         {
             SprinklerPolygonCalculator.GetBounds(spacePoly, out double minX, out double minY, out double maxX, out double maxY);
             double boxWM = (maxX - minX) / 1000.0;
@@ -515,16 +580,24 @@ namespace HvacDuctPlugin
             double actualCfmPerGrille = runCfm / grilleCount;
 
             List<Point3d> rawPath;
-            bool isEstimated = !fanState.HasPath;
-            if (fanState.HasPath)
+            bool isEstimated = !fanState.HasPath && !fanState.HasCustomPolyline;
+            if (fanState.HasCustomPolyline)
             {
-                rawPath = BuildDuctCenterlinePath(spacePoly, fanState.StartPt, fanState.EndPt, wallOffsetMm, pathMode);
+                // مسار Polyline مخصص مختار من المستخدم — نلتزم به 100% كما رسمه بدون أي تعديل أو مسار محيطي!
+                rawPath = CleanCustomPolylineVertices(new List<Point3d>(fanState.CustomPathVertices));
+                if (ComputePathLen(rawPath) < 400.0)
+                    rawPath = new List<Point3d> { fanState.StartPt, fanState.StartPt + new Vector3d(4000.0, 0, 0) };
+            }
+            else if (fanState.HasPath)
+            {
+                var effMode = pathMode == AutoDuctPathMode.CustomPolyline ? AutoDuctPathMode.DirectOrthogonal : pathMode;
+                rawPath = BuildDuctCenterlinePath(spacePoly, fanState.StartPt, fanState.EndPt, wallOffsetMm, effMode);
                 if (ComputePathLen(rawPath) < 800.0)
                     rawPath = new List<Point3d> { fanState.StartPt, fanState.StartPt + new Vector3d(4000.0, 0, 0) };
             }
             else
             {
-                // مسار تقديري أولي لحساب ESP معاينة قبل تحديد نقاط البداية والنهاية
+                // مسار تقديري أولي لحساب ESP معاينة قبل تحديد المسار
                 double estLenMm = Math.Max(6000.0, Math.Sqrt(fanAreaM2) * 1150.0);
                 rawPath = new List<Point3d>
                 {
@@ -536,31 +609,50 @@ namespace HvacDuctPlugin
 
             double totalLenMm = ComputePathLen(rawPath);
 
-            // توزيع الجريلات بانتظام على طول مسار الصاج (من 10% حتى 96%)
+            var cumVerts = new List<double> { 0.0 };
+            var cornerDists = new List<double>();
+            for (int i = 1; i < rawPath.Count; i++)
+            {
+                cumVerts.Add(cumVerts[i - 1] + rawPath[i - 1].DistanceTo(rawPath[i]));
+                if (i < rawPath.Count - 1)
+                    cornerDists.Add(cumVerts[i]);
+            }
+
+            // توزيع الجريلات بانتظام على طول المسار بحيث تنتهي آخر جريلة قبل الغطاء النهائي بـ 25 سم (reducerOffsetFromGrilleMm)
+            double safeRedOff = Math.Max(100.0, reducerOffsetFromGrilleMm);
             var grilleDistances = new List<double>();
             if (grilleCount == 1)
             {
-                grilleDistances.Add(totalLenMm * 0.90);
+                grilleDistances.Add(totalLenMm);
             }
             else
             {
-                double firstD = totalLenMm * 0.10;
-                double lastD = totalLenMm * 0.96;
+                double firstD = Math.Min(totalLenMm * 0.22, Math.Max(1100.0, totalLenMm * 0.12));
+                double lastD = totalLenMm;
+                if (lastD <= firstD + 300.0) firstD = totalLenMm * 0.15;
                 double stepD = (lastD - firstD) / (grilleCount - 1);
                 for (int g = 0; g < grilleCount; g++)
-                    grilleDistances.Add(firstD + g * stepD);
+                {
+                    double gd = (g == grilleCount - 1) ? totalLenMm : (firstD + g * stepD);
+                    // إبعاد أي جريلة وسطية تقع داخل منطقة الكوع مباشرة إلى الضلع المستقيم المجاور
+                    if (g < grilleCount - 1)
+                    {
+                        foreach (double cd in cornerDists)
+                        {
+                            double diff = gd - cd;
+                            if (Math.Abs(diff) < 350.0)
+                                gd = diff < 0.0 ? Math.Max(firstD * 0.5, cd - 380.0) : Math.Min(totalLenMm - 250.0, cd + 380.0);
+                        }
+                    }
+                    grilleDistances.Add(gd);
+                }
             }
 
             var milestones = new List<(double Dist, Point3d Pt, bool IsGrille, bool IsCorner)>();
             milestones.Add((0.0, rawPath[0], false, false));
 
-            var cumVerts = new List<double> { 0.0 };
-            for (int i = 1; i < rawPath.Count; i++)
-            {
-                cumVerts.Add(cumVerts[i - 1] + rawPath[i - 1].DistanceTo(rawPath[i]));
-                if (i < rawPath.Count - 1)
-                    milestones.Add((cumVerts[i], rawPath[i], false, true));
-            }
+            for (int i = 1; i < rawPath.Count - 1; i++)
+                milestones.Add((cumVerts[i], rawPath[i], false, true));
 
             foreach (double gd in grilleDistances)
             {
@@ -616,13 +708,13 @@ namespace HvacDuctPlugin
                     segCfm, maxVelMs, maxDuctWidthMm, maxDuctHeightMm, safeAspect,
                     out double wMm, out double hMm, out double velMs, out double dpPerM);
 
-                // لا نضيف مسلوباً إلا إذا هبط العرض >= 100مم وكانت القطعة كافية للمسلوب (يمنع الشكل المخروطي)
+                // نضيف مسلوباً (Reducer) يبعد 25 سم (250مم) بعد الجريلة متى هبط المقاس >= 50مم وكانت القطعة كافية للمسلوب
                 if (prevW > 0.0)
                 {
                     double diffW = Math.Abs(prevW - wMm);
                     double diffH = Math.Abs(prevH - hMm);
                     double neededTrans = Math.Max(300.0, Math.Max(diffW, diffH) * 1.5);
-                    if ((diffW < 100.0 && diffH < 50.0) || segLenMm < neededTrans + 350.0)
+                    if ((diffW < 50.0 && diffH < 50.0) || segLenMm < neededTrans + Math.Min(250.0, safeRedOff))
                     {
                         wMm = prevW;
                         hMm = prevH;
@@ -749,7 +841,7 @@ namespace HvacDuctPlugin
     public class MultiFanSessionSettings
     {
         public AutoDuctSystemMode SystemMode { get; set; } = AutoDuctSystemMode.SmokeExtract;
-        public AutoDuctPathMode PathMode { get; set; } = AutoDuctPathMode.ShortPerimeter;
+        public AutoDuctPathMode PathMode { get; set; } = AutoDuctPathMode.CustomPolyline;
         public int FanCount { get; set; } = 2;
         public double Fan1AreaInputM2 { get; set; } = 1000.0;
         public double CeilingHeightM { get; set; } = 3.5;
@@ -769,6 +861,9 @@ namespace HvacDuctPlugin
         public double SafetyPercent { get; set; } = 15.0;
         public bool PlaceFanAtStart { get; set; } = true;
         public bool PlaceFsdAndVcd { get; set; } = true;
+        public bool PlaceGrilleTakeoffAndDamper { get; set; } = true;
+        public double ReducerOffsetFromGrilleMm { get; set; } = 250.0; // 25 سم من الجريلة حتى بداية المسلوب
+        public GrilleBranchSideMode GrilleSideMode { get; set; } = GrilleBranchSideMode.AutoInward;
         public bool InsertSummarySchedule { get; set; } = true;
     }
 
@@ -807,10 +902,14 @@ namespace HvacDuctPlugin
         private readonly TextBox _txtWallOffset;
         private readonly TextBox _txtBop;
         private readonly TextBox _txtSafety;
+        private readonly TextBox _txtReducerOffsetCm;
+        private readonly ComboBox _cmbGrilleSide;
 
         private readonly CheckBox _chkPlaceFan;
         private readonly CheckBox _chkPlaceDampers;
+        private readonly CheckBox _chkGrilleTakeoffDamper;
         private readonly CheckBox _chkInsertSchedule;
+        private readonly Button _btnPrimaryAction;
 
         private readonly StackPanel _fanCardsPanel;
         private readonly TextBlock _lblTotalFooter;
@@ -832,7 +931,7 @@ namespace HvacDuctPlugin
             _fans = fans;
             _cfg = cfg;
 
-            bool allPicked = _fans.Count > 0 && _fans.All(f => f.HasPath);
+            bool allPicked = _fans.Count > 0 && _fans.All(f => cfg.PathMode == AutoDuctPathMode.CustomPolyline ? f.HasCustomPolyline : f.HasPath);
 
             Title = "Multi-Fan Automatic Duct Design & ESP (Smoke Extract / Fresh Air / Pressurization)";
             Width = 700;
@@ -865,27 +964,29 @@ namespace HvacDuctPlugin
 
             if (!allPicked)
             {
-                var btnPickAll = new Button
+                _btnPrimaryAction = new Button
                 {
-                    Content = "Pick Start & End for All Fans → Draw (تحديد البداية والنهاية ثم الرسم)",
-                    Width = 410,
+                    Content = cfg.PathMode == AutoDuctPathMode.CustomPolyline
+                        ? "Pick Polyline Path for All Fans → Draw (اختيار مسار Polyline للمراوح ثم الرسم)"
+                        : "Pick Start & End for All Fans → Draw (تحديد البداية والنهاية ثم الرسم)",
+                    Width = 455,
                     Height = 38,
                     Margin = new Thickness(0, 0, 10, 0),
                     Background = new WpfSolidColorBrush(WpfColor.FromRgb(35, 148, 202)),
                     Foreground = WpfBrushes.White,
-                    FontSize = 13,
+                    FontSize = 12.6,
                     FontWeight = FontWeights.Bold,
                     BorderThickness = new Thickness(0),
                     IsDefault = true
                 };
-                btnPickAll.Click += (s, e) =>
+                _btnPrimaryAction.Click += (s, e) =>
                 {
                     SaveSettings();
                     ChosenAction = MultiFanDialogAction.PickAllThenDraw;
                     DialogResult = true;
                     Close();
                 };
-                btnRow.Children.Add(btnPickAll);
+                btnRow.Children.Add(_btnPrimaryAction);
             }
             else
             {
@@ -987,11 +1088,21 @@ namespace HvacDuctPlugin
             AddRow(topGrid, r++, "Number of Fans (عدد المراوح):", _cmbFanCount);
 
             _cmbPathMode = new ComboBox { Height = 26 };
-            _cmbPathMode.Items.Add("Follow Polyline — Shortest Perimeter (أقصر مسار محيطي)");
-            _cmbPathMode.Items.Add("Follow Polyline — Long Perimeter (المسار المحيطي الكامل)");
+            _cmbPathMode.Items.Add("Custom Polyline — مسار Polyline مرسوم لكل مروحة (تختاره بنفسك)");
+            _cmbPathMode.Items.Add("Follow Space Boundary — Shortest Perimeter (أقصر مسار محيطي)");
+            _cmbPathMode.Items.Add("Follow Space Boundary — Long Perimeter (المسار المحيطي الكامل)");
             _cmbPathMode.Items.Add("Direct Orthogonal L-Path (مسار متعامد مباشر)");
-            _cmbPathMode.SelectedIndex = (int)cfg.PathMode;
-            _cmbPathMode.SelectionChanged += (s, e) => RecalculateAndRenderCards();
+            _cmbPathMode.SelectedIndex = Math.Max(0, Math.Min(3, (int)cfg.PathMode));
+            _cmbPathMode.SelectionChanged += (s, e) =>
+            {
+                if (_btnPrimaryAction != null)
+                {
+                    _btnPrimaryAction.Content = _cmbPathMode.SelectedIndex == 0
+                        ? "Pick Polyline Path for All Fans → Draw (اختيار مسار Polyline للمراوح ثم الرسم)"
+                        : "Pick Start & End for All Fans → Draw (تحديد البداية والنهاية ثم الرسم)";
+                }
+                RecalculateAndRenderCards();
+            };
             AddRow(topGrid, r++, "Duct Routing Path (مسار الصاج):", _cmbPathMode);
 
             root.Children.Add(WrapCard("1. System & Number of Fans (النظام وعدد المراوح)", topGrid));
@@ -1071,18 +1182,35 @@ namespace HvacDuctPlugin
             AddDoubleRow(pGrid, 5, "Grille Width (mm, 0=Auto):", _txtCustomGrilleW, "Grille Height (mm, 0=Auto):", _txtCustomGrilleH);
 
             _txtSafety = MakeBox(cfg.SafetyPercent.ToString("0", CultureInfo.InvariantCulture));
-            var dummyNote = MakeBadge("اكتب مقاس الجريلة أو 0 للحساب التلقائي", WpfColor.FromRgb(140, 225, 180));
-            AddDoubleRow(pGrid, 6, "ESP Safety Margin (%):", _txtSafety, "Grille Size Note:", dummyNote);
+            _txtReducerOffsetCm = MakeEditableHighlightBox((cfg.ReducerOffsetFromGrilleMm / 10.0).ToString("0.#", CultureInfo.InvariantCulture));
+            _txtReducerOffsetCm.Height = 24;
+            AddDoubleRow(pGrid, 6, "ESP Safety Margin (%):", _txtSafety, "Reducer from Grille (سم):", _txtReducerOffsetCm);
 
-            var chkBar = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 6, 0, 0) };
+            _cmbGrilleSide = new ComboBox { Height = 24 };
+            _cmbGrilleSide.Items.Add("Auto Inward (لداخل الغرفة)");
+            _cmbGrilleSide.Items.Add("Left of Path (يسار المسار)");
+            _cmbGrilleSide.Items.Add("Right of Path (يمين المسار)");
+            _cmbGrilleSide.Items.Add("Alternating L/R (تبادلي)");
+            _cmbGrilleSide.SelectedIndex = Math.Max(0, Math.Min(3, (int)cfg.GrilleSideMode));
+            var dummyNote = MakeBadge("45° Take-Off → VCD → Grille", WpfColor.FromRgb(140, 225, 180));
+            AddDoubleRow(pGrid, 7, "Grille Side (جهة الجريلة):", _cmbGrilleSide, "Branch Detail:", dummyNote);
+
+            var chkBar = new StackPanel { Orientation = Orientation.Vertical, Margin = new Thickness(0, 6, 0, 0) };
+            var chkRow1 = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 4) };
             _chkPlaceFan = MakeChk("Place Fan/AHU at Start", cfg.PlaceFanAtStart);
-            _chkPlaceDampers = MakeChk("Insert FSD/VCD Damper", cfg.PlaceFsdAndVcd);
+            _chkPlaceDampers = MakeChk("Insert Main FSD/VCD", cfg.PlaceFsdAndVcd);
             _chkInsertSchedule = MakeChk("Insert Multi-Fan ESP Table", cfg.InsertSummarySchedule);
             _chkPlaceFan.Margin = new Thickness(0, 0, 14, 0);
             _chkPlaceDampers.Margin = new Thickness(0, 0, 14, 0);
-            chkBar.Children.Add(_chkPlaceFan);
-            chkBar.Children.Add(_chkPlaceDampers);
-            chkBar.Children.Add(_chkInsertSchedule);
+            chkRow1.Children.Add(_chkPlaceFan);
+            chkRow1.Children.Add(_chkPlaceDampers);
+            chkRow1.Children.Add(_chkInsertSchedule);
+
+            _chkGrilleTakeoffDamper = MakeChk("Grille Branch: مسلوب Take-Off (45°) → VCD Damper → Grille (مع مسافة 25 سم قبل مسلوب الصاج)", cfg.PlaceGrilleTakeoffAndDamper);
+            _chkGrilleTakeoffDamper.Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(125, 240, 185));
+            _chkGrilleTakeoffDamper.FontWeight = FontWeights.SemiBold;
+            chkBar.Children.Add(chkRow1);
+            chkBar.Children.Add(_chkGrilleTakeoffDamper);
 
             var pStack = new StackPanel();
             pStack.Children.Add(gModeGrid);
@@ -1117,7 +1245,7 @@ namespace HvacDuctPlugin
                 foreach (var f in _fans) f.CustomGrilleCount = 0;
                 RecalculateAndRenderCards();
             };
-            foreach (var tb in new[] { _txtFan1AreaInput, _txtHeightM, _txtAch, _txtManualCfm, _txtCfmPerGrille, _txtCustomGrilleW, _txtCustomGrilleH, _txtMaxVel, _txtMaxDuctW, _txtMaxDuctH, _txtWallOffset, _txtBop, _txtSafety })
+            foreach (var tb in new[] { _txtFan1AreaInput, _txtHeightM, _txtAch, _txtManualCfm, _txtCfmPerGrille, _txtCustomGrilleW, _txtCustomGrilleH, _txtMaxVel, _txtMaxDuctW, _txtMaxDuctH, _txtWallOffset, _txtBop, _txtSafety, _txtReducerOffsetCm })
                 tb.TextChanged += (s, e) => RecalculateAndRenderCards();
 
             SyncFanListCount(cfg.FanCount);
@@ -1378,9 +1506,10 @@ namespace HvacDuctPlugin
             {
                 int idxCopy = i;
                 var fan = _fans[i];
+                double redOffMm = Math.Max(50.0, ParsePos(_txtReducerOffsetCm.Text, 25.0) * 10.0);
                 var res = AutoDuctHydraulicEngine.ComputeSingleFanDesign(
                     _poly, fan, _totalSpaceAreaM2, mode, pMode,
-                    heightM, ach, manualCfm, gMode, manualGrilles, grilleCfm, maxVel, maxW, maxH, 4.0, wallOff, safety, customGW, customGH);
+                    heightM, ach, manualCfm, gMode, manualGrilles, grilleCfm, maxVel, maxW, maxH, 4.0, wallOff, safety, customGW, customGH, redOffMm);
 
                 LatestFanResults.Add(res);
                 grandCfm += res.RunCfm;
@@ -1399,15 +1528,21 @@ namespace HvacDuctPlugin
 
                 var cardDock = new DockPanel { LastChildFill = true };
 
+                bool isPolyMode = pMode == AutoDuctPathMode.CustomPolyline;
+                bool fanReady = isPolyMode ? fan.HasCustomPolyline : fan.HasPath;
+                string pickLbl = isPolyMode
+                    ? (fan.HasCustomPolyline ? "Re-Pick\nPolyline ✓" : "Pick Path\nPolyline")
+                    : (fan.HasPath ? "Re-Pick\nStart/End" : "Pick\nStart/End");
+
                 var btnPick = new Button
                 {
-                    Content = fan.HasPath ? "Re-Pick\nStart/End" : "Pick\nStart/End",
-                    Width = 88,
-                    Height = 46,
-                    Margin = new Thickness(10, 0, 0, 0),
-                    Background = new WpfSolidColorBrush(fan.HasPath ? WpfColor.FromRgb(45, 120, 95) : WpfColor.FromRgb(42, 122, 205)),
+                    Content = pickLbl,
+                    Width = 92,
+                    Height = 36,
+                    Margin = new Thickness(0, 0, 0, 4),
+                    Background = new WpfSolidColorBrush(fanReady ? WpfColor.FromRgb(45, 130, 95) : WpfColor.FromRgb(42, 122, 205)),
                     Foreground = WpfBrushes.White,
-                    FontSize = 11.5,
+                    FontSize = 11.2,
                     FontWeight = FontWeights.SemiBold,
                     BorderThickness = new Thickness(0)
                 };
@@ -1415,7 +1550,7 @@ namespace HvacDuctPlugin
                 {
                     SaveSettings();
                     SingleFanIndexToPick = idxCopy;
-                    ChosenAction = MultiFanDialogAction.PickSingleFan;
+                    ChosenAction = isPolyMode ? MultiFanDialogAction.PickSingleFanPolyline : MultiFanDialogAction.PickSingleFan;
                     DialogResult = true;
                     Close();
                 };
@@ -1489,9 +1624,11 @@ namespace HvacDuctPlugin
 
                 var infoStack = new StackPanel();
                 string areaModeTag = (i == 0 && fanCount > 1) ? "[INPUT]" : "[AUTO — غير قابل للتعديل]";
-                string pathStatus = fan.HasPath
-                    ? $"Start/End Picked ✓ (L = {res.TotalDuctLengthM:0.0} m)"
-                    : $"Start/End Not Picked (Est. L = {res.TotalDuctLengthM:0.0} m)";
+                string pathStatus = fan.HasCustomPolyline
+                    ? $"Custom Polyline ✓ ({fan.CustomPathVertices.Count} pts, L = {res.TotalDuctLengthM:0.0} m)"
+                    : (fan.HasPath
+                        ? $"Start/End Picked ✓ (L = {res.TotalDuctLengthM:0.0} m)"
+                        : $"Path Not Picked (Est. L = {res.TotalDuctLengthM:0.0} m)");
 
                 infoStack.Children.Add(new TextBlock
                 {
@@ -1564,6 +1701,9 @@ namespace HvacDuctPlugin
             _cfg.SafetyPercent = ParseNonNeg(_txtSafety.Text, 15.0);
             _cfg.PlaceFanAtStart = _chkPlaceFan.IsChecked == true;
             _cfg.PlaceFsdAndVcd = _chkPlaceDampers.IsChecked == true;
+            _cfg.PlaceGrilleTakeoffAndDamper = _chkGrilleTakeoffDamper.IsChecked == true;
+            _cfg.ReducerOffsetFromGrilleMm = Math.Max(50.0, Math.Min(1000.0, ParsePos(_txtReducerOffsetCm.Text, 25.0) * 10.0));
+            _cfg.GrilleSideMode = (GrilleBranchSideMode)Math.Max(0, Math.Min(3, _cmbGrilleSide.SelectedIndex));
             _cfg.InsertSummarySchedule = _chkInsertSchedule.IsChecked == true;
             RecalculateAndRenderCards();
         }
@@ -1644,6 +1784,13 @@ namespace HvacDuctPlugin
                         return;
                     }
 
+                    if (dlg.ChosenAction == MultiFanDialogAction.PickSingleFanPolyline &&
+                        dlg.SingleFanIndexToPick >= 0 && dlg.SingleFanIndexToPick < fans.Count)
+                    {
+                        PickPolylinePathForFan(db, ed, per.ObjectId, fans[dlg.SingleFanIndexToPick], cfg.SystemMode);
+                        continue; // العودة للنافذة لعرض الطول الحقيقي والـ ESP المحدّث
+                    }
+
                     if (dlg.ChosenAction == MultiFanDialogAction.PickSingleFan &&
                         dlg.SingleFanIndexToPick >= 0 && dlg.SingleFanIndexToPick < fans.Count)
                     {
@@ -1656,7 +1803,10 @@ namespace HvacDuctPlugin
                         bool allOk = true;
                         foreach (var f in fans)
                         {
-                            if (!PickStartAndEndForFan(db, ed, f, cfg.SystemMode))
+                            bool picked = cfg.PathMode == AutoDuctPathMode.CustomPolyline
+                                ? PickPolylinePathForFan(db, ed, per.ObjectId, f, cfg.SystemMode)
+                                : PickStartAndEndForFan(db, ed, f, cfg.SystemMode);
+                            if (!picked)
                             {
                                 allOk = false;
                                 break;
@@ -1699,9 +1849,143 @@ namespace HvacDuctPlugin
                     polyPts, f, totalAreaM2, cfg.SystemMode, cfg.PathMode,
                     cfg.CeilingHeightM, cfg.Ach, cfg.ManualTotalCfm, cfg.GrilleMode, cfg.ManualGrilleCount, cfg.TargetCfmPerGrille,
                     cfg.MaxVelMs, cfg.MaxDuctWidthMm, cfg.MaxDuctHeightMm, cfg.MaxAspectRatio,
-                    cfg.WallOffsetMm, cfg.SafetyPercent, cfg.ManualGrilleWidthMm, cfg.ManualGrilleHeightMm));
+                    cfg.WallOffsetMm, cfg.SafetyPercent, cfg.ManualGrilleWidthMm, cfg.ManualGrilleHeightMm, cfg.ReducerOffsetFromGrilleMm));
             }
             return list;
+        }
+
+        private bool PickPolylinePathForFan(
+            Database db, Editor ed, ObjectId spacePolyId, AutoFanUnitState fan, AutoDuctSystemMode mode)
+        {
+            string prefix = AutoDuctHydraulicEngine.GetFanPrefix(mode);
+            string fanLabel = $"{prefix}-{fan.FanNumber:00}";
+
+            List<Point3d> pathPts = null;
+            while (true)
+            {
+                var peo = new PromptEntityOptions(
+                    $"\n[{fanLabel} | {fan.AssignedAreaM2:0.0} m²] Select Polyline or Line for Fan #{fan.FanNumber} Duct Path (اختر خط Polyline لمسار المروحة {fan.FanNumber}): ");
+                peo.SetRejectMessage("\nPlease select a Polyline (PLINE) or Line drawn for the fan duct route.");
+                peo.AddAllowedClass(typeof(DbPolyline), exactMatch: true);
+                peo.AddAllowedClass(typeof(Line), exactMatch: true);
+
+                PromptEntityResult per = ed.GetEntity(peo);
+                if (per.Status != PromptStatus.OK) return false;
+
+                if (per.ObjectId == spacePolyId)
+                {
+                    ed.WriteMessage("\n⚠️ هذا هو حدود المساحة الخارجية — اختر خط الـ Polyline المرسوم لمسار المروحة.");
+                    continue;
+                }
+
+                using (Transaction tr = db.TransactionManager.StartTransaction())
+                {
+                    Entity ent = tr.GetObject(per.ObjectId, OpenMode.ForRead) as Entity;
+                    if (ent is DbPolyline pl)
+                    {
+                        pathPts = AutoDuctHydraulicEngine.ExtractOpenPolylinePath3d(pl);
+                    }
+                    else if (ent is Line ln)
+                    {
+                        pathPts = AutoDuctHydraulicEngine.CleanCustomPolylineVertices(new List<Point3d>
+                        {
+                            new Point3d(ln.StartPoint.X, ln.StartPoint.Y, 0.0),
+                            new Point3d(ln.EndPoint.X, ln.EndPoint.Y, 0.0)
+                        });
+                    }
+                    tr.Commit();
+                }
+
+                if (pathPts == null || pathPts.Count < 2)
+                {
+                    ed.WriteMessage("\n⚠️ المسار المختار غير صالح — اختر Polyline آخر.");
+                    continue;
+                }
+
+                double pathLenCheck = 0.0;
+                for (int k = 1; k < pathPts.Count; k++)
+                    pathLenCheck += pathPts[k - 1].DistanceTo(pathPts[k]);
+
+                if (pathLenCheck < 250.0)
+                {
+                    ed.WriteMessage("\n⚠️ المسار المختار قصير جداً — اختر Polyline آخر.");
+                    continue;
+                }
+                break;
+            }
+
+            // رسم علامات معاينة مؤقتة توضح مسار الـ Polyline ونقطة START (المروحة) ونقطة END
+            DrawCustomPolylineMarkers(db, fan, pathPts, fanLabel);
+
+            // تأكيد سريع لاتجاه المروحة (Keep أو Reverse بضغطة واحدة)
+            var dirOpts = new PromptKeywordOptions(
+                $"\n[{fanLabel}] Fan starts at GREEN 'START' marker? [Keep/Reverse] <Keep> (المروحة عند START الخضراء؟ Enter للمتابعة أو R لعكس الاتجاه): ")
+            {
+                AllowNone = true
+            };
+            dirOpts.Keywords.Add("Keep");
+            dirOpts.Keywords.Add("Reverse");
+            dirOpts.Keywords.Default = "Keep";
+
+            PromptResult dirRes = ed.GetKeywords(dirOpts);
+            if (dirRes.Status == PromptStatus.Cancel) return false;
+            if (dirRes.Status == PromptStatus.OK && string.Equals(dirRes.StringResult, "Reverse", StringComparison.OrdinalIgnoreCase))
+            {
+                pathPts.Reverse();
+                DrawCustomPolylineMarkers(db, fan, pathPts, fanLabel);
+            }
+
+            fan.CustomPathVertices = pathPts;
+            fan.StartPt = pathPts[0];
+            fan.EndPt = pathPts[pathPts.Count - 1];
+            fan.HasPath = true;
+
+            double lenM = 0.0;
+            for (int k = 1; k < pathPts.Count; k++)
+                lenM += pathPts[k - 1].DistanceTo(pathPts[k]) / 1000.0;
+
+            ed.WriteMessage($"\n[{fanLabel}] Custom Polyline path saved ({pathPts.Count} vertices, L = {lenM:0.1} m).");
+            return true;
+        }
+
+        private void DrawCustomPolylineMarkers(Database db, AutoFanUnitState fan, List<Point3d> pts, string fanLabel)
+        {
+            using (Transaction tr = db.TransactionManager.StartTransaction())
+            {
+                EraseMarkersInTx(tr, fan.TempMarkerIds);
+                BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
+
+                Point3d startPt = pts[0];
+                Point3d endPt = pts[pts.Count - 1];
+
+                var previewPl = new DbPolyline(pts.Count);
+                for (int i = 0; i < pts.Count; i++)
+                    previewPl.AddVertexAt(i, new Point2d(pts[i].X, pts[i].Y), 0.0, 55.0, 55.0);
+                previewPl.Layer = DuctGeometryBuilder.TagLayer;
+                previewPl.ColorIndex = 4;
+
+                var cStart = new Circle(startPt, Vector3d.ZAxis, 240.0) { Layer = DuctGeometryBuilder.TagLayer, ColorIndex = 3 };
+                var cEnd = new Circle(endPt, Vector3d.ZAxis, 220.0) { Layer = DuctGeometryBuilder.TagLayer, ColorIndex = 2 };
+                var tStart = new MText
+                {
+                    Layer = DuctGeometryBuilder.TagLayer, Location = startPt + new Vector3d(0, 290.0, 0),
+                    TextHeight = 125.0, Attachment = AttachmentPoint.BottomCenter, ColorIndex = 3, Contents = $"START (FAN) {fanLabel}"
+                };
+                var tEnd = new MText
+                {
+                    Layer = DuctGeometryBuilder.TagLayer, Location = endPt + new Vector3d(0, 270.0, 0),
+                    TextHeight = 120.0, Attachment = AttachmentPoint.BottomCenter, ColorIndex = 2, Contents = $"END {fanLabel}"
+                };
+
+                Entity[] ents = { previewPl, cStart, cEnd, tStart, tEnd };
+                foreach (Entity e in ents)
+                {
+                    space.AppendEntity(e);
+                    tr.AddNewlyCreatedDBObject(e, true);
+                    fan.TempMarkerIds.Add(e.ObjectId);
+                }
+                tr.Commit();
+            }
         }
 
         private bool PickStartAndEndForFan(Database db, Editor ed, AutoFanUnitState fan, AutoDuctSystemMode mode)
@@ -1724,6 +2008,7 @@ namespace HvacDuctPlugin
             if (pEnd.Status != PromptStatus.OK) return false;
             Point3d endPt = new Point3d(pEnd.Value.X, pEnd.Value.Y, 0.0);
 
+            fan.CustomPathVertices.Clear();
             fan.StartPt = startPt;
             fan.EndPt = endPt;
             fan.HasPath = true;
@@ -1804,7 +2089,7 @@ namespace HvacDuctPlugin
                 foreach (var res in fanResults)
                 {
                     if (res.Segments == null || res.Segments.Count == 0) continue;
-                    CommitSingleFanInTransaction(tr, db, space, spaceCenter, res, cfg.BopMm, cfg.PlaceFanAtStart, cfg.PlaceFsdAndVcd);
+                    CommitSingleFanInTransaction(tr, db, space, spaceCenter, res, cfg);
                 }
 
                 if (cfg.InsertSummarySchedule && fanResults.Count > 0)
@@ -1816,19 +2101,34 @@ namespace HvacDuctPlugin
             }
         }
 
+        private class CommittedDuctSegRecord
+        {
+            public AutoDuctRunSegment Segment;
+            public DuctSegmentData DuctData;
+            public bool HasTransitionAtStart;
+        }
+
         private void CommitSingleFanInTransaction(
             Transaction tr,
             Database db,
             BlockTableRecord space,
             Point3d spaceCenter,
             AutoDuctDesignResult res,
-            double bopMm,
-            bool placeFan,
-            bool placeDampers)
+            MultiFanSessionSettings cfg)
         {
+            double bopMm = cfg.BopMm;
+            bool placeFan = cfg.PlaceFanAtStart;
+            bool placeDampers = cfg.PlaceFsdAndVcd;
+            bool placeTakeoffAndVcd = cfg.PlaceGrilleTakeoffAndDamper;
+            double reducerOffsetMm = Math.Max(50.0, cfg.ReducerOffsetFromGrilleMm);
+
             DuctSegmentData prevSeg = null;
             double radiusFactor = 1.0;
+            var committedRecs = new List<CommittedDuctSegRecord>();
 
+            // -----------------------------------------------------------------
+            // المرحلة 1: رسم الصاج الرئيسي والأكواع والمساليب (مع قصّ الصاج بدقة عند كل كوع)
+            // -----------------------------------------------------------------
             for (int i = 0; i < res.Segments.Count; i++)
             {
                 var seg = res.Segments[i];
@@ -1870,7 +2170,7 @@ namespace HvacDuctPlugin
                     space.AppendEntity(tag);
                     tr.AddNewlyCreatedDBObject(tag, true);
 
-                    prevSeg = new DuctSegmentData
+                    var curData = new DuctSegmentData
                     {
                         ActualStartPt = geom.StraightStartPt,
                         EndPt = geom.StraightEndPt,
@@ -1884,6 +2184,16 @@ namespace HvacDuctPlugin
                         TagId = tag.ObjectId
                     };
 
+                    committedRecs.Add(new CommittedDuctSegRecord
+                    {
+                        Segment = seg,
+                        DuctData = curData,
+                        HasTransitionAtStart = geom.HasTransition
+                    });
+
+                    prevSeg = curData;
+
+                    // الدامبر الرئيسي عند مخرج المروحة (FSD لدخان أو VCD لهواء نقي)
                     if (i == 0 && placeDampers && geom.StraightStartPt.DistanceTo(geom.StraightEndPt) > 450.0)
                     {
                         DamperType dType = res.SystemMode == AutoDuctSystemMode.SmokeExtract ? DamperType.FSD : DamperType.VCD;
@@ -1902,54 +2212,10 @@ namespace HvacDuctPlugin
                         tr.AddNewlyCreatedDBObject(dRef, true);
                         AccessoryXDataHelper.AttachDamperMetadata(tr, db, dRef, dType, seg.WidthMm, seg.HeightMm, bopMm);
                     }
-
-                    if (seg.HasGrilleAtEnd)
-                    {
-                        Vector3d perp = DuctGeometryBuilder.Perp2D(flowDir);
-                        Point3d gAxisPt = geom.StraightEndPt - flowDir * Math.Min(350.0, geom.StraightStartPt.DistanceTo(geom.StraightEndPt) * 0.35);
-                        Vector3d toCenter = spaceCenter - gAxisPt;
-                        bool faceNeg = toCenter.DotProduct(perp) < 0.0;
-                        Vector3d outward = faceNeg ? -perp : perp;
-                        double baseAng = Math.Atan2(flowDir.Y, flowDir.X);
-                        double gRot = faceNeg ? (baseAng + Math.PI) : baseAng;
-                        Point3d wallPt = gAxisPt + outward * (seg.WidthMm / 2.0);
-
-                        string gBlkName = $"HVAC_SG_{res.GrilleType}_{res.GrilleWidthMm:0}";
-                        ObjectId gDefId = DuctTerminalsCommands.GetOrCreateBlock(
-                            tr, db, gBlkName,
-                            () => TerminalsAndEquipBuilder.BuildSideGrilleLocal(res.GrilleType, res.GrilleWidthMm, isPreview: false));
-
-                        var gRef = new BlockReference(wallPt, gDefId)
-                        {
-                            Rotation = gRot,
-                            Layer = res.SystemMode == AutoDuctSystemMode.SmokeExtract
-                                ? TerminalsAndEquipBuilder.SmokeEquipLayer
-                                : TerminalsAndEquipBuilder.GrilleLayer
-                        };
-                        space.AppendEntity(gRef);
-                        tr.AddNewlyCreatedDBObject(gRef, true);
-
-                        TerminalEquipXDataHelper.AttachTerminalData(
-                            tr, db, gRef, "SIDE_GRILLE", res.GrilleType.ToString(),
-                            res.GrilleWidthMm, res.GrilleHeightMm, seg.GrilleCfm, bopMm);
-
-                        double tagAng = baseAng;
-                        if (tagAng > Math.PI / 2.0 || tagAng <= -Math.PI / 2.0) tagAng += Math.PI;
-                        var gTag = new MText
-                        {
-                            Layer = DuctGeometryBuilder.TagLayer,
-                            Location = wallPt + outward * 380.0,
-                            Rotation = tagAng,
-                            TextHeight = 92.0,
-                            Attachment = AttachmentPoint.MiddleCenter,
-                            Contents = $"{res.GrilleType} {res.GrilleWidthMm:0}x{res.GrilleHeightMm:0}\\P{seg.GrilleCfm:0} CFM | V={res.GrilleFaceVelMs:0.0} m/s"
-                        };
-                        space.AppendEntity(gTag);
-                        tr.AddNewlyCreatedDBObject(gTag, true);
-                    }
                 }
             }
 
+            // غطاء نهاية الصاج (End Cap)
             if (prevSeg != null)
             {
                 Vector3d endPerp = DuctGeometryBuilder.Perp2D(prevSeg.Direction) * (prevSeg.Width / 2.0);
@@ -1961,6 +2227,164 @@ namespace HvacDuctPlugin
                 tr.AddNewlyCreatedDBObject(endCap, true);
             }
 
+            // -----------------------------------------------------------------
+            // المرحلة 2: رسم تفريعات الجريلات بدقة بعد قصّ الأكواع والمساليب:
+            //   • مسافة 25 سم (250مم) بالضبط من الجريلة حتى بداية مسلوب الصاج الرئيسي (أو الكوع/الغطاء)
+            //   • لكل جريلة: مسلوب Take-Off (45° Shoe) ← دامبر VCD ← الجريلة
+            // -----------------------------------------------------------------
+            int grilleSerial = 0;
+            for (int rIdx = 0; rIdx < committedRecs.Count; rIdx++)
+            {
+                var rec = committedRecs[rIdx];
+                var seg = rec.Segment;
+                if (!seg.HasGrilleAtEnd) continue;
+
+                Point3d sPt = rec.DuctData.ActualStartPt;
+                Point3d ePt = rec.DuctData.EndPt;
+                Vector3d flowDir = rec.DuctData.Direction;
+                double availLen = sPt.DistanceTo(ePt);
+                if (availLen < 120.0) continue;
+
+                double neckW = Math.Max(150.0, res.GrilleWidthMm);
+                double shoeFlare = placeTakeoffAndVcd ? Math.Min(150.0, Math.Max(100.0, neckW * 0.25)) : 0.0;
+
+                // وضع الحافة الخلفية لرقبة الجريلة على بُعد 250 مم (25 سم) بالضبط قبل نهاية القطعة (= بداية مسلوب الصاج الرئيسي)
+                double desiredCenterFromEnd = reducerOffsetMm + (neckW * 0.5);
+                double minCenterFromStart = (neckW * 0.5) + shoeFlare + 30.0;
+                double centerFromEnd;
+
+                if (availLen >= desiredCenterFromEnd + minCenterFromStart)
+                {
+                    centerFromEnd = desiredCenterFromEnd;
+                }
+                else if (availLen >= neckW + shoeFlare + 60.0)
+                {
+                    centerFromEnd = Math.Max((neckW * 0.5) + 30.0, availLen - minCenterFromStart);
+                }
+                else
+                {
+                    centerFromEnd = availLen * 0.5;
+                    shoeFlare = Math.Min(shoeFlare, Math.Max(40.0, (availLen - neckW) * 0.45));
+                }
+
+                Point3d gAxisPt = ePt - flowDir * centerFromEnd;
+
+                Vector3d perp = DuctGeometryBuilder.Perp2D(flowDir);
+                bool faceNeg;
+                switch (cfg.GrilleSideMode)
+                {
+                    case GrilleBranchSideMode.LeftOfPath:
+                        faceNeg = false;
+                        break;
+                    case GrilleBranchSideMode.RightOfPath:
+                        faceNeg = true;
+                        break;
+                    case GrilleBranchSideMode.Alternating:
+                        faceNeg = (grilleSerial % 2 == 1);
+                        break;
+                    default:
+                        faceNeg = (spaceCenter - gAxisPt).DotProduct(perp) < 0.0;
+                        break;
+                }
+                grilleSerial++;
+
+                Vector3d outward = faceNeg ? -perp : perp;
+                double baseAng = Math.Atan2(flowDir.Y, flowDir.X);
+                double gRot = faceNeg ? (baseAng + Math.PI) : baseAng;
+                Point3d wallPt = gAxisPt + outward * (seg.WidthMm * 0.5);
+
+                Point3d grilleMountPt = wallPt;
+
+                if (placeTakeoffAndVcd)
+                {
+                    // ① مسلوب Take-Off بزاوية 45° (SMACNA 45° Tapered Shoe Take-Off) على جدار الصاج الرئيسي
+                    double takeoffLen = Math.Max(140.0, shoeFlare);
+                    Point3d takeoffOutPt = wallPt + outward * takeoffLen;
+
+                    Point3d upBase = wallPt - flowDir * (neckW * 0.5 + shoeFlare);
+                    Point3d dnBase = wallPt + flowDir * (neckW * 0.5);
+                    Point3d upOut = takeoffOutPt - flowDir * (neckW * 0.5);
+                    Point3d dnOut = takeoffOutPt + flowDir * (neckW * 0.5);
+
+                    var lnShoeSlant = new Line(upBase, upOut) { Layer = DuctGeometryBuilder.WallLayer };
+                    var lnShoeStraight = new Line(dnBase, dnOut) { Layer = DuctGeometryBuilder.WallLayer };
+                    var lnShoeFlange = new Line(upOut, dnOut) { Layer = DuctGeometryBuilder.WallLayer };
+                    var lnShoeBase = new Line(upBase, dnBase) { Layer = DuctGeometryBuilder.WallLayer };
+
+                    // ② رقبة الدامبر المستقيمة بعد الـ Take-Off + بلوك VCD Damper
+                    double vcdCasingHalf = Math.Max(32.0, Math.Min(neckW * 0.14, 65.0));
+                    double damperNeckLen = Math.Max(180.0, (vcdCasingHalf * 2.0) + 90.0);
+                    grilleMountPt = takeoffOutPt + outward * damperNeckLen;
+
+                    Point3d upGrille = grilleMountPt - flowDir * (neckW * 0.5);
+                    Point3d dnGrille = grilleMountPt + flowDir * (neckW * 0.5);
+
+                    var lnNeckUp = new Line(upOut, upGrille) { Layer = DuctGeometryBuilder.WallLayer };
+                    var lnNeckDn = new Line(dnOut, dnGrille) { Layer = DuctGeometryBuilder.WallLayer };
+                    var lnBranchCl = new Line(gAxisPt, grilleMountPt) { Layer = DuctGeometryBuilder.CenterLayer };
+
+                    Entity[] branchEnts = { lnShoeSlant, lnShoeStraight, lnShoeFlange, lnShoeBase, lnNeckUp, lnNeckDn, lnBranchCl };
+                    foreach (Entity be in branchEnts)
+                    {
+                        space.AppendEntity(be);
+                        tr.AddNewlyCreatedDBObject(be, true);
+                    }
+
+                    // إدراج دامبر VCD مضبوط المقاس (neckW) في منتصف الرقبة بعد الـ Take-Off مباشرة
+                    Point3d damperPt = takeoffOutPt + outward * (damperNeckLen * 0.5);
+                    double damperRot = Math.Atan2(outward.Y, outward.X);
+                    string vcdBlkName = $"HVAC_VCD_PRO_{neckW:0}";
+                    ObjectId vcdDefId = DuctTerminalsCommands.GetOrCreateBlock(
+                        tr, db, vcdBlkName,
+                        () => DamperGeometryBuilder.BuildLocalGeometry(DamperType.VCD, neckW, isPreview: false));
+
+                    var vcdRef = new BlockReference(damperPt, vcdDefId)
+                    {
+                        Rotation = damperRot,
+                        Layer = DamperGeometryBuilder.VcdLayer
+                    };
+                    space.AppendEntity(vcdRef);
+                    tr.AddNewlyCreatedDBObject(vcdRef, true);
+                    AccessoryXDataHelper.AttachDamperMetadata(tr, db, vcdRef, DamperType.VCD, neckW, res.GrilleHeightMm, bopMm);
+                }
+
+                // ③ الجريلة (SMG أو SAG) بعد الدامبر مباشرة
+                string gBlkName = $"HVAC_SG_{res.GrilleType}_{res.GrilleWidthMm:0}";
+                ObjectId gDefId = DuctTerminalsCommands.GetOrCreateBlock(
+                    tr, db, gBlkName,
+                    () => TerminalsAndEquipBuilder.BuildSideGrilleLocal(res.GrilleType, res.GrilleWidthMm, isPreview: false));
+
+                var gRef = new BlockReference(grilleMountPt, gDefId)
+                {
+                    Rotation = gRot,
+                    Layer = res.SystemMode == AutoDuctSystemMode.SmokeExtract
+                        ? TerminalsAndEquipBuilder.SmokeEquipLayer
+                        : TerminalsAndEquipBuilder.GrilleLayer
+                };
+                space.AppendEntity(gRef);
+                tr.AddNewlyCreatedDBObject(gRef, true);
+
+                TerminalEquipXDataHelper.AttachTerminalData(
+                    tr, db, gRef, "SIDE_GRILLE", res.GrilleType.ToString(),
+                    res.GrilleWidthMm, res.GrilleHeightMm, seg.GrilleCfm, bopMm);
+
+                double tagAng = baseAng;
+                if (tagAng > Math.PI / 2.0 || tagAng <= -Math.PI / 2.0) tagAng += Math.PI;
+                string vcdSuffix = placeTakeoffAndVcd ? " + VCD" : "";
+                var gTag = new MText
+                {
+                    Layer = DuctGeometryBuilder.TagLayer,
+                    Location = grilleMountPt + outward * 380.0,
+                    Rotation = tagAng,
+                    TextHeight = 92.0,
+                    Attachment = AttachmentPoint.MiddleCenter,
+                    Contents = $"{res.GrilleType} {res.GrilleWidthMm:0}x{res.GrilleHeightMm:0}{vcdSuffix}\\P{seg.GrilleCfm:0} CFM | V={res.GrilleFaceVelMs:0.0} m/s"
+                };
+                space.AppendEntity(gTag);
+                tr.AddNewlyCreatedDBObject(gTag, true);
+            }
+
+            // وضع بلوك المروحة / وحدة المناولة عند بداية المسار
             if (placeFan && res.Segments.Count > 0)
             {
                 var firstSeg = res.Segments[0];
@@ -2017,6 +2441,7 @@ namespace HvacDuctPlugin
             if (!prev.LeftLineId.IsNull && tr.GetObject(prev.LeftLineId, OpenMode.ForWrite) is Line l) l.EndPoint = newEndT1 + perp;
             if (!prev.RightLineId.IsNull && tr.GetObject(prev.RightLineId, OpenMode.ForWrite) is Line r) r.EndPoint = newEndT1 - perp;
             if (!prev.CenterLineId.IsNull && tr.GetObject(prev.CenterLineId, OpenMode.ForWrite) is Line c) c.EndPoint = newEndT1;
+            prev.EndPt = newEndT1;
         }
 
         /// <summary>
