@@ -70,8 +70,37 @@ namespace HvacDuctPlugin
         public Point3d StartPt { get; set; }
         public Point3d EndPt { get; set; }
         public List<Point3d> CustomPathVertices { get; set; } = new List<Point3d>();
-        public bool HasCustomPolyline => CustomPathVertices != null && CustomPathVertices.Count >= 2;
+        public List<List<Point3d>> CustomRawPolylines { get; set; } = new List<List<Point3d>>();
+        public Point3d CustomRootHintPt { get; set; }
+        public bool HasCustomRootHint { get; set; }
+        public bool HasCustomPolyline =>
+            (CustomRawPolylines != null && CustomRawPolylines.Count > 0) ||
+            (CustomPathVertices != null && CustomPathVertices.Count >= 2);
         public List<ObjectId> TempMarkerIds { get; } = new List<ObjectId>();
+    }
+
+    /// <summary>
+    /// فرع شجري واحد داخل مسار مروحة متفرع (يدعم مسار رايح جاي أو 1 بداية و 2+ نهايات بدون أي تراكب صاج!)
+    /// </summary>
+    public class AutoDuctTreeBranchPlan
+    {
+        public int BranchId { get; set; }
+        public int ParentBranchId { get; set; } = -1;
+        public List<int> ChildBranchIds { get; set; } = new List<int>();
+        public List<Point3d> Vertices { get; set; } = new List<Point3d>();
+        public double LengthMm { get; set; }
+        public int AssignedGrilleCount { get; set; }
+        public double DownstreamChildCfm { get; set; }
+        public double InitialCfm { get; set; }
+        public double StartWidthMm { get; set; }
+        public double StartHeightMm { get; set; }
+        public double EndWidthMm { get; set; }
+        public double EndHeightMm { get; set; }
+        public bool IsStraightContinuation { get; set; }
+        public List<AutoDuctRunSegment> Segments { get; set; } = new List<AutoDuctRunSegment>();
+        public double StraightLossPa { get; set; }
+        public int ElbowCount { get; set; }
+        public int TransitionCount { get; set; }
     }
 
     public class AutoDuctRunSegment
@@ -115,6 +144,8 @@ namespace HvacDuctPlugin
 
         public List<Point3d> PolylineVertices { get; set; } = new List<Point3d>();
         public List<AutoDuctRunSegment> Segments { get; set; } = new List<AutoDuctRunSegment>();
+        public List<AutoDuctTreeBranchPlan> TreeBranches { get; set; } = new List<AutoDuctTreeBranchPlan>();
+        public int BranchEndCount => TreeBranches != null && TreeBranches.Count > 0 ? Math.Max(1, TreeBranches.Count(tb0 => tb0.ChildBranchIds.Count == 0)) : 1;
         public double TotalDuctLengthM { get; set; }
         public int ElbowCount { get; set; }
         public int TransitionCount { get; set; }
@@ -523,6 +554,442 @@ namespace HvacDuctPlugin
         /// <summary>
         /// حساب التصميم الهيدروليكي والـ ESP لمروحة واحدة بناءً على مساحتها المخصصة ونقطتي البداية والنهاية
         /// </summary>
+        private static void ProjectPtToSeg2d(
+            Point3d pt, Point3d a, Point3d b, out double tClamped, out Point3d proj, out double dist)
+        {
+            double dx = b.X - a.X, dy = b.Y - a.Y;
+            double lsq = dx * dx + dy * dy;
+            if (lsq < 1e-6)
+            {
+                tClamped = 0.0;
+                proj = a;
+                dist = pt.DistanceTo(a);
+                return;
+            }
+            double t = ((pt.X - a.X) * dx + (pt.Y - a.Y) * dy) / lsq;
+            tClamped = Math.Max(0.0, Math.Min(1.0, t));
+            proj = new Point3d(a.X + tClamped * dx, a.Y + tClamped * dy, 0.0);
+            dist = pt.DistanceTo(proj);
+        }
+
+        private static bool TrySegProperIntersect2d(Point3d a, Point3d b, Point3d c, Point3d d, out Point3d hit)
+        {
+            hit = Point3d.Origin;
+            double d1x = b.X - a.X, d1y = b.Y - a.Y;
+            double d2x = d.X - c.X, d2y = d.Y - c.Y;
+            double denom = d1x * d2y - d1y * d2x;
+            if (Math.Abs(denom) < 1e-5) return false;
+            double rx = c.X - a.X, ry = c.Y - a.Y;
+            double t = (rx * d2y - ry * d2x) / denom;
+            double u = (rx * d1y - ry * d1x) / denom;
+            if (t > 0.004 && t < 0.996 && u > 0.004 && u < 0.996)
+            {
+                hit = new Point3d(a.X + t * d1x, a.Y + t * d1y, 0.0);
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// يحوّل أي Polyline "رايح جاي" أو عدة Polylines متقاطعة (1 بداية + 2 أو أكثر نهايات) إلى شجرة صاج نظيفة خالية 100% من أي تراكب أو تكرار!
+        /// </summary>
+        public static List<AutoDuctTreeBranchPlan> BuildBranchingDuctTree(
+            List<List<Point3d>> rawPolylines,
+            Point3d? rootHint,
+            out Point3d resolvedRootPt,
+            out List<Point3d> leafEndPts,
+            double snapTolMm = 180.0)
+        {
+            resolvedRootPt = Point3d.Origin;
+            var localLeafEnds = new List<Point3d>();
+            leafEndPts = localLeafEnds;
+            var branches = new List<AutoDuctTreeBranchPlan>();
+            if (rawPolylines == null || rawPolylines.Count == 0) return branches;
+
+            // 1) جمع كل الأضلاع الأولية
+            var rawSegs = new List<(Point3d A, Point3d B)>();
+            foreach (var pl in rawPolylines)
+            {
+                if (pl == null || pl.Count < 2) continue;
+                for (int i = 0; i < pl.Count - 1; i++)
+                {
+                    Point3d pa = new Point3d(pl[i].X, pl[i].Y, 0.0);
+                    Point3d pb = new Point3d(pl[i + 1].X, pl[i + 1].Y, 0.0);
+                    if (pa.DistanceTo(pb) >= 40.0)
+                        rawSegs.Add((pa, pb));
+                }
+            }
+            if (rawSegs.Count == 0) return branches;
+
+            var allEndpoints = new List<Point3d>(rawSegs.Count * 2);
+            foreach (var seg0 in rawSegs)
+            {
+                allEndpoints.Add(seg0.A);
+                allEndpoints.Add(seg0.B);
+            }
+
+            // 2) تقسيم كل ضلع عند أي نقطة T-Junction أو تقاطع Cross أو نقطة ارتداد رايح-جاي
+            var elemSegs = new List<(Point3d A, Point3d B)>();
+            for (int i = 0; i < rawSegs.Count; i++)
+            {
+                Point3d a = rawSegs[i].A, b = rawSegs[i].B;
+                double len = a.DistanceTo(b);
+                var splits = new List<double> { 0.0, 1.0 };
+
+                foreach (var ep in allEndpoints)
+                {
+                    ProjectPtToSeg2d(ep, a, b, out double tc, out _, out double d);
+                    if (d <= snapTolMm && tc * len > snapTolMm * 0.55 && (1.0 - tc) * len > snapTolMm * 0.55)
+                        splits.Add(tc);
+                }
+
+                for (int j = 0; j < rawSegs.Count; j++)
+                {
+                    if (i == j) continue;
+                    if (TrySegProperIntersect2d(a, b, rawSegs[j].A, rawSegs[j].B, out Point3d hit))
+                    {
+                        ProjectPtToSeg2d(hit, a, b, out double tc, out _, out _);
+                        if (tc * len > 40.0 && (1.0 - tc) * len > 40.0)
+                            splits.Add(tc);
+                    }
+                }
+
+                splits.Sort();
+                var uniqT = new List<double> { splits[0] };
+                for (int k = 1; k < splits.Count; k++)
+                {
+                    if ((splits[k] - uniqT[uniqT.Count - 1]) * len > 40.0)
+                        uniqT.Add(splits[k]);
+                }
+                if (uniqT[uniqT.Count - 1] < 1.0) uniqT[uniqT.Count - 1] = 1.0;
+
+                for (int k = 0; k < uniqT.Count - 1; k++)
+                {
+                    double t0 = uniqT[k], t1 = uniqT[k + 1];
+                    Point3d p0 = new Point3d(a.X + t0 * (b.X - a.X), a.Y + t0 * (b.Y - a.Y), 0.0);
+                    Point3d p1 = new Point3d(a.X + t1 * (b.X - a.X), a.Y + t1 * (b.Y - a.Y), 0.0);
+                    if (p0.DistanceTo(p1) >= 40.0)
+                        elemSegs.Add((p0, p1));
+                }
+            }
+            if (elemSegs.Count == 0) return branches;
+
+            // 3) لحام العقد المتقاربة وحذف الأضلاع المكررة (يلغي تماماً أي خط رايح جاي فوق نفسه!)
+            var nodes = new List<Point3d>();
+            int GetOrAddNode(Point3d ptIn)
+            {
+                int bestIdx = -1;
+                double bestD = snapTolMm;
+                for (int ni = 0; ni < nodes.Count; ni++)
+                {
+                    double d = ptIn.DistanceTo(nodes[ni]);
+                    if (d <= bestD) { bestD = d; bestIdx = ni; }
+                }
+                if (bestIdx >= 0) return bestIdx;
+                nodes.Add(ptIn);
+                return nodes.Count - 1;
+            }
+
+            var adj = new Dictionary<int, List<int>>();
+            var edgeKeys = new HashSet<long>();
+            foreach (var es in elemSegs)
+            {
+                int u = GetOrAddNode(es.A);
+                int v = GetOrAddNode(es.B);
+                if (u == v) continue;
+                int lo = Math.Min(u, v), hi = Math.Max(u, v);
+                long key = ((long)lo << 20) | (long)hi;
+                if (!edgeKeys.Add(key)) continue;
+
+                if (!adj.ContainsKey(u)) adj[u] = new List<int>();
+                if (!adj.ContainsKey(v)) adj[v] = new List<int>();
+                adj[u].Add(v);
+                adj[v].Add(u);
+            }
+            if (adj.Count == 0) return branches;
+
+            // 4) تحديد عقدة بداية المروحة (Root)
+            Point3d hint = rootHint.HasValue ? rootHint.Value : rawSegs[0].A;
+            var leaves = adj.Where(kv => kv.Value.Count == 1).Select(kv => kv.Key).ToList();
+
+            int rootNode = adj.Keys.OrderBy(nid => nodes[nid].DistanceTo(hint)).First();
+            if (leaves.Count > 0)
+            {
+                int nearLeaf = leaves.OrderBy(nid => nodes[nid].DistanceTo(hint)).First();
+                if (nodes[nearLeaf].DistanceTo(hint) <= nodes[rootNode].DistanceTo(hint) + 600.0)
+                    rootNode = nearLeaf;
+            }
+            resolvedRootPt = nodes[rootNode];
+
+            // 5) بناء شجرة موجّهة (BFS) من بداية المروحة نحو كل النهايات
+            var visited = new HashSet<int> { rootNode };
+            var childMap = new Dictionary<int, List<int>>();
+            foreach (int nid in adj.Keys) childMap[nid] = new List<int>();
+
+            var queue = new Queue<int>();
+            queue.Enqueue(rootNode);
+            while (queue.Count > 0)
+            {
+                int u = queue.Dequeue();
+                foreach (int v in adj[u])
+                {
+                    if (visited.Add(v))
+                    {
+                        childMap[u].Add(v);
+                        queue.Enqueue(v);
+                    }
+                }
+            }
+
+            // 6) تجميع كل سلسلة بدون تفرّع (Degree == 2) في AutoDuctTreeBranchPlan واحد
+            int TraceBranch(int startU, int firstV, int parentBrId, Vector3d parentEndDir, bool hasParentDir)
+            {
+                var pts = new List<Point3d> { nodes[startU] };
+                int cur = firstV;
+                while (true)
+                {
+                    pts.Add(nodes[cur]);
+                    var chList = childMap[cur];
+                    if (chList.Count == 1)
+                        cur = chList[0];
+                    else
+                        break;
+                }
+
+                var cleanPts = CleanCustomPolylineVertices(pts);
+                double brLen = ComputePathLen(cleanPts);
+
+                bool isStraight = false;
+                if (hasParentDir && cleanPts.Count >= 2)
+                {
+                    Vector3d brStartDir = (cleanPts[1] - cleanPts[0]).GetNormal();
+                    if (brStartDir.DotProduct(parentEndDir) > 0.85)
+                        isStraight = true;
+                }
+
+                int brId = branches.Count;
+                var br = new AutoDuctTreeBranchPlan
+                {
+                    BranchId = brId,
+                    ParentBranchId = parentBrId,
+                    Vertices = cleanPts,
+                    LengthMm = brLen,
+                    IsStraightContinuation = isStraight
+                };
+                branches.Add(br);
+
+                Vector3d endDir = cleanPts.Count >= 2
+                    ? (cleanPts[cleanPts.Count - 1] - cleanPts[cleanPts.Count - 2]).GetNormal()
+                    : Vector3d.XAxis;
+
+                if (childMap[cur].Count == 0)
+                {
+                    localLeafEnds.Add(nodes[cur]);
+                }
+                else
+                {
+                    foreach (int nxt in childMap[cur])
+                    {
+                        int cid = TraceBranch(cur, nxt, brId, endDir, hasParentDir: true);
+                        br.ChildBranchIds.Add(cid);
+                    }
+                }
+
+                return brId;
+            }
+
+            foreach (int firstV in childMap[rootNode])
+            {
+                TraceBranch(rootNode, firstV, -1, Vector3d.XAxis, hasParentDir: false);
+            }
+
+            return branches;
+        }
+
+        private static List<AutoDuctRunSegment> BuildSegmentsAlongBranchPath(
+            List<Point3d> rawPath,
+            double startCfm,
+            double endFloorCfm,
+            int branchGrilleCount,
+            double cfmPerGrille,
+            bool endsAtJunction,
+            double maxVelMs,
+            double maxDuctWidthMm,
+            double maxDuctHeightMm,
+            double safeAspect,
+            double reducerOffsetFromGrilleMm,
+            out int elbows,
+            out int transitions,
+            out double straightLossPa,
+            out double avgVel)
+        {
+            elbows = 0;
+            transitions = 0;
+            straightLossPa = 0.0;
+            avgVel = maxVelMs * 0.8;
+
+            var segments = new List<AutoDuctRunSegment>();
+            if (rawPath == null || rawPath.Count < 2) return segments;
+
+            double totalLenMm = ComputePathLen(rawPath);
+            if (totalLenMm < 50.0) return segments;
+
+            var cumVerts = new List<double> { 0.0 };
+            var cornerDists = new List<double>();
+            for (int i = 1; i < rawPath.Count; i++)
+            {
+                cumVerts.Add(cumVerts[i - 1] + rawPath[i - 1].DistanceTo(rawPath[i]));
+                if (i < rawPath.Count - 1)
+                    cornerDists.Add(cumVerts[i]);
+            }
+
+            double safeRedOff = Math.Max(100.0, reducerOffsetFromGrilleMm);
+            var grilleDistances = new List<double>();
+
+            if (branchGrilleCount > 0)
+            {
+                // إذا كان الفرع ينتهي عند نقطة تفرّع T-Junction نترك مسافة أمان قبل التفرّع حتى لا تتصادم الجريلة مع مسلوب الـ Take-Off
+                double junctionGuard = endsAtJunction ? Math.Min(totalLenMm * 0.30, 1250.0) : 0.0;
+                double usableEnd = Math.Max(totalLenMm * 0.50, totalLenMm - junctionGuard);
+
+                if (branchGrilleCount == 1)
+                {
+                    grilleDistances.Add(endsAtJunction ? (usableEnd * 0.65) : totalLenMm);
+                }
+                else
+                {
+                    double firstD = Math.Min(usableEnd * 0.25, Math.Max(1100.0, usableEnd * 0.14));
+                    double lastD = usableEnd;
+                    if (lastD <= firstD + 300.0) firstD = usableEnd * 0.15;
+                    double stepD = (lastD - firstD) / (branchGrilleCount - 1);
+
+                    for (int g = 0; g < branchGrilleCount; g++)
+                    {
+                        double gd = (!endsAtJunction && g == branchGrilleCount - 1) ? totalLenMm : (firstD + g * stepD);
+                        if (g < branchGrilleCount - 1 || endsAtJunction)
+                        {
+                            foreach (double cd in cornerDists)
+                            {
+                                double diff = gd - cd;
+                                if (Math.Abs(diff) < 350.0)
+                                    gd = diff < 0.0 ? Math.Max(firstD * 0.5, cd - 380.0) : Math.Min(usableEnd - 250.0, cd + 380.0);
+                            }
+                        }
+                        grilleDistances.Add(gd);
+                    }
+                }
+            }
+
+            var milestones = new List<(double Dist, Point3d Pt, bool IsGrille, bool IsCorner)>();
+            milestones.Add((0.0, rawPath[0], false, false));
+
+            for (int i = 1; i < rawPath.Count - 1; i++)
+                milestones.Add((cumVerts[i], rawPath[i], false, true));
+
+            foreach (double gd in grilleDistances)
+            {
+                Point3d gp = SamplePointAlongPath(rawPath, cumVerts, gd);
+                milestones.Add((gd, gp, true, false));
+            }
+            milestones.Add((totalLenMm, rawPath[rawPath.Count - 1], false, false));
+
+            milestones = milestones.OrderBy(ms0 => ms0.Dist).ToList();
+            var merged = new List<(double Dist, Point3d Pt, bool IsGrille, bool IsCorner)>();
+            foreach (var ms in milestones)
+            {
+                if (merged.Count == 0)
+                {
+                    merged.Add(ms);
+                    continue;
+                }
+                var last = merged[merged.Count - 1];
+                double minMergeDist = Math.Min(260.0, totalLenMm / Math.Max(4.0, Math.Max(1, branchGrilleCount) * 4.0));
+                bool bothGrilles = last.IsGrille && ms.IsGrille;
+                if (!bothGrilles && ms.Dist - last.Dist < minMergeDist && merged.Count > 1)
+                {
+                    merged[merged.Count - 1] = (
+                        last.IsCorner ? last.Dist : ms.Dist,
+                        last.IsCorner ? last.Pt : ms.Pt,
+                        last.IsGrille || ms.IsGrille,
+                        last.IsCorner || ms.IsCorner);
+                }
+                else
+                {
+                    merged.Add(ms);
+                }
+            }
+
+            double remainingCfm = Math.Max(endFloorCfm, startCfm);
+            double prevW = 0.0, prevH = 0.0;
+            double sumVel = 0.0;
+
+            for (int i = 0; i < merged.Count - 1; i++)
+            {
+                Point3d pA = merged[i].Pt;
+                Point3d pB = merged[i + 1].Pt;
+                double segLenMm = pA.DistanceTo(pB);
+                if (segLenMm < 40.0) continue;
+
+                double segCfm = Math.Max(Math.Max(cfmPerGrille, endFloorCfm), remainingCfm);
+                SizeRectangularDuct(
+                    segCfm, maxVelMs, maxDuctWidthMm, maxDuctHeightMm, safeAspect,
+                    out double wMm, out double hMm, out double velMs, out double dpPerM);
+
+                if (prevW > 0.0)
+                {
+                    double diffW = Math.Abs(prevW - wMm);
+                    double diffH = Math.Abs(prevH - hMm);
+                    double neededTrans = Math.Max(300.0, Math.Max(diffW, diffH) * 1.5);
+                    if ((diffW < 50.0 && diffH < 50.0) || segLenMm < neededTrans + Math.Min(250.0, safeRedOff))
+                    {
+                        wMm = prevW;
+                        hMm = prevH;
+                        double qM3s = segCfm * 0.000471947;
+                        velMs = qM3s / ((wMm / 1000.0) * (hMm / 1000.0));
+                    }
+                    else
+                    {
+                        transitions++;
+                    }
+                }
+
+                if (merged[i].IsCorner)
+                    elbows++;
+
+                double segLenM = segLenMm / 1000.0;
+                double segLoss = segLenM * dpPerM;
+                straightLossPa += segLoss;
+                sumVel += velMs;
+
+                bool hasGrille = merged[i + 1].IsGrille;
+                segments.Add(new AutoDuctRunSegment
+                {
+                    StartPt = pA,
+                    EndPt = pB,
+                    LengthM = segLenM,
+                    AirflowCfm = segCfm,
+                    WidthMm = wMm,
+                    HeightMm = hMm,
+                    VelocityMs = velMs,
+                    FrictionPaPerM = dpPerM,
+                    StraightLossPa = segLoss,
+                    HasGrilleAtEnd = hasGrille,
+                    GrilleCfm = hasGrille ? cfmPerGrille : 0.0
+                });
+
+                if (hasGrille)
+                    remainingCfm = Math.Max(Math.Max(cfmPerGrille, endFloorCfm), remainingCfm - cfmPerGrille);
+
+                prevW = wMm;
+                prevH = hMm;
+            }
+
+            if (segments.Count > 0)
+                avgVel = sumVel / segments.Count;
+
+            return segments;
+        }
+
         public static AutoDuctDesignResult ComputeSingleFanDesign(
             List<Point2d> spacePoly,
             AutoFanUnitState fanState,
@@ -583,8 +1050,27 @@ namespace HvacDuctPlugin
             bool isEstimated = !fanState.HasPath && !fanState.HasCustomPolyline;
             if (fanState.HasCustomPolyline)
             {
-                // مسار Polyline مخصص مختار من المستخدم — نلتزم به 100% كما رسمه بدون أي تعديل أو مسار محيطي!
-                rawPath = CleanCustomPolylineVertices(new List<Point3d>(fanState.CustomPathVertices));
+                // فحص ما إذا كان المسار المختار متفرعاً (رايح جاي أو 1 بداية و 2+ نهايات) عبر محرك الشجرة الموحد
+                var rawPolyList = (fanState.CustomRawPolylines != null && fanState.CustomRawPolylines.Count > 0)
+                    ? fanState.CustomRawPolylines
+                    : new List<List<Point3d>> { fanState.CustomPathVertices };
+
+                Point3d? hintPt = fanState.HasCustomRootHint ? (Point3d?)fanState.CustomRootHintPt : (fanState.CustomPathVertices.Count > 0 ? (Point3d?)fanState.CustomPathVertices[0] : null);
+                var treeBranches = BuildBranchingDuctTree(rawPolyList, hintPt, out _, out _);
+
+                if (treeBranches.Count > 1)
+                {
+                    return ComputeBranchingTreeFanDesign(
+                        spacePoly, fanState, totalSpaceAreaM2, mode, ceilingHeightM, ach,
+                        runCfm, grilleCount, actualCfmPerGrille, treeBranches,
+                        maxVelMs, maxDuctWidthMm, maxDuctHeightMm, maxAspectRatio,
+                        safetyPercent, manualGrilleWMm, manualGrilleHMm, reducerOffsetFromGrilleMm);
+                }
+
+                // مسار Polyline فردي (بدون تفرعات أو بعد تنظيف أي ارتداد مكرر)
+                rawPath = treeBranches.Count == 1
+                    ? treeBranches[0].Vertices
+                    : CleanCustomPolylineVertices(new List<Point3d>(fanState.CustomPathVertices));
                 if (ComputePathLen(rawPath) < 400.0)
                     rawPath = new List<Point3d> { fanState.StartPt, fanState.StartPt + new Vector3d(4000.0, 0, 0) };
             }
@@ -815,6 +1301,230 @@ namespace HvacDuctPlugin
             {
                 res.Warnings.Add($"High Vel ({mainV:0.0} m/s > {maxVelMs:0.0} m/s) — increase Fan Count or Max Duct Size.");
             }
+
+            return res;
+        }
+
+        /// <summary>
+        /// محرك التصميم الهيدروليكي الشجري لمسار مروحة متعدد الفروع (رايح جاي أو 1 بداية + 2 أو أكثر نهايات):
+        /// يوزّع الجريلات على الفروع بنسبة أطوالها، يجمع الـ CFM من الأسفل للأعلى، ويحسب الـ ESP على المسار الحرج (Index Run)!
+        /// </summary>
+        private static AutoDuctDesignResult ComputeBranchingTreeFanDesign(
+            List<Point2d> spacePoly,
+            AutoFanUnitState fanState,
+            double totalSpaceAreaM2,
+            AutoDuctSystemMode mode,
+            double ceilingHeightM,
+            double ach,
+            double runCfm,
+            int totalGrilleCount,
+            double cfmPerGrille,
+            List<AutoDuctTreeBranchPlan> branches,
+            double maxVelMs,
+            double maxDuctWidthMm,
+            double maxDuctHeightMm,
+            double maxAspectRatio,
+            double safetyPercent,
+            double manualGrilleWMm,
+            double manualGrilleHMm,
+            double reducerOffsetFromGrilleMm)
+        {
+            SprinklerPolygonCalculator.GetBounds(spacePoly, out double minX, out double minY, out double maxX, out double maxY);
+            double boxWM = (maxX - minX) / 1000.0;
+            double boxHM = (maxY - minY) / 1000.0;
+            double safeAspect = Math.Max(1.5, Math.Min(5.0, maxAspectRatio));
+
+            // 1) توزيع إجمالي عدد الجريلات على الفروع بنسبة أطوالها (مع ضمان جريلة واحدة على الأقل لكل فرع نهائي)
+            var eligible = new List<AutoDuctTreeBranchPlan>();
+            foreach (var br in branches)
+            {
+                bool isLeaf = br.ChildBranchIds.Count == 0;
+                // الفرع الداخلي الرئيسي (الجذع) يأخذ جريلات فقط إذا كان طوله كافياً (>= 2.2م)، وإلا تُوزع الجريلات على الأذرع
+                if (isLeaf || br.LengthMm >= 2200.0)
+                    eligible.Add(br);
+            }
+            if (eligible.Count == 0) eligible.AddRange(branches);
+
+            int remGrilles = totalGrilleCount;
+            var leafBranches = eligible.Where(eb0 => eb0.ChildBranchIds.Count == 0).ToList();
+            if (remGrilles >= leafBranches.Count)
+            {
+                foreach (var lb in leafBranches)
+                {
+                    lb.AssignedGrilleCount = 1;
+                    remGrilles--;
+                }
+            }
+
+            if (remGrilles > 0)
+            {
+                double sumEligibleLen = Math.Max(1.0, eligible.Sum(eb0 => eb0.LengthMm));
+                var remainders = new List<(AutoDuctTreeBranchPlan Br, double Frac)>();
+                int distributed = 0;
+
+                foreach (var eb in eligible)
+                {
+                    double exact = remGrilles * (eb.LengthMm / sumEligibleLen);
+                    int whole = (int)Math.Floor(exact);
+                    eb.AssignedGrilleCount += whole;
+                    distributed += whole;
+                    remainders.Add((eb, exact - whole));
+                }
+
+                int leftOver = remGrilles - distributed;
+                foreach (var item in remainders.OrderByDescending(rm0 => rm0.Frac))
+                {
+                    if (leftOver <= 0) break;
+                    item.Br.AssignedGrilleCount++;
+                    leftOver--;
+                }
+            }
+
+            // 2) حساب التدفق التراكمي (CFM) من الفروع النهائية صعوداً إلى الجذع الرئيسي (Post-Order)
+            double ComputeSubtreeCfm(int brIdx)
+            {
+                var br = branches[brIdx];
+                double downCfm = 0.0;
+                foreach (int cid in br.ChildBranchIds)
+                    downCfm += ComputeSubtreeCfm(cid);
+
+                br.DownstreamChildCfm = downCfm;
+                br.InitialCfm = downCfm + (br.AssignedGrilleCount * cfmPerGrille);
+                return br.InitialCfm;
+            }
+
+            foreach (var rootBr in branches.Where(b0 => b0.ParentBranchId < 0))
+                ComputeSubtreeCfm(rootBr.BranchId);
+
+            // 3) بناء مقاطع الصاج ومقاساته لكل فرع
+            var allSegments = new List<AutoDuctRunSegment>();
+            double totalUniqueLenMm = 0.0;
+            int totalElbows = 0;
+            int totalTrans = 0;
+
+            foreach (var br in branches)
+            {
+                totalUniqueLenMm += br.LengthMm;
+                bool endsAtJunc = br.ChildBranchIds.Count > 0;
+                double endFloor = endsAtJunc ? Math.Max(cfmPerGrille, br.DownstreamChildCfm) : cfmPerGrille;
+
+                var segs = BuildSegmentsAlongBranchPath(
+                    br.Vertices, br.InitialCfm, endFloor, br.AssignedGrilleCount, cfmPerGrille,
+                    endsAtJunc, maxVelMs, maxDuctWidthMm, maxDuctHeightMm, safeAspect, reducerOffsetFromGrilleMm,
+                    out int brElb, out int brTr, out double brLoss, out _);
+
+                br.Segments = segs;
+                br.ElbowCount = brElb;
+                br.TransitionCount = brTr;
+                br.StraightLossPa = brLoss;
+
+                if (segs.Count > 0)
+                {
+                    br.StartWidthMm = segs[0].WidthMm;
+                    br.StartHeightMm = segs[0].HeightMm;
+                    br.EndWidthMm = segs[segs.Count - 1].WidthMm;
+                    br.EndHeightMm = segs[segs.Count - 1].HeightMm;
+                }
+                else
+                {
+                    SizeRectangularDuct(Math.Max(200.0, br.InitialCfm), maxVelMs, maxDuctWidthMm, maxDuctHeightMm, safeAspect,
+                        out double sw, out double sh, out _, out _);
+                    br.StartWidthMm = sw; br.StartHeightMm = sh;
+                    br.EndWidthMm = sw; br.EndHeightMm = sh;
+                }
+
+                totalElbows += brElb;
+                totalTrans += brTr;
+                allSegments.AddRange(segs);
+            }
+
+            // 4) حساب الـ ESP على المسار الحرج (Worst-Case Index Run من المروحة إلى أبعد فرع)
+            double criticalStraightPa = 0.0;
+            double criticalElbowPa = 0.0;
+            double criticalTransPa = 0.0;
+            double bestPathLoss = -1.0;
+
+            void EvalCriticalPath(int brIdx, double accStraight, double accElb, double accTrans)
+            {
+                var br = branches[brIdx];
+                double brAvgVel = br.Segments.Count > 0 ? br.Segments.Average(sg0 => sg0.VelocityMs) : maxVelMs * 0.75;
+                double dyn = 0.5 * 1.2 * brAvgVel * brAvgVel;
+                double curS = accStraight + br.StraightLossPa;
+                // نضيف فقد مسلوب الـ Take-Off عند التفرّع الجانبي (C = 0.35)
+                double teeLoss = (br.ParentBranchId >= 0 && !br.IsStraightContinuation) ? (0.35 * dyn) : 0.0;
+                double curE = accElb + (br.ElbowCount * 0.25 * dyn) + teeLoss;
+                double curT = accTrans + (br.TransitionCount * 0.15 * dyn);
+
+                if (br.ChildBranchIds.Count == 0)
+                {
+                    double tot = curS + curE + curT;
+                    if (tot > bestPathLoss)
+                    {
+                        bestPathLoss = tot;
+                        criticalStraightPa = curS;
+                        criticalElbowPa = curE;
+                        criticalTransPa = curT;
+                    }
+                    return;
+                }
+
+                foreach (int cid in br.ChildBranchIds)
+                    EvalCriticalPath(cid, curS, curE, curT);
+            }
+
+            foreach (var rootBr in branches.Where(b0 => b0.ParentBranchId < 0))
+                EvalCriticalPath(rootBr.BranchId, 0.0, 0.0, 0.0);
+
+            double mainW = branches[0].StartWidthMm;
+            double mainH = branches[0].StartHeightMm;
+            double mainV = allSegments.Count > 0 ? allSegments[0].VelocityMs : maxVelMs * 0.8;
+
+            double accLoss = (mode == AutoDuctSystemMode.SmokeExtract) ? 130.0 : 115.0;
+            double subEsp = criticalStraightPa + criticalElbowPa + criticalTransPa + accLoss;
+            double totalEsp = subEsp * (1.0 + Math.Max(0.0, safetyPercent) / 100.0);
+
+            SizeGrille(cfmPerGrille, mainH, mode, manualGrilleWMm, manualGrilleHMm, out double gw, out double gh, out double gVel);
+            int placedGrilles = allSegments.Count(sg0 => sg0.HasGrilleAtEnd);
+            if (placedGrilles == 0) placedGrilles = totalGrilleCount;
+
+            var res = new AutoDuctDesignResult
+            {
+                FanNumber = fanState.FanNumber,
+                FanTag = $"{GetFanPrefix(mode)}-{fanState.FanNumber:00}",
+                SystemMode = mode,
+                IsEstimatedPath = false,
+                TotalSpaceAreaM2 = totalSpaceAreaM2,
+                AssignedAreaM2 = Math.Max(1.0, fanState.AssignedAreaM2),
+                BoxWidthM = boxWM,
+                BoxHeightM = boxHM,
+                CeilingHeightM = ceilingHeightM,
+                Ach = ach,
+                RunCfm = runCfm,
+                GrilleCount = placedGrilles,
+                CfmPerGrille = runCfm / Math.Max(1, placedGrilles),
+                GrilleType = mode == AutoDuctSystemMode.SmokeExtract ? SideGrilleType.SMG : SideGrilleType.SAG,
+                GrilleWidthMm = gw,
+                GrilleHeightMm = gh,
+                GrilleFaceVelMs = gVel,
+                PolylineVertices = branches[0].Vertices,
+                Segments = allSegments,
+                TreeBranches = branches,
+                TotalDuctLengthM = totalUniqueLenMm / 1000.0,
+                ElbowCount = totalElbows,
+                TransitionCount = totalTrans,
+                MainWidthMm = mainW,
+                MainHeightMm = mainH,
+                MainVelMs = mainV,
+                StraightFrictionPa = criticalStraightPa,
+                ElbowLossPa = criticalElbowPa,
+                TransitionLossPa = criticalTransPa,
+                AccessoriesLossPa = accLoss,
+                SafetyPercent = safetyPercent,
+                TotalEspPa = totalEsp
+            };
+
+            if (mainV > maxVelMs + 0.8)
+                res.Warnings.Add($"High Vel ({mainV:0.0} m/s > {maxVelMs:0.0} m/s) — increase Fan Count or Max Duct Size.");
 
             return res;
         }
@@ -1625,7 +2335,9 @@ namespace HvacDuctPlugin
                 var infoStack = new StackPanel();
                 string areaModeTag = (i == 0 && fanCount > 1) ? "[INPUT]" : "[AUTO — غير قابل للتعديل]";
                 string pathStatus = fan.HasCustomPolyline
-                    ? $"Custom Polyline ✓ ({fan.CustomPathVertices.Count} pts, L = {res.TotalDuctLengthM:0.0} m)"
+                    ? (res.TreeBranches != null && res.TreeBranches.Count > 1
+                        ? $"Branching Tree ✓ ({res.TreeBranches.Count} branches / {res.BranchEndCount} ends, L = {res.TotalDuctLengthM:0.0} m)"
+                        : $"Custom Polyline ✓ ({fan.CustomPathVertices.Count} pts, L = {res.TotalDuctLengthM:0.0} m)")
                     : (fan.HasPath
                         ? $"Start/End Picked ✓ (L = {res.TotalDuctLengthM:0.0} m)"
                         : $"Path Not Picked (Est. L = {res.TotalDuctLengthM:0.0} m)");
@@ -1860,124 +2572,165 @@ namespace HvacDuctPlugin
             string prefix = AutoDuctHydraulicEngine.GetFanPrefix(mode);
             string fanLabel = $"{prefix}-{fan.FanNumber:00}";
 
-            List<Point3d> pathPts = null;
+            var rawPolys = new List<List<Point3d>>();
             while (true)
             {
-                var peo = new PromptEntityOptions(
-                    $"\n[{fanLabel} | {fan.AssignedAreaM2:0.0} m²] Select Polyline or Line for Fan #{fan.FanNumber} Duct Path (اختر خط Polyline لمسار المروحة {fan.FanNumber}): ");
-                peo.SetRejectMessage("\nPlease select a Polyline (PLINE) or Line drawn for the fan duct route.");
-                peo.AddAllowedClass(typeof(DbPolyline), exactMatch: true);
-                peo.AddAllowedClass(typeof(Line), exactMatch: true);
-
-                PromptEntityResult per = ed.GetEntity(peo);
-                if (per.Status != PromptStatus.OK) return false;
-
-                if (per.ObjectId == spacePolyId)
+                rawPolys.Clear();
+                var pso = new PromptSelectionOptions
                 {
-                    ed.WriteMessage("\n⚠️ هذا هو حدود المساحة الخارجية — اختر خط الـ Polyline المرسوم لمسار المروحة.");
-                    continue;
-                }
+                    MessageForAdding = $"\n[{fanLabel} | {fan.AssignedAreaM2:0.0} m²] Select Polyline(s) / Line(s) for Fan #{fan.FanNumber} (اختر خط Polyline واحد أو عدة خطوط متفرعة 1 بداية و 2+ نهايات ثم Enter): "
+                };
+                var sf = new SelectionFilter(new[]
+                {
+                    new TypedValue((int)DxfCode.Start, "LWPOLYLINE,POLYLINE,LINE")
+                });
+
+                PromptSelectionResult psr = ed.GetSelection(pso, sf);
+                if (psr.Status != PromptStatus.OK || psr.Value == null || psr.Value.Count == 0)
+                    return false;
 
                 using (Transaction tr = db.TransactionManager.StartTransaction())
                 {
-                    Entity ent = tr.GetObject(per.ObjectId, OpenMode.ForRead) as Entity;
-                    if (ent is DbPolyline pl)
+                    foreach (SelectedObject so in psr.Value)
                     {
-                        pathPts = AutoDuctHydraulicEngine.ExtractOpenPolylinePath3d(pl);
-                    }
-                    else if (ent is Line ln)
-                    {
-                        pathPts = AutoDuctHydraulicEngine.CleanCustomPolylineVertices(new List<Point3d>
+                        if (so == null || so.ObjectId.IsNull || so.ObjectId == spacePolyId) continue;
+                        Entity ent = tr.GetObject(so.ObjectId, OpenMode.ForRead) as Entity;
+                        if (ent is DbPolyline pl)
                         {
-                            new Point3d(ln.StartPoint.X, ln.StartPoint.Y, 0.0),
-                            new Point3d(ln.EndPoint.X, ln.EndPoint.Y, 0.0)
-                        });
+                            var pts = AutoDuctHydraulicEngine.ExtractOpenPolylinePath3d(pl);
+                            if (pts.Count >= 2) rawPolys.Add(pts);
+                        }
+                        else if (ent is Line ln)
+                        {
+                            var pts = AutoDuctHydraulicEngine.CleanCustomPolylineVertices(new List<Point3d>
+                            {
+                                new Point3d(ln.StartPoint.X, ln.StartPoint.Y, 0.0),
+                                new Point3d(ln.EndPoint.X, ln.EndPoint.Y, 0.0)
+                            });
+                            if (pts.Count >= 2) rawPolys.Add(pts);
+                        }
                     }
                     tr.Commit();
                 }
 
-                if (pathPts == null || pathPts.Count < 2)
+                if (rawPolys.Count == 0)
                 {
-                    ed.WriteMessage("\n⚠️ المسار المختار غير صالح — اختر Polyline آخر.");
+                    ed.WriteMessage("\n⚠️ لم يتم اختيار مسار صالح (تم استبعاد حدود المساحة الخارجية) — اختر خط مسار المروحة.");
                     continue;
                 }
 
-                double pathLenCheck = 0.0;
-                for (int k = 1; k < pathPts.Count; k++)
-                    pathLenCheck += pathPts[k - 1].DistanceTo(pathPts[k]);
-
-                if (pathLenCheck < 250.0)
+                var testTree = AutoDuctHydraulicEngine.BuildBranchingDuctTree(rawPolys, null, out _, out _);
+                double totLenMm = testTree.Sum(tb0 => tb0.LengthMm);
+                if (testTree.Count == 0 || totLenMm < 250.0)
                 {
-                    ed.WriteMessage("\n⚠️ المسار المختار قصير جداً — اختر Polyline آخر.");
+                    ed.WriteMessage("\n⚠️ المسار المختار قصير جداً أو غير صالح — اختر Polyline آخر.");
                     continue;
                 }
                 break;
             }
 
-            // رسم علامات معاينة مؤقتة توضح مسار الـ Polyline ونقطة START (المروحة) ونقطة END
-            DrawCustomPolylineMarkers(db, fan, pathPts, fanLabel);
+            // بناء الشجرة الخالية من التكرار ورسم معاينة فورية توضّح START الخضراء و END 1, END 2 الصفراء
+            Point3d? curHint = null;
+            var tree = AutoDuctHydraulicEngine.BuildBranchingDuctTree(rawPolys, curHint, out Point3d rootPt, out List<Point3d> leafEnds);
+            DrawCustomTreeMarkers(db, fan, tree, rootPt, leafEnds, fanLabel);
 
-            // تأكيد سريع لاتجاه المروحة (Keep أو Reverse بضغطة واحدة)
-            var dirOpts = new PromptKeywordOptions(
-                $"\n[{fanLabel}] Fan starts at GREEN 'START' marker? [Keep/Reverse] <Keep> (المروحة عند START الخضراء؟ Enter للمتابعة أو R لعكس الاتجاه): ")
+            // السماح للمهندس بالضغط على مكان بداية المروحة الفعلي (أو Enter لتأكيد الدائرة الخضراء، أو Reverse)
+            while (true)
             {
-                AllowNone = true
-            };
-            dirOpts.Keywords.Add("Keep");
-            dirOpts.Keywords.Add("Reverse");
-            dirOpts.Keywords.Default = "Keep";
+                var startPickOpts = new PromptPointOptions(
+                    $"\n[{fanLabel}] Pick FAN START point on path — or Enter to keep GREEN 'START' (اضغط مكان المروحة على أي طرف، أو Enter للتأكيد) [Reverse]: ")
+                {
+                    AllowNone = true
+                };
+                startPickOpts.Keywords.Add("Reverse");
 
-            PromptResult dirRes = ed.GetKeywords(dirOpts);
-            if (dirRes.Status == PromptStatus.Cancel) return false;
-            if (dirRes.Status == PromptStatus.OK && string.Equals(dirRes.StringResult, "Reverse", StringComparison.OrdinalIgnoreCase))
-            {
-                pathPts.Reverse();
-                DrawCustomPolylineMarkers(db, fan, pathPts, fanLabel);
+                PromptPointResult pStartRes = ed.GetPoint(startPickOpts);
+                if (pStartRes.Status == PromptStatus.Cancel) return false;
+                if (pStartRes.Status == PromptStatus.None) break;
+
+                if (pStartRes.Status == PromptStatus.Keyword && string.Equals(pStartRes.StringResult, "Reverse", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (leafEnds.Count > 0)
+                    {
+                        curHint = leafEnds[0];
+                        tree = AutoDuctHydraulicEngine.BuildBranchingDuctTree(rawPolys, curHint, out rootPt, out leafEnds);
+                        DrawCustomTreeMarkers(db, fan, tree, rootPt, leafEnds, fanLabel);
+                    }
+                    continue;
+                }
+
+                if (pStartRes.Status == PromptStatus.OK)
+                {
+                    curHint = new Point3d(pStartRes.Value.X, pStartRes.Value.Y, 0.0);
+                    tree = AutoDuctHydraulicEngine.BuildBranchingDuctTree(rawPolys, curHint, out rootPt, out leafEnds);
+                    DrawCustomTreeMarkers(db, fan, tree, rootPt, leafEnds, fanLabel);
+                    break;
+                }
+                break;
             }
 
-            fan.CustomPathVertices = pathPts;
-            fan.StartPt = pathPts[0];
-            fan.EndPt = pathPts[pathPts.Count - 1];
+            fan.CustomRawPolylines = rawPolys;
+            fan.CustomRootHintPt = rootPt;
+            fan.HasCustomRootHint = true;
+            fan.CustomPathVertices = tree.Count > 0 ? new List<Point3d>(tree[0].Vertices) : new List<Point3d>(rawPolys[0]);
+            fan.StartPt = rootPt;
+            fan.EndPt = leafEnds.Count > 0 ? leafEnds[leafEnds.Count - 1] : fan.CustomPathVertices[fan.CustomPathVertices.Count - 1];
             fan.HasPath = true;
 
-            double lenM = 0.0;
-            for (int k = 1; k < pathPts.Count; k++)
-                lenM += pathPts[k - 1].DistanceTo(pathPts[k]) / 1000.0;
-
-            ed.WriteMessage($"\n[{fanLabel}] Custom Polyline path saved ({pathPts.Count} vertices, L = {lenM:0.1} m).");
+            double totalUniqueM = tree.Sum(tb0 => tb0.LengthMm) / 1000.0;
+            ed.WriteMessage(
+                $"\n[{fanLabel}] ✅ Saved clean duct tree: {tree.Count} branch(es), {Math.Max(1, leafEnds.Count)} end(s), unique L = {totalUniqueM:0.1} m (zero overlapping ducts!).");
             return true;
         }
 
-        private void DrawCustomPolylineMarkers(Database db, AutoFanUnitState fan, List<Point3d> pts, string fanLabel)
+        private void DrawCustomTreeMarkers(
+            Database db, AutoFanUnitState fan, List<AutoDuctTreeBranchPlan> tree,
+            Point3d startPt, List<Point3d> leafEnds, string fanLabel)
         {
             using (Transaction tr = db.TransactionManager.StartTransaction())
             {
                 EraseMarkersInTx(tr, fan.TempMarkerIds);
                 BlockTableRecord space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
+                var ents = new List<Entity>();
 
-                Point3d startPt = pts[0];
-                Point3d endPt = pts[pts.Count - 1];
-
-                var previewPl = new DbPolyline(pts.Count);
-                for (int i = 0; i < pts.Count; i++)
-                    previewPl.AddVertexAt(i, new Point2d(pts[i].X, pts[i].Y), 0.0, 55.0, 55.0);
-                previewPl.Layer = DuctGeometryBuilder.TagLayer;
-                previewPl.ColorIndex = 4;
-
-                var cStart = new Circle(startPt, Vector3d.ZAxis, 240.0) { Layer = DuctGeometryBuilder.TagLayer, ColorIndex = 3 };
-                var cEnd = new Circle(endPt, Vector3d.ZAxis, 220.0) { Layer = DuctGeometryBuilder.TagLayer, ColorIndex = 2 };
-                var tStart = new MText
+                foreach (var br in tree)
                 {
-                    Layer = DuctGeometryBuilder.TagLayer, Location = startPt + new Vector3d(0, 290.0, 0),
-                    TextHeight = 125.0, Attachment = AttachmentPoint.BottomCenter, ColorIndex = 3, Contents = $"START (FAN) {fanLabel}"
-                };
-                var tEnd = new MText
-                {
-                    Layer = DuctGeometryBuilder.TagLayer, Location = endPt + new Vector3d(0, 270.0, 0),
-                    TextHeight = 120.0, Attachment = AttachmentPoint.BottomCenter, ColorIndex = 2, Contents = $"END {fanLabel}"
-                };
+                    if (br.Vertices == null || br.Vertices.Count < 2) continue;
+                    var previewPl = new DbPolyline(br.Vertices.Count);
+                    for (int i = 0; i < br.Vertices.Count; i++)
+                        previewPl.AddVertexAt(i, new Point2d(br.Vertices[i].X, br.Vertices[i].Y), 0.0, 55.0, 55.0);
+                    previewPl.Layer = DuctGeometryBuilder.TagLayer;
+                    previewPl.ColorIndex = 4;
+                    ents.Add(previewPl);
+                }
 
-                Entity[] ents = { previewPl, cStart, cEnd, tStart, tEnd };
+                ents.Add(new Circle(startPt, Vector3d.ZAxis, 260.0) { Layer = DuctGeometryBuilder.TagLayer, ColorIndex = 3 });
+                ents.Add(new MText
+                {
+                    Layer = DuctGeometryBuilder.TagLayer,
+                    Location = startPt + new Vector3d(0, 310.0, 0),
+                    TextHeight = 130.0,
+                    Attachment = AttachmentPoint.BottomCenter,
+                    ColorIndex = 3,
+                    Contents = $"START (FAN) {fanLabel}"
+                });
+
+                for (int ei = 0; ei < leafEnds.Count; ei++)
+                {
+                    Point3d ePt = leafEnds[ei];
+                    string eLbl = leafEnds.Count > 1 ? $"END #{ei + 1} {fanLabel}" : $"END {fanLabel}";
+                    ents.Add(new Circle(ePt, Vector3d.ZAxis, 220.0) { Layer = DuctGeometryBuilder.TagLayer, ColorIndex = 2 });
+                    ents.Add(new MText
+                    {
+                        Layer = DuctGeometryBuilder.TagLayer,
+                        Location = ePt + new Vector3d(0, 270.0, 0),
+                        TextHeight = 115.0,
+                        Attachment = AttachmentPoint.BottomCenter,
+                        ColorIndex = 2,
+                        Contents = eLbl
+                    });
+                }
+
                 foreach (Entity e in ents)
                 {
                     space.AppendEntity(e);
@@ -2009,6 +2762,8 @@ namespace HvacDuctPlugin
             Point3d endPt = new Point3d(pEnd.Value.X, pEnd.Value.Y, 0.0);
 
             fan.CustomPathVertices.Clear();
+            fan.CustomRawPolylines.Clear();
+            fan.HasCustomRootHint = false;
             fan.StartPt = startPt;
             fan.EndPt = endPt;
             fan.HasPath = true;
@@ -2116,6 +2871,12 @@ namespace HvacDuctPlugin
             AutoDuctDesignResult res,
             MultiFanSessionSettings cfg)
         {
+            if (res.TreeBranches != null && res.TreeBranches.Count > 1)
+            {
+                CommitBranchingTreeFanInTransaction(tr, db, space, spaceCenter, res, cfg);
+                return;
+            }
+
             double bopMm = cfg.BopMm;
             bool placeFan = cfg.PlaceFanAtStart;
             bool placeDampers = cfg.PlaceFsdAndVcd;
@@ -2442,6 +3203,540 @@ namespace HvacDuctPlugin
                 space.AppendEntity(fanMText);
                 tr.AddNewlyCreatedDBObject(fanMText, true);
             }
+        }
+
+        private void CommitBranchingTreeFanInTransaction(
+            Transaction tr,
+            Database db,
+            BlockTableRecord space,
+            Point3d spaceCenter,
+            AutoDuctDesignResult res,
+            MultiFanSessionSettings cfg)
+        {
+            double bopMm = cfg.BopMm;
+            bool placeFan = cfg.PlaceFanAtStart;
+            bool placeDampers = cfg.PlaceFsdAndVcd;
+            bool placeTakeoffAndVcd = cfg.PlaceGrilleTakeoffAndDamper;
+            double reducerOffsetMm = Math.Max(50.0, cfg.ReducerOffsetFromGrilleMm);
+
+            var branches = res.TreeBranches;
+            var branchStartOverride = new Dictionary<int, Point3d>();
+            var branchInitPrevSeg = new Dictionary<int, DuctSegmentData>();
+            var branchGrilleEndGuard = new Dictionary<int, double>();
+            int grilleSerial = 0;
+
+            // ترتيب BFS من الجذع الرئيسي إلى الفروع النهائية حتى يُرسم الجذع ومسالبه أولاً ثم تخرج منه الفروع بنظافة
+            var visited = new HashSet<int>();
+            var drawOrder = new List<int>();
+            var q = new Queue<int>();
+            foreach (var rb in branches.Where(b0 => b0.ParentBranchId < 0))
+            {
+                if (visited.Add(rb.BranchId)) q.Enqueue(rb.BranchId);
+            }
+            while (q.Count > 0)
+            {
+                int id0 = q.Dequeue();
+                drawOrder.Add(id0);
+                foreach (int cid in branches[id0].ChildBranchIds)
+                {
+                    if (visited.Add(cid)) q.Enqueue(cid);
+                }
+            }
+
+            for (int ordIdx = 0; ordIdx < drawOrder.Count; ordIdx++)
+            {
+                var br = branches[drawOrder[ordIdx]];
+                if (br.Segments == null || br.Segments.Count == 0) continue;
+
+                bool isRoot = br.ParentBranchId < 0;
+                bool hasChildren = br.ChildBranchIds != null && br.ChildBranchIds.Count > 0;
+
+                // تجهيز نسخ قابلة للتعديل من نقاط البداية والنهاية لهذا الفرع حتى لا تتداخل مع وصلة الـ Take-Off عند التفرّع
+                var segStarts = new List<Point3d>(br.Segments.Count);
+                var segEnds = new List<Point3d>(br.Segments.Count);
+                foreach (var s0 in br.Segments)
+                {
+                    segStarts.Add(s0.StartPt);
+                    segEnds.Add(s0.EndPt);
+                }
+
+                // قص بداية الفرع إذا كان متفرعاً بـ 45° Shoe Take-Off من جدار الجذع الأب
+                if (branchStartOverride.TryGetValue(br.BranchId, out Point3d forcedStart))
+                {
+                    Vector3d firstDir = (segEnds[0] - segStarts[0]).GetNormal();
+                    double availFirst = segStarts[0].DistanceTo(segEnds[0]);
+                    double shiftDist = (forcedStart - segStarts[0]).DotProduct(firstDir);
+                    if (shiftDist > 10.0 && shiftDist < availFirst - 80.0)
+                    {
+                        segStarts[0] = forcedStart;
+                    }
+                    else if (shiftDist >= availFirst - 80.0 && br.Segments.Count > 1)
+                    {
+                        // إذا كان أول مقطع أقصر من مسافة الـ Take-Off نضبطه ليبقى نظيفاً
+                        segStarts[0] = segEnds[0] - firstDir * Math.Min(availFirst * 0.5, 80.0);
+                    }
+                }
+
+                // تجهيز نقطة التفرّع في نهاية هذا الفرع (Bullhead Double-Shoe End Cap أو Straight-Through Tee)
+                AutoDuctTreeBranchPlan straightChild = null;
+                var sideChildren = new List<AutoDuctTreeBranchPlan>();
+                Point3d juncPt = segEnds[segEnds.Count - 1];
+                Vector3d trunkEndDir = (segEnds[segEnds.Count - 1] - segStarts[segEnds.Count - 1]).GetNormal();
+                double trunkEndW = br.Segments[br.Segments.Count - 1].WidthMm;
+                double maxSideW = 0.0;
+                double maxShoeFlare = 0.0;
+
+                if (hasChildren)
+                {
+                    foreach (int cid in br.ChildBranchIds)
+                    {
+                        var cb = branches[cid];
+                        if (cb.IsStraightContinuation && straightChild == null)
+                            straightChild = cb;
+                        else
+                            sideChildren.Add(cb);
+                    }
+
+                    foreach (var scb in sideChildren)
+                    {
+                        double sw = Math.Max(150.0, scb.StartWidthMm);
+                        if (sw > maxSideW) maxSideW = sw;
+                        double sf = Math.Min(250.0, Math.Max(140.0, sw * 0.25));
+                        if (sf > maxShoeFlare) maxShoeFlare = sf;
+                    }
+
+                    if (straightChild == null && sideChildren.Count > 0)
+                    {
+                        // حالة Bullhead / 1 بداية و 2 نهايات (مطابقة تماماً لصورة التفصيلة المرجعية):
+                        // يمتد الجذع الرئيسي لما بعد الحافة السفلية لأعرض فرع بـ 160مم ويُغلق بغطاء نهاية End Cap مزدوج!
+                        double capLip = 160.0;
+                        double extDist = (maxSideW * 0.5) + capLip;
+                        segEnds[segEnds.Count - 1] = juncPt + trunkEndDir * extDist;
+                        branchGrilleEndGuard[br.BranchId] = extDist + (maxSideW * 0.5) + maxShoeFlare + reducerOffsetMm;
+                    }
+                    else if (straightChild != null && sideChildren.Count > 0)
+                    {
+                        // حالة Straight-Through Tee: يستمر الجذع بكامل عرضه لـ 25سم بعد الفرع الجانبي ثم يبدأ المسلوب
+                        double scFirstLen = (straightChild.Segments != null && straightChild.Segments.Count > 0)
+                            ? straightChild.Segments[0].StartPt.DistanceTo(straightChild.Segments[0].EndPt)
+                            : 1000.0;
+                        double extDist = Math.Min((maxSideW * 0.5) + reducerOffsetMm, Math.Max(120.0, scFirstLen * 0.45));
+                        Point3d straightResumePt = juncPt + trunkEndDir * extDist;
+                        segEnds[segEnds.Count - 1] = straightResumePt;
+                        branchStartOverride[straightChild.BranchId] = straightResumePt;
+                        branchGrilleEndGuard[br.BranchId] = extDist + (maxSideW * 0.5) + maxShoeFlare + 150.0;
+                    }
+                }
+
+                // رسم مقاطع هذا الفرع (المرحلة 1)
+                DuctSegmentData prevSeg = null;
+                if (branchInitPrevSeg.TryGetValue(br.BranchId, out DuctSegmentData initPrev))
+                    prevSeg = initPrev;
+
+                double radiusFactor = 1.0;
+                var committedRecs = new List<CommittedDuctSegRecord>();
+
+                for (int i = 0; i < br.Segments.Count; i++)
+                {
+                    var seg = br.Segments[i];
+                    Point3d pA = segStarts[i];
+                    Point3d pB = segEnds[i];
+                    if (pA.DistanceTo(pB) < 40.0) continue;
+
+                    RoutingStepGeometry geom = DuctGeometryBuilder.BuildStep(
+                        pA, pB, seg.WidthMm, seg.HeightMm, radiusFactor, prevSeg, isPreview: false);
+
+                    if (geom.HasElbow && prevSeg != null)
+                        TrimPrevDuctSegment(tr, prevSeg, geom.ElbowStartT1);
+
+                    foreach (Entity e in geom.ElbowEntities)
+                    {
+                        space.AppendEntity(e);
+                        tr.AddNewlyCreatedDBObject(e, true);
+                    }
+                    foreach (Entity e in geom.TransitionEntities)
+                    {
+                        space.AppendEntity(e);
+                        tr.AddNewlyCreatedDBObject(e, true);
+                    }
+
+                    if (geom.StraightLeft != null && geom.StraightRight != null && geom.StraightCenter != null)
+                    {
+                        space.AppendEntity(geom.StraightLeft);
+                        tr.AddNewlyCreatedDBObject(geom.StraightLeft, true);
+                        space.AppendEntity(geom.StraightRight);
+                        tr.AddNewlyCreatedDBObject(geom.StraightRight, true);
+                        space.AppendEntity(geom.StraightCenter);
+                        tr.AddNewlyCreatedDBObject(geom.StraightCenter, true);
+
+                        Vector3d flowDir = (pB - pA).GetNormal();
+                        DuctXDataHelper.AttachDuctData(
+                            tr, db, geom.StraightCenter, geom.StraightLeft, geom.StraightRight,
+                            seg.WidthMm, seg.HeightMm, bopMm, flowDir);
+                        DuctExtraXDataHelper.AttachCfmData(tr, db, geom.StraightCenter, seg.AirflowCfm, seg.VelocityMs);
+
+                        MText tag = DuctGeometryBuilder.CreateDuctTag(
+                            geom.StraightStartPt, geom.StraightEndPt, seg.WidthMm, seg.HeightMm, bopMm);
+                        tag.Contents = $"{res.FanTag}: {seg.WidthMm:0}x{seg.HeightMm:0} | BOP +{bopMm:0}\\P{seg.AirflowCfm:0} CFM | V={seg.VelocityMs:0.0} m/s";
+                        space.AppendEntity(tag);
+                        tr.AddNewlyCreatedDBObject(tag, true);
+
+                        var curData = new DuctSegmentData
+                        {
+                            ActualStartPt = geom.StraightStartPt,
+                            EndPt = geom.StraightEndPt,
+                            Direction = flowDir,
+                            Width = seg.WidthMm,
+                            Height = seg.HeightMm,
+                            Bop = bopMm,
+                            LeftLineId = geom.StraightLeft.ObjectId,
+                            RightLineId = geom.StraightRight.ObjectId,
+                            CenterLineId = geom.StraightCenter.ObjectId,
+                            TagId = tag.ObjectId
+                        };
+
+                        committedRecs.Add(new CommittedDuctSegRecord
+                        {
+                            Segment = seg,
+                            DuctData = curData,
+                            HasTransitionAtStart = geom.HasTransition
+                        });
+                        prevSeg = curData;
+
+                        // الدامبر الرئيسي عند مخرج المروحة (على الجذع الأول فقط)
+                        if (isRoot && i == 0 && placeDampers && geom.StraightStartPt.DistanceTo(geom.StraightEndPt) > 450.0)
+                        {
+                            DamperType dType = res.SystemMode == AutoDuctSystemMode.SmokeExtract ? DamperType.FSD : DamperType.VCD;
+                            Point3d dPt = geom.StraightStartPt + flowDir * 280.0;
+                            double dRot = Math.Atan2(flowDir.Y, flowDir.X);
+                            string dBlkName = $"HVAC_{dType}_REAL_{seg.WidthMm:0}";
+                            ObjectId dDefId = DuctTerminalsCommands.GetOrCreateBlock(
+                                tr, db, dBlkName,
+                                () => DamperGeometryBuilder.BuildLocalGeometry(dType, seg.WidthMm, isPreview: false));
+                            var dRef = new BlockReference(dPt, dDefId)
+                            {
+                                Rotation = dRot,
+                                Layer = dType == DamperType.VCD ? DamperGeometryBuilder.VcdLayer : DamperGeometryBuilder.FireDamperLayer
+                            };
+                            space.AppendEntity(dRef);
+                            tr.AddNewlyCreatedDBObject(dRef, true);
+                            AccessoryXDataHelper.AttachDamperMetadata(tr, db, dRef, dType, seg.WidthMm, seg.HeightMm, bopMm);
+                        }
+                    }
+                }
+
+                // رسم غطاء النهاية المزدوج (End Cap) عند نهاية الفرع النهائي أو نهاية الجذع في Bullhead Tee
+                if (prevSeg != null && straightChild == null)
+                {
+                    DrawDoubleLineEndCap(tr, space, prevSeg.EndPt, prevSeg.Direction, prevSeg.Width);
+                }
+                else if (prevSeg != null && straightChild != null)
+                {
+                    branchInitPrevSeg[straightChild.BranchId] = prevSeg;
+                }
+
+                // رسم مساليب التفرّع الجانبي 45° (Tapered Shoe Take-Offs) لكل فرع جانبي يخرج من هذا الجذع
+                foreach (var scb in sideChildren)
+                {
+                    if (scb.Vertices == null || scb.Vertices.Count < 2) continue;
+                    Vector3d rawBrDir = (scb.Vertices[1] - scb.Vertices[0]).GetNormal();
+                    Vector3d trunkPerp = DuctGeometryBuilder.Perp2D(trunkEndDir);
+                    double sideDot = rawBrDir.DotProduct(trunkPerp);
+                    Vector3d outSideDir = sideDot >= 0.0 ? trunkPerp : -trunkPerp;
+
+                    double childW = Math.Max(150.0, scb.StartWidthMm);
+                    double childFirstLen = scb.Vertices[0].DistanceTo(scb.Vertices[1]);
+                    double shoeFlare = Math.Min(250.0, Math.Max(140.0, childW * 0.25));
+                    double takeoffLen = Math.Min(280.0, Math.Max(170.0, shoeFlare * 1.15));
+
+                    // حماية لو كان الفرع الجانبي قصيراً جداً
+                    double maxAllowedOut = Math.Max(80.0, childFirstLen - (trunkEndW * 0.5) - 120.0);
+                    if (takeoffLen > maxAllowedOut)
+                    {
+                        takeoffLen = maxAllowedOut;
+                        shoeFlare = Math.Min(shoeFlare, takeoffLen);
+                    }
+
+                    Point3d wallPt = juncPt + outSideDir * (trunkEndW * 0.5);
+                    Point3d outPt = wallPt + outSideDir * takeoffLen;
+
+                    DrawMainBranchShoeTakeoff45(tr, space, juncPt, wallPt, outPt, trunkEndDir, outSideDir, childW, shoeFlare);
+                    branchStartOverride[scb.BranchId] = outPt;
+                }
+
+                // رسم تفريعات الجريلات (المرحلة 2) على هذا الفرع مع احترام مسافة 25 سم قبل مسلوب الصاج وحماية التفرّع
+                double extraEndGuard = branchGrilleEndGuard.TryGetValue(br.BranchId, out double egVal) ? egVal : 0.0;
+                CommitGrillesForCommittedBranch(
+                    tr, db, space, spaceCenter, res, cfg, committedRecs,
+                    placeTakeoffAndVcd, reducerOffsetMm, extraEndGuard, ref grilleSerial);
+            }
+
+            // وضع بلوك المروحة / وحدة المناولة الواقعية عند بداية الجذع الرئيسي
+            if (placeFan && res.Segments.Count > 0)
+            {
+                PlaceRealisticFanBlockAtStart(tr, db, space, res, res.Segments[0]);
+            }
+        }
+
+        private static void DrawDoubleLineEndCap(
+            Transaction tr, BlockTableRecord space, Point3d endPt, Vector3d flowDir, double widthMm)
+        {
+            Vector3d endPerp = DuctGeometryBuilder.Perp2D(flowDir) * (widthMm * 0.5);
+            var capOuter = new Line(endPt + endPerp, endPt - endPerp) { Layer = DuctGeometryBuilder.WallLayer };
+            Point3d innerPt = endPt - flowDir * 55.0;
+            var capInner = new Line(innerPt + endPerp, innerPt - endPerp) { Layer = DuctGeometryBuilder.WallLayer };
+            space.AppendEntity(capOuter); tr.AddNewlyCreatedDBObject(capOuter, true);
+            space.AppendEntity(capInner); tr.AddNewlyCreatedDBObject(capInner, true);
+        }
+
+        /// <summary>
+        /// يرسم مسلوب التفرّع الرئيسي 45° (SMACNA 45° Tapered Shoe Take-Off) من جدار الجذع الرئيسي نحو الفرع الجانبي
+        /// مطابق تماماً لتفصيلة الشوب دروينج (ضلع مائل 45° ناحية تدفق المروحة + ضلع مستقيم 90° + فلانشة اتصال نظيفة)
+        /// </summary>
+        private static void DrawMainBranchShoeTakeoff45(
+            Transaction tr, BlockTableRecord space,
+            Point3d juncCenter, Point3d wallPt, Point3d outPt,
+            Vector3d trunkFlowDir, Vector3d outSideDir,
+            double branchWidthMm, double shoeFlareMm)
+        {
+            double halfBr = branchWidthMm * 0.5;
+            Point3d upBase = wallPt - trunkFlowDir * (halfBr + shoeFlareMm);
+            Point3d dnBase = wallPt + trunkFlowDir * halfBr;
+            Point3d upOut = outPt - trunkFlowDir * halfBr;
+            Point3d dnOut = outPt + trunkFlowDir * halfBr;
+
+            Entity[] shoeEnts =
+            {
+                new Line(upBase, upOut) { Layer = DuctGeometryBuilder.WallLayer },
+                new Line(dnBase, dnOut) { Layer = DuctGeometryBuilder.WallLayer },
+                new Line(upOut, dnOut) { Layer = DuctGeometryBuilder.WallLayer },
+                new Line(juncCenter, outPt) { Layer = DuctGeometryBuilder.CenterLayer }
+            };
+            foreach (Entity se in shoeEnts)
+            {
+                space.AppendEntity(se);
+                tr.AddNewlyCreatedDBObject(se, true);
+            }
+        }
+
+        private static void CommitGrillesForCommittedBranch(
+            Transaction tr,
+            Database db,
+            BlockTableRecord space,
+            Point3d spaceCenter,
+            AutoDuctDesignResult res,
+            MultiFanSessionSettings cfg,
+            List<CommittedDuctSegRecord> committedRecs,
+            bool placeTakeoffAndVcd,
+            double reducerOffsetMm,
+            double lastSegJunctionGuardMm,
+            ref int grilleSerial)
+        {
+            double bopMm = cfg.BopMm;
+            for (int rIdx = 0; rIdx < committedRecs.Count; rIdx++)
+            {
+                var rec = committedRecs[rIdx];
+                var seg = rec.Segment;
+                if (!seg.HasGrilleAtEnd) continue;
+
+                Point3d sPt = rec.DuctData.ActualStartPt;
+                Point3d ePt = rec.DuctData.EndPt;
+                Vector3d flowDir = rec.DuctData.Direction;
+                double availLen = sPt.DistanceTo(ePt);
+                if (availLen < 120.0) continue;
+
+                double neckW = Math.Max(150.0, res.GrilleWidthMm);
+                double shoeFlare = placeTakeoffAndVcd ? Math.Min(150.0, Math.Max(100.0, neckW * 0.25)) : 0.0;
+
+                double endOffset = (rIdx == committedRecs.Count - 1 && lastSegJunctionGuardMm > reducerOffsetMm)
+                    ? lastSegJunctionGuardMm
+                    : reducerOffsetMm;
+
+                double desiredCenterFromEnd = endOffset + (neckW * 0.5);
+                double minCenterFromStart = (neckW * 0.5) + shoeFlare + 30.0;
+                double centerFromEnd;
+
+                if (availLen >= desiredCenterFromEnd + minCenterFromStart)
+                {
+                    centerFromEnd = desiredCenterFromEnd;
+                }
+                else if (availLen >= neckW + shoeFlare + 60.0)
+                {
+                    centerFromEnd = Math.Max((neckW * 0.5) + 30.0, availLen - minCenterFromStart);
+                }
+                else
+                {
+                    centerFromEnd = availLen * 0.5;
+                    shoeFlare = Math.Min(shoeFlare, Math.Max(40.0, (availLen - neckW) * 0.45));
+                }
+
+                Point3d gAxisPt = ePt - flowDir * centerFromEnd;
+
+                Vector3d perp = DuctGeometryBuilder.Perp2D(flowDir);
+                bool faceNeg;
+                switch (cfg.GrilleSideMode)
+                {
+                    case GrilleBranchSideMode.LeftOfPath:
+                        faceNeg = false;
+                        break;
+                    case GrilleBranchSideMode.RightOfPath:
+                        faceNeg = true;
+                        break;
+                    case GrilleBranchSideMode.Alternating:
+                        faceNeg = (grilleSerial % 2 == 1);
+                        break;
+                    default:
+                        faceNeg = (spaceCenter - gAxisPt).DotProduct(perp) < 0.0;
+                        break;
+                }
+                grilleSerial++;
+
+                Vector3d outward = faceNeg ? -perp : perp;
+                double baseAng = Math.Atan2(flowDir.Y, flowDir.X);
+                double gRot = faceNeg ? (baseAng + Math.PI) : baseAng;
+                Point3d wallPt = gAxisPt + outward * (seg.WidthMm * 0.5);
+                Point3d grilleMountPt = wallPt;
+
+                if (placeTakeoffAndVcd)
+                {
+                    double takeoffLen = Math.Max(140.0, shoeFlare);
+                    Point3d takeoffOutPt = wallPt + outward * takeoffLen;
+
+                    Point3d upBase = wallPt - flowDir * (neckW * 0.5 + shoeFlare);
+                    Point3d dnBase = wallPt + flowDir * (neckW * 0.5);
+                    Point3d upOut = takeoffOutPt - flowDir * (neckW * 0.5);
+                    Point3d dnOut = takeoffOutPt + flowDir * (neckW * 0.5);
+
+                    double vcdCasingHalf = Math.Max(32.0, Math.Min(neckW * 0.14, 65.0));
+                    double damperNeckLen = Math.Max(180.0, (vcdCasingHalf * 2.0) + 90.0);
+                    grilleMountPt = takeoffOutPt + outward * damperNeckLen;
+
+                    Point3d upGrille = grilleMountPt - flowDir * (neckW * 0.5);
+                    Point3d dnGrille = grilleMountPt + flowDir * (neckW * 0.5);
+
+                    Entity[] branchEnts =
+                    {
+                        new Line(upBase, upOut) { Layer = DuctGeometryBuilder.WallLayer },
+                        new Line(dnBase, dnOut) { Layer = DuctGeometryBuilder.WallLayer },
+                        new Line(upOut, dnOut) { Layer = DuctGeometryBuilder.WallLayer },
+                        new Line(upBase, dnBase) { Layer = DuctGeometryBuilder.WallLayer },
+                        new Line(upOut, upGrille) { Layer = DuctGeometryBuilder.WallLayer },
+                        new Line(dnOut, dnGrille) { Layer = DuctGeometryBuilder.WallLayer },
+                        new Line(gAxisPt, grilleMountPt) { Layer = DuctGeometryBuilder.CenterLayer }
+                    };
+                    foreach (Entity be in branchEnts)
+                    {
+                        space.AppendEntity(be);
+                        tr.AddNewlyCreatedDBObject(be, true);
+                    }
+
+                    Point3d damperPt = takeoffOutPt + outward * (damperNeckLen * 0.5);
+                    double damperRot = Math.Atan2(outward.Y, outward.X);
+                    string vcdBlkName = $"HVAC_VCD_REAL_{neckW:0}";
+                    ObjectId vcdDefId = DuctTerminalsCommands.GetOrCreateBlock(
+                        tr, db, vcdBlkName,
+                        () => DamperGeometryBuilder.BuildLocalGeometry(DamperType.VCD, neckW, isPreview: false));
+
+                    var vcdRef = new BlockReference(damperPt, vcdDefId)
+                    {
+                        Rotation = damperRot,
+                        Layer = DamperGeometryBuilder.VcdLayer
+                    };
+                    space.AppendEntity(vcdRef);
+                    tr.AddNewlyCreatedDBObject(vcdRef, true);
+                    AccessoryXDataHelper.AttachDamperMetadata(tr, db, vcdRef, DamperType.VCD, neckW, res.GrilleHeightMm, bopMm);
+                }
+
+                string gBlkName = $"HVAC_SG_REAL_{res.GrilleType}_{res.GrilleWidthMm:0}";
+                ObjectId gDefId = DuctTerminalsCommands.GetOrCreateBlock(
+                    tr, db, gBlkName,
+                    () => RealisticHvacBlocksBuilder.BuildRealisticSideGrilleLocal(res.GrilleType, res.GrilleWidthMm, isPreview: false));
+
+                var gRef = new BlockReference(grilleMountPt, gDefId)
+                {
+                    Rotation = gRot,
+                    Layer = res.SystemMode == AutoDuctSystemMode.SmokeExtract
+                        ? TerminalsAndEquipBuilder.SmokeEquipLayer
+                        : TerminalsAndEquipBuilder.GrilleLayer
+                };
+                space.AppendEntity(gRef);
+                tr.AddNewlyCreatedDBObject(gRef, true);
+
+                TerminalEquipXDataHelper.AttachTerminalData(
+                    tr, db, gRef, "SIDE_GRILLE", res.GrilleType.ToString(),
+                    res.GrilleWidthMm, res.GrilleHeightMm, seg.GrilleCfm, bopMm);
+
+                double tagAng = baseAng;
+                if (tagAng > Math.PI / 2.0 || tagAng <= -Math.PI / 2.0) tagAng += Math.PI;
+                string vcdSuffix = placeTakeoffAndVcd ? " + VCD" : "";
+                var gTag = new MText
+                {
+                    Layer = DuctGeometryBuilder.TagLayer,
+                    Location = grilleMountPt + outward * 380.0,
+                    Rotation = tagAng,
+                    TextHeight = 92.0,
+                    Attachment = AttachmentPoint.MiddleCenter,
+                    Contents = $"{res.GrilleType} {res.GrilleWidthMm:0}x{res.GrilleHeightMm:0}{vcdSuffix}\\P{seg.GrilleCfm:0} CFM | V={res.GrilleFaceVelMs:0.0} m/s"
+                };
+                space.AppendEntity(gTag);
+                tr.AddNewlyCreatedDBObject(gTag, true);
+            }
+        }
+
+        private static void PlaceRealisticFanBlockAtStart(
+            Transaction tr, Database db, BlockTableRecord space, AutoDuctDesignResult res, AutoDuctRunSegment firstSeg)
+        {
+            Vector3d dir0 = (firstSeg.EndPt - firstSeg.StartPt).GetNormal();
+            double rotRad = Math.Atan2(dir0.Y, dir0.X);
+
+            bool isSmoke = res.SystemMode == AutoDuctSystemMode.SmokeExtract;
+            bool isPress = res.SystemMode == AutoDuctSystemMode.Pressurization;
+            double eqLen = isSmoke
+                ? Math.Min(2200.0, Math.Max(1350.0, firstSeg.WidthMm * 1.35))
+                : (isPress
+                    ? Math.Min(2400.0, Math.Max(1500.0, firstSeg.WidthMm * 1.45))
+                    : Math.Min(3400.0, Math.Max(2200.0, firstSeg.WidthMm * 1.90)));
+            double eqWid = isSmoke
+                ? Math.Min(1850.0, Math.Max(1050.0, firstSeg.WidthMm * 1.25))
+                : (isPress
+                    ? Math.Min(1850.0, Math.Max(1150.0, firstSeg.WidthMm * 1.30))
+                    : Math.Min(2100.0, Math.Max(1300.0, firstSeg.WidthMm * 1.35)));
+            double stub = 160.0;
+
+            Point3d fanCenter = firstSeg.StartPt - dir0 * (eqLen * 0.5 + stub);
+            string typeCode = isSmoke ? "SEF" : (isPress ? "PF" : "FAHU");
+            string blkName = $"HVAC_EQ_REAL_{typeCode}_{eqLen:0}x{eqWid:0}_D{firstSeg.WidthMm:0}";
+            double capturedDuctW = firstSeg.WidthMm;
+
+            ObjectId fanDefId = DuctTerminalsCommands.GetOrCreateBlock(
+                tr, db, blkName,
+                () => isSmoke
+                    ? RealisticHvacBlocksBuilder.BuildRealisticSmokeExtractFanLocal(eqLen, eqWid, capturedDuctW, stub, isPreview: false)
+                    : (isPress
+                        ? RealisticHvacBlocksBuilder.BuildRealisticPressurizationFanLocal(eqLen, eqWid, capturedDuctW, stub, isPreview: false)
+                        : RealisticHvacBlocksBuilder.BuildRealisticFahuLocal(eqLen, eqWid, capturedDuctW, stub, isPreview: false)));
+
+            var fanRef = new BlockReference(fanCenter, fanDefId)
+            {
+                Rotation = rotRad,
+                Layer = isSmoke ? TerminalsAndEquipBuilder.SmokeEquipLayer : TerminalsAndEquipBuilder.HvacEquipLayer
+            };
+            space.AppendEntity(fanRef);
+            tr.AddNewlyCreatedDBObject(fanRef, true);
+
+            TerminalEquipXDataHelper.AttachEquipmentData(tr, db, fanRef, typeCode, res.FanTag, eqLen, eqWid, res.RunCfm);
+
+            Vector3d tagOffset = DuctGeometryBuilder.Perp2D(dir0) * (eqWid * 0.5 + 290.0);
+            var fanMText = new MText
+            {
+                Layer = DuctGeometryBuilder.TagLayer,
+                Location = fanCenter + tagOffset,
+                TextHeight = 135.0,
+                Attachment = AttachmentPoint.MiddleCenter,
+                Contents = $"{res.FanTag} ({res.AssignedAreaM2:0.0} m²)\\P{res.RunCfm:0} CFM @ {res.TotalEspPa:0} Pa ({res.TotalEspInWg:0.00} in.wg) ESP"
+            };
+            space.AppendEntity(fanMText);
+            tr.AddNewlyCreatedDBObject(fanMText, true);
         }
 
         private void TrimPrevDuctSegment(Transaction tr, DuctSegmentData prev, Point3d newEndT1)
