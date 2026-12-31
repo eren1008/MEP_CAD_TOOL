@@ -32,8 +32,16 @@ Type: filesandordirs; Name: "{commonpf}\Autodesk\ApplicationPlugins\{#BundleFold
 Type: filesandordirs; Name: "{userappdata}\Autodesk\ApplicationPlugins\{#BundleFolder}"
 Type: filesandordirs; Name: "{app}"
 
+[Dirs]
+; Grant write permission ONCE on first install so background silent updates overwrite DLLs with ZERO UAC prompts!
+Name: "{app}"; Permissions: users-modify
+Name: "{app}\Contents"; Permissions: users-modify
+Name: "{app}\Contents\2020_2024"; Permissions: users-modify
+Name: "{app}\Contents\2025_2026"; Permissions: users-modify
+Name: "{app}\Contents\2027"; Permissions: users-modify
+
 [Files]
-Source: "{#BundleFolder}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#BundleFolder}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Permissions: users-modify
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}"
