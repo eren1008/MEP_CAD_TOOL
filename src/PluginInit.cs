@@ -216,15 +216,11 @@ namespace HvacDuctPlugin
             _designPanels.Add(new RibbonPanel { Source = desArchPanel });
 
             var desMepPanel = new RibbonPanelSource { Id = "PANEL_DESIGN_MEP", Title = "Design: Fire & HVAC" };
-            desMepPanel.Items.Add(CreateRibbonButton("Auto Fire\nNetwork", "DES_FIRE_NETWORK "));
             desMepPanel.Items.Add(CreateRibbonButton("Fire Pump\nCalc", "DES_HYDRAULIC_CALC "));
-            desMepPanel.Items.Add(CreateRibbonButton("HVAC Load\nCFM", "DES_HVAC_LOAD "));
             desMepPanel.Items.Add(CreateRibbonButton("Auto Duct\nDesign", "DES_DUCT_ROUTING "));
             _designPanels.Add(new RibbonPanel { Source = desMepPanel });
 
             var desSafetyPanel = new RibbonPanelSource { Id = "PANEL_DESIGN_SAFETY", Title = "Design: Safety & QA" };
-            desSafetyPanel.Items.Add(CreateRibbonButton("Auto Life\nSafety", "DES_LS_FULL "));
-            desSafetyPanel.Items.Add(CreateRibbonButton("Auto Fire\nAlarm", "DES_DETECTORS "));
             desSafetyPanel.Items.Add(CreateRibbonButton("SBC Code\nCheck", "DES_CODE_CHECK "));
             desSafetyPanel.Items.Add(CreateRibbonButton("QA\nChecklist", "DES_CHECKLIST "));
             _designPanels.Add(new RibbonPanel { Source = desSafetyPanel });
