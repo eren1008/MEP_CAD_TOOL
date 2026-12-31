@@ -91,6 +91,8 @@ namespace HvacDuctPlugin
         private readonly List<RibbonPanel> _shopPanels = new List<RibbonPanel>();
 
         private bool _uiBootstrapped = false;
+        private bool _docEventsHooked = false;
+        private string _lastRibbonError = "";
 
         private static void WriteStartupLog(string msg)
         {
@@ -125,15 +127,66 @@ namespace HvacDuctPlugin
 
             try { AcadApp.Idle += OnAutoCadIdle; } catch (SysException ex) { WriteStartupLog("Idle hook error: " + ex.Message); }
             try { ComponentManager.ItemInitialized += OnComponentItemInitialized; } catch { }
-
-            // Start watcher immediately so the Ribbon tab is guaranteed to appear even if Idle fires before Ribbon is ready
+            try { HookDocumentAndWorkspaceEvents(); } catch (SysException ex) { WriteStartupLog("Doc/WS hook error: " + ex.Message); }
             try { StartTabAndStartupAuthWatcher(); } catch (SysException ex) { WriteStartupLog("Watcher start error: " + ex.Message); }
+
             try
             {
                 if (ComponentManager.Ribbon != null)
                     BootstrapUiAndServices();
             }
-            catch (SysException ex) { WriteStartupLog("Immediate bootstrap error: " + ex.Message); }
+            catch (SysException ex)
+            {
+                _lastRibbonError = ex.ToString();
+                WriteStartupLog("Immediate bootstrap error: " + ex);
+            }
+        }
+
+        private void HookDocumentAndWorkspaceEvents()
+        {
+            if (_docEventsHooked) return;
+            _docEventsHooked = true;
+            try
+            {
+                AcadApp.SystemVariableChanged += OnSystemVariableChanged;
+            }
+            catch { }
+            try
+            {
+                if (AcadApp.DocumentManager != null)
+                {
+                    AcadApp.DocumentManager.DocumentActivated += OnDocumentChanged;
+                    AcadApp.DocumentManager.DocumentCreated += OnDocumentChanged;
+                }
+            }
+            catch { }
+        }
+
+        private void OnDocumentChanged(object sender, DocumentCollectionEventArgs e)
+        {
+            try
+            {
+                if (ComponentManager.Ribbon != null)
+                    EnsureAllRibbonTabs(activateTab: false);
+            }
+            catch { }
+        }
+
+        private void OnSystemVariableChanged(object sender, SystemVariableChangedEventArgs e)
+        {
+            try
+            {
+                if (e == null || string.IsNullOrEmpty(e.Name)) return;
+                if (string.Equals(e.Name, "WSCURRENT", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(e.Name, "RIBBONSTATE", StringComparison.OrdinalIgnoreCase))
+                {
+                    // Re-hook Idle so tab is restored right after workspace/ribbon finishes switching
+                    try { AcadApp.Idle -= OnAutoCadIdle; AcadApp.Idle += OnAutoCadIdle; } catch { }
+                    if (ComponentManager.Ribbon != null)
+                        EnsureAllRibbonTabs(activateTab: false);
+                }
+            }
+            catch { }
         }
 
         private void OnComponentItemInitialized(object sender, RibbonItemEventArgs e)
@@ -151,10 +204,26 @@ namespace HvacDuctPlugin
 
         private void OnAutoCadIdle(object sender, EventArgs e)
         {
-            if (ComponentManager.Ribbon != null)
+            try
             {
-                try { AcadApp.Idle -= OnAutoCadIdle; } catch { }
-                BootstrapUiAndServices();
+                var rib = ComponentManager.Ribbon;
+                if (rib == null) return;
+
+                if (!_uiBootstrapped)
+                    BootstrapUiAndServices();
+                else
+                    EnsureAllRibbonTabs(activateTab: false);
+
+                var tab = rib.FindTab("HVAC_MEP_COMBINED_TAB");
+                if (tab != null && tab.IsVisible && tab.Panels.Count > 0)
+                {
+                    try { AcadApp.Idle -= OnAutoCadIdle; } catch { }
+                }
+            }
+            catch (SysException ex)
+            {
+                _lastRibbonError = ex.ToString();
+                WriteStartupLog("OnAutoCadIdle error: " + ex);
             }
         }
 
@@ -162,12 +231,17 @@ namespace HvacDuctPlugin
         {
             if (_uiBootstrapped)
             {
-                try { EnsureAllRibbonTabs(); } catch { }
+                try { EnsureAllRibbonTabs(activateTab: false); } catch { }
                 return;
             }
             _uiBootstrapped = true;
 
-            try { EnsureAllRibbonTabs(); } catch (SysException ex) { WriteStartupLog("EnsureAllRibbonTabs error: " + ex); }
+            try { EnsureAllRibbonTabs(activateTab: false); }
+            catch (SysException ex)
+            {
+                _lastRibbonError = ex.ToString();
+                WriteStartupLog("EnsureAllRibbonTabs error: " + ex);
+            }
             try { MepSmartOverruleAndHoverHost.Register(); } catch (SysException ex) { WriteStartupLog("SmartOverrule error: " + ex.Message); }
             try { MepFlowDuctContextMenuManager.Register(); } catch (SysException ex) { WriteStartupLog("ContextMenu error: " + ex.Message); }
             try { MepTopDuctBarManager.Register(); } catch (SysException ex) { WriteStartupLog("TopBar error: " + ex.Message); }
@@ -184,14 +258,89 @@ namespace HvacDuctPlugin
 
         public static void RestoreAllTabsNow()
         {
-            try { _instance?.EnsureAllRibbonTabs(); } catch { }
+            try
+            {
+                if (_instance == null)
+                {
+                    _instance = new PluginInit();
+                    _instance.Initialize();
+                }
+                _instance.EnsureAllRibbonTabs(activateTab: false);
+            }
+            catch { }
         }
 
-        private void EnsureAllRibbonTabs()
+        public static string ForceShowTabWithDiagnostics()
         {
-            if (ComponentManager.Ribbon == null) return;
-            CreateHvacAndMepTab();
-            WorkspaceModeManager.ApplyModeToRibbon();
+            try
+            {
+                if (_instance == null)
+                {
+                    _instance = new PluginInit();
+                    _instance.Initialize();
+                }
+
+                var rib = ComponentManager.Ribbon;
+                if (rib == null)
+                {
+                    return "ComponentManager.Ribbon is NULL (Ribbon is closed — run RIBBON command first).";
+                }
+
+                _instance.EnsureAllRibbonTabs(activateTab: true);
+
+                var tab = rib.FindTab("HVAC_MEP_COMBINED_TAB");
+                string errNote = string.IsNullOrEmpty(_instance._lastRibbonError) ? "None" : _instance._lastRibbonError;
+                if (tab == null)
+                    return $"Tab STILL not found after creation! RibbonVisible={rib.IsVisible}, TabsCount={rib.Tabs.Count}, LastError={errNote}";
+
+                return $"OK! Tab='{tab.Title}' | TabVisible={tab.IsVisible} | TabActive={tab.IsActive} | Panels={tab.Panels.Count} | RibbonVisible={rib.IsVisible} | TotalTabs={rib.Tabs.Count} | LastError={errNote}";
+            }
+            catch (SysException ex)
+            {
+                return "Exception in ForceShowTabWithDiagnostics: " + ex.ToString();
+            }
+        }
+
+        private void EnsureAllRibbonTabs(bool activateTab = false)
+        {
+            var ribbon = ComponentManager.Ribbon;
+            if (ribbon == null) return;
+
+            const string tabId = "HVAC_MEP_COMBINED_TAB";
+            RibbonTab existing = ribbon.FindTab(tabId);
+            if (existing != null)
+            {
+                // Make sure AutoCAD workspace/Start-Tab transitions never leave our tab hidden or empty!
+                if (_commonPanel == null || existing.Panels.Count == 0)
+                {
+                    BuildAllRibbonPanels();
+                    ApplyPanelsToTab(existing);
+                }
+                else
+                {
+                    bool isDesign = WorkspaceModeManager.IsDesignMode();
+                    string wantedTitle = isDesign ? "HVAC & MEP [DESIGN]" : "HVAC & MEP [SHOP DRAWING]";
+                    if (!string.Equals(existing.Title, wantedTitle, StringComparison.Ordinal))
+                        existing.Title = wantedTitle;
+                }
+
+                if (!existing.IsVisible)
+                    existing.IsVisible = true;
+
+                if (activateTab)
+                {
+                    try
+                    {
+                        existing.IsActive = true;
+                        ribbon.ActiveTab = existing;
+                    }
+                    catch { }
+                }
+                try { ribbon.UpdateLayout(); } catch { }
+                return;
+            }
+
+            CreateHvacAndMepTab(activateTab);
         }
 
         private void StartTabAndStartupAuthWatcher()
@@ -210,9 +359,15 @@ namespace HvacDuctPlugin
                 if (curRibbon != null)
                 {
                     if (!_uiBootstrapped)
+                    {
                         BootstrapUiAndServices();
-                    else if (curRibbon.FindTab("HVAC_MEP_COMBINED_TAB") == null)
-                        EnsureAllRibbonTabs();
+                    }
+                    else
+                    {
+                        var tab = curRibbon.FindTab("HVAC_MEP_COMBINED_TAB");
+                        if (tab == null || !tab.IsVisible || tab.Panels.Count == 0)
+                            EnsureAllRibbonTabs(activateTab: false);
+                    }
                 }
 
                 if (!_startupAuthShown)
@@ -240,24 +395,15 @@ namespace HvacDuctPlugin
                     }
                 }
             }
-            catch { }
+            catch (SysException ex)
+            {
+                _lastRibbonError = ex.ToString();
+                WriteStartupLog("OnTabWatcherTick error: " + ex.Message);
+            }
         }
 
-        private void CreateHvacAndMepTab()
+        private void BuildAllRibbonPanels()
         {
-            RibbonControl ribbon = ComponentManager.Ribbon;
-            const string tabId = "HVAC_MEP_COMBINED_TAB";
-            if (ribbon.FindTab(tabId) != null) return;
-
-            var tab = new RibbonTab
-            {
-                Title = WorkspaceModeManager.IsDesignMode()
-                    ? "HVAC & MEP [DESIGN]"
-                    : "HVAC & MEP [SHOP DRAWING]",
-                Id = tabId
-            };
-            ribbon.Tabs.Add(tab);
-
             _designPanels.Clear();
             _shopPanels.Clear();
 
@@ -277,23 +423,23 @@ namespace HvacDuctPlugin
                 WorkspaceModeManager.SwitchToShopDrawingMode();
                 StatusBarModeIndicator.UpdateDisplay();
             }));
-            _commonPanel = new RibbonPanel { Source = commonPanelSrc };
+            _commonPanel = new RibbonPanel { Source = commonPanelSrc, IsVisible = true };
 
             var desArchPanel = new RibbonPanelSource { Id = "PANEL_DESIGN_ARCH", Title = "Design: Arch & Auto" };
             desArchPanel.Items.Add(CreateRibbonButton("AI Rebuild\n& Auto-Design", "AI_REBUILD_AND_AUTODESIGN "));
             desArchPanel.Items.Add(CreateRibbonButton("Read Arch\nPlan", "DES_READ_ARCH "));
             desArchPanel.Items.Add(CreateRibbonButton("Room\nReview", "DES_ROOM_REVIEW "));
-            _designPanels.Add(new RibbonPanel { Source = desArchPanel });
+            _designPanels.Add(new RibbonPanel { Source = desArchPanel, IsVisible = true });
 
             var desMepPanel = new RibbonPanelSource { Id = "PANEL_DESIGN_MEP", Title = "Design: Fire & HVAC" };
             desMepPanel.Items.Add(CreateRibbonButton("Fire Pump\nCalc", "DES_HYDRAULIC_CALC "));
             desMepPanel.Items.Add(CreateRibbonButton("Auto Duct\nDesign", "DES_DUCT_ROUTING "));
-            _designPanels.Add(new RibbonPanel { Source = desMepPanel });
+            _designPanels.Add(new RibbonPanel { Source = desMepPanel, IsVisible = true });
 
             var desSafetyPanel = new RibbonPanelSource { Id = "PANEL_DESIGN_SAFETY", Title = "Design: Safety & QA" };
             desSafetyPanel.Items.Add(CreateRibbonButton("SBC Code\nCheck", "DES_CODE_CHECK "));
             desSafetyPanel.Items.Add(CreateRibbonButton("QA\nChecklist", "DES_CHECKLIST "));
-            _designPanels.Add(new RibbonPanel { Source = desSafetyPanel });
+            _designPanels.Add(new RibbonPanel { Source = desSafetyPanel, IsVisible = true });
 
             var sdPipePanel = new RibbonPanelSource { Id = "PANEL_SHOP_PIPE", Title = "Shop: Pipe Detailing" };
             sdPipePanel.Items.Add(CreateRibbonButton("Draw Pipe\nTrue-OD", "SD_DRAW_PIPE "));
@@ -302,7 +448,7 @@ namespace HvacDuctPlugin
             sdPipePanel.Items.Add(CreateRibbonButton("Drops &\nRisers", "SD_DROPS_RISERS "));
             sdPipePanel.Items.Add(CreateRibbonButton("Sprinkler\nArm-Over", "SD_SPRINKLER_ARM "));
             sdPipePanel.Items.Add(CreateRibbonButton("Pump Room\nDetail", "SD_PUMP_ROOM "));
-            _shopPanels.Add(new RibbonPanel { Source = sdPipePanel });
+            _shopPanels.Add(new RibbonPanel { Source = sdPipePanel, IsVisible = true });
 
             var sdDuctPanel = new RibbonPanelSource { Id = "PANEL_SHOP_DUCT", Title = "Shop: Duct & Smart Edit" };
             sdDuctPanel.Items.Add(CreateRibbonButton("Draw Duct\nShop", "SD_DRAW_DUCT "));
@@ -311,7 +457,7 @@ namespace HvacDuctPlugin
             sdDuctPanel.Items.Add(CreateRibbonButton("Continue\nDuct", "SD_CONTINUE_DUCT "));
             sdDuctPanel.Items.Add(CreateRibbonButton("Tap\nBranch", "SD_TAP_BRANCH "));
             sdDuctPanel.Items.Add(CreateRibbonButton("Swap\nElevation", "SD_SWAP_ELEVATION "));
-            _shopPanels.Add(new RibbonPanel { Source = sdDuctPanel });
+            _shopPanels.Add(new RibbonPanel { Source = sdDuctPanel, IsVisible = true });
 
             var sdCoordPanel = new RibbonPanelSource { Id = "PANEL_SHOP_COORD", Title = "Shop: Coord & BOQ" };
             sdCoordPanel.Items.Add(CreateRibbonButton("Place\nHangers", "SD_PLACE_HANGERS "));
@@ -320,15 +466,53 @@ namespace HvacDuctPlugin
             sdCoordPanel.Items.Add(CreateRibbonButton("Smart\nTagging", "SD_TAG_PIPE "));
             sdCoordPanel.Items.Add(CreateRibbonButton("Contractor\nBOQ CSV", "SD_BOQ_EXPORT "));
             sdCoordPanel.Items.Add(CreateRibbonButton("Auto\nLegend", "SD_LEGEND_AUTO "));
-            _shopPanels.Add(new RibbonPanel { Source = sdCoordPanel });
+            _shopPanels.Add(new RibbonPanel { Source = sdCoordPanel, IsVisible = true });
 
             var aboutPanelSrc = new RibbonPanelSource { Id = "PANEL_COMMON_ACCOUNT", Title = "About & License" };
             aboutPanelSrc.Items.Add(CreateRibbonButton("Account\n& License", "MEP_LICENSE_LOGIN "));
             aboutPanelSrc.Items.Add(CreateRibbonButton("تحديث\nUpdate", "MEP_CHECK_UPDATE "));
             aboutPanelSrc.Items.Add(CreateRibbonButton("Show\nCard", "ABOUT_MEP_DEV "));
-            _aboutPanel = new RibbonPanel { Source = aboutPanelSrc };
+            _aboutPanel = new RibbonPanel { Source = aboutPanelSrc, IsVisible = true };
+        }
 
+        private void CreateHvacAndMepTab(bool activateTab = false)
+        {
+            RibbonControl ribbon = ComponentManager.Ribbon;
+            if (ribbon == null) return;
+
+            const string tabId = "HVAC_MEP_COMBINED_TAB";
+            BuildAllRibbonPanels();
+
+            string tabTitle = WorkspaceModeManager.IsDesignMode()
+                ? "HVAC & MEP [DESIGN]"
+                : "HVAC & MEP [SHOP DRAWING]";
+
+            var tab = new RibbonTab
+            {
+                Title = tabTitle,
+                Name = tabTitle,
+                Id = tabId,
+                UID = tabId,
+                IsVisible = true
+            };
+
+            // Populate all panels BEFORE adding the tab to ribbon.Tabs (critical for AutoCAD 2020 & 2025-2027 WPF Ribbon!)
             ApplyPanelsToTab(tab);
+
+            ribbon.Tabs.Add(tab);
+            tab.IsVisible = true;
+            if (activateTab)
+            {
+                try
+                {
+                    tab.IsActive = true;
+                    ribbon.ActiveTab = tab;
+                }
+                catch { }
+            }
+            try { ribbon.UpdateLayout(); } catch { }
+
+            WriteStartupLog($"CreateHvacAndMepTab() added tab '{tab.Title}' | Panels={tab.Panels.Count} | TotalTabs={ribbon.Tabs.Count} | RibbonVisible={ribbon.IsVisible}");
         }
 
         public static void RefreshRibbonForWorkspaceMode()
@@ -337,7 +521,14 @@ namespace HvacDuctPlugin
             {
                 if (_instance == null || ComponentManager.Ribbon == null) return;
                 var tab = ComponentManager.Ribbon.FindTab("HVAC_MEP_COMBINED_TAB");
-                if (tab != null) _instance.ApplyPanelsToTab(tab);
+                if (tab != null)
+                {
+                    if (_instance._commonPanel == null)
+                        _instance.BuildAllRibbonPanels();
+                    _instance.ApplyPanelsToTab(tab);
+                    tab.IsVisible = true;
+                    try { ComponentManager.Ribbon.UpdateLayout(); } catch { }
+                }
             }
             catch { }
         }
@@ -346,16 +537,24 @@ namespace HvacDuctPlugin
         {
             if (tab == null || _commonPanel == null) return;
             bool isDesign = WorkspaceModeManager.IsDesignMode();
-            tab.Title = isDesign ? "HVAC & MEP [DESIGN]" : "HVAC & MEP [SHOP DRAWING]";
+            string title = isDesign ? "HVAC & MEP [DESIGN]" : "HVAC & MEP [SHOP DRAWING]";
+            tab.Title = title;
+            tab.Name = title;
+            tab.IsVisible = true;
 
             tab.Panels.Clear();
+            _commonPanel.IsVisible = true;
             tab.Panels.Add(_commonPanel);
             foreach (var p in (isDesign ? _designPanels : _shopPanels))
             {
                 p.IsVisible = true;
                 tab.Panels.Add(p);
             }
-            if (_aboutPanel != null) tab.Panels.Add(_aboutPanel);
+            if (_aboutPanel != null)
+            {
+                _aboutPanel.IsVisible = true;
+                tab.Panels.Add(_aboutPanel);
+            }
         }
 
         private RibbonButton CreateDirectRibbonButton(string text, Action onClick)
@@ -398,6 +597,20 @@ namespace HvacDuctPlugin
             {
                 AcadApp.Idle -= OnAutoCadIdle;
                 ComponentManager.ItemInitialized -= OnComponentItemInitialized;
+                if (_docEventsHooked)
+                {
+                    try { AcadApp.SystemVariableChanged -= OnSystemVariableChanged; } catch { }
+                    try
+                    {
+                        if (AcadApp.DocumentManager != null)
+                        {
+                            AcadApp.DocumentManager.DocumentActivated -= OnDocumentChanged;
+                            AcadApp.DocumentManager.DocumentCreated -= OnDocumentChanged;
+                        }
+                    }
+                    catch { }
+                    _docEventsHooked = false;
+                }
                 if (_tabWatcher != null)
                 {
                     _tabWatcher.Stop();
@@ -439,7 +652,8 @@ namespace HvacDuctPlugin
                     || cmd.StartsWith("MEP_CHECK_UPDATE", StringComparison.OrdinalIgnoreCase)
                     || cmd.StartsWith("MEP_MODE_", StringComparison.OrdinalIgnoreCase)
                     || cmd.StartsWith("MEPFLOW_SWITCH_MODE", StringComparison.OrdinalIgnoreCase)
-                    || cmd.StartsWith("MEPFLOW_STATUS", StringComparison.OrdinalIgnoreCase);
+                    || cmd.StartsWith("MEPFLOW_STATUS", StringComparison.OrdinalIgnoreCase)
+                    || cmd.StartsWith("MEP_SHOW_TAB", StringComparison.OrdinalIgnoreCase);
 
                 if (!bypass)
                 {
@@ -486,6 +700,18 @@ namespace HvacDuctPlugin
 
     public class DeveloperInfoCommands
     {
+        [CommandMethod("MEP_SHOW_TAB")]
+        public void ForceShowRibbonTab()
+        {
+            string status = PluginInit.ForceShowTabWithDiagnostics();
+            try
+            {
+                var doc = AcadApp.DocumentManager?.MdiActiveDocument;
+                doc?.Editor?.WriteMessage($"\n[MEP_SHOW_TAB] {status}\n");
+            }
+            catch { }
+        }
+
         [CommandMethod("ABOUT_MEP_DEV")]
         public void ShowDeveloperCard()
         {
