@@ -1390,7 +1390,7 @@ namespace HvacDuctPlugin
                         : (code == "RAG" ? SideGrilleType.RAG
                         : (code == "EAG" ? SideGrilleType.EAG
                         : (code == "SMG" ? SideGrilleType.SMG : SideGrilleType.SAG)));
-                    builder = () => TerminalsAndEquipBuilder.BuildSideGrilleLocal(gt, cfg.SelectedBlockSizeMm, false);
+                    builder = () => RealisticHvacBlocksBuilder.BuildRealisticSideGrilleLocal(gt, cfg.SelectedBlockSizeMm, false);
                     layer = TerminalsAndEquipBuilder.GrilleLayer;
                     col = code == "LSG" ? (short)4 : (code == "SMG" ? (short)1 : (short)5);
                     boxW = cfg.SelectedBlockSizeMm;
@@ -1446,20 +1446,31 @@ namespace HvacDuctPlugin
                 else if (code == "AHU" || code == "FCU" || code == "FAHU")
                 {
                     AirUnitType ut = code == "FCU" ? AirUnitType.FCU : (code == "FAHU" ? AirUnitType.FAHU : AirUnitType.AHU);
-                    double len = code == "FCU" ? 1100.0 : 2200.0;
-                    double wid = code == "FCU" ? 700.0 : 1400.0;
-                    builder = () => TerminalsAndEquipBuilder.BuildAirUnitLocal(ut, len, wid, false);
+                    double len = code == "FCU" ? 1100.0 : 2400.0;
+                    double wid = code == "FCU" ? 700.0 : 1450.0;
+                    builder = code == "FCU"
+                        ? (Func<List<Entity>>)(() => TerminalsAndEquipBuilder.BuildAirUnitLocal(ut, len, wid, false))
+                        : (() => RealisticHvacBlocksBuilder.BuildRealisticFahuLocal(len, wid, Math.Min(wid * 0.65, 900.0), 150.0, false));
                     layer = TerminalsAndEquipBuilder.HvacEquipLayer;
                     col = 5;
                     boxW = wid;
                 }
+                else if (code == "PF")
+                {
+                    builder = () => RealisticHvacBlocksBuilder.BuildRealisticPressurizationFanLocal(1650.0, 1250.0, 800.0, 150.0, false);
+                    layer = TerminalsAndEquipBuilder.HvacEquipLayer;
+                    col = 5;
+                    boxW = 1250.0;
+                }
                 else if (code == "SEF" || code == "JET")
                 {
                     SmokeFanType ft = code == "JET" ? SmokeFanType.JET : SmokeFanType.SEF;
-                    builder = () => TerminalsAndEquipBuilder.BuildSmokeFanLocal(ft, 1200.0, 900.0, false);
+                    builder = code == "JET"
+                        ? (Func<List<Entity>>)(() => TerminalsAndEquipBuilder.BuildSmokeFanLocal(ft, 1200.0, 900.0, false))
+                        : (() => RealisticHvacBlocksBuilder.BuildRealisticSmokeExtractFanLocal(1550.0, 1200.0, 800.0, 150.0, false));
                     layer = TerminalsAndEquipBuilder.SmokeEquipLayer;
                     col = 1;
-                    boxW = 900.0;
+                    boxW = 1200.0;
                 }
                 else if (code == "GV" || code == "BFV" || code == "BV" || code == "CV" || code == "NRV" || code == "PRV" || code == "STR" || code == "CO_VALVE" || code == "FLG")
                 {
@@ -1525,7 +1536,7 @@ namespace HvacDuctPlugin
                     boxW = 180.0;
                 }
 
-                string blkName = code == "VCD" ? $"MEPFLOW_BLK_VCD_EXACT_{boxW:0}" : $"MEPFLOW_BLK_{code}_{boxW:0}";
+                string blkName = (code == "VCD" || code == "FD" || code == "FSD" || code == "SAG" || code == "SMG" || code == "RAG" || code == "EAG" || code == "LSG" || code == "SEF" || code == "PF" || code == "FAHU" || code == "AHU") ? $"MEPFLOW_BLK_REAL_{code}_{boxW:0}" : $"MEPFLOW_BLK_{code}_{boxW:0}";
                 ObjectId blkDef = DuctTerminalsCommands.GetOrCreateBlock(tr, db, blkName, builder);
                 var br = new BlockReference(insertPt, blkDef)
                 {
