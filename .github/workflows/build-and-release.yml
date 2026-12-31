@@ -25,13 +25,17 @@ jobs:
       - name: Locate Project Root
         shell: pwsh
         run: |
-          $proj = Get-ChildItem -Recurse -Filter "MepCadPlugin_AutoCAD2020_2024.csproj" | Select-Object -First 1
-          if (-not $proj) {
-            Write-Host "::error::MepCadPlugin_AutoCAD2020_2024.csproj not found in repository! Please upload the 3 .csproj files alongside src/ and Installer/."
-            Get-ChildItem -Recurse -Depth 2 | Select-Object FullName
-            exit 1
+          if (Test-Path "MepCadPlugin_AutoCAD2020_2024.csproj") {
+            $projDir = (Get-Location).Path
+          } else {
+            $proj = Get-ChildItem -Recurse -Filter "MepCadPlugin_AutoCAD2020_2024.csproj" | Sort-Object { $_.FullName.Length } | Select-Object -First 1
+            if (-not $proj) {
+              Write-Host "::error::MepCadPlugin_AutoCAD2020_2024.csproj not found in repository! Please upload the 3 .csproj files alongside src/ and Installer/."
+              Get-ChildItem -Recurse -Depth 2 | Select-Object FullName
+              exit 1
+            }
+            $projDir = $proj.DirectoryName
           }
-          $projDir = $proj.DirectoryName
           Write-Host "Found project root at: $projDir"
           "PROJ_DIR=$projDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
@@ -63,12 +67,19 @@ jobs:
           }
           Set-Content $lcPath $lc -Encoding UTF8
 
-          # 2. Update PackageContents.xml
-          $xmlPath = "Installer/HvacDuctTool.bundle/PackageContents.xml"
+          # 2. Update PackageContents.xml (preserve SchemaVersion="1.0" and write UTF-8 without BOM!)
+          $xmlPath = Join-Path $env:PROJ_DIR "Installer/HvacDuctTool.bundle/PackageContents.xml"
           $xml = Get-Content $xmlPath -Raw -Encoding UTF8
+          $xml = $xml -replace 'SchemaVersion="[^"]*"', 'SchemaVersion="1.0"'
           $xml = $xml -replace 'AppVersion="[^"]*"', "AppVersion=`"$ver`""
-          $xml = $xml -replace 'Version="[^"]*"', "Version=`"$ver`""
-          Set-Content $xmlPath $xml -Encoding UTF8
+          $xml = $xml -replace '(?<=\s)Version="[^"]*"', "Version=`"$ver`""
+          [System.IO.File]::WriteAllText($xmlPath, $xml, [System.Text.UTF8Encoding]::new($false))
+
+          # Strict validation: verify SchemaVersion="1.0" is intact and XML is well-formed
+          [xml]$parsed = Get-Content $xmlPath -Raw -Encoding UTF8
+          if ($parsed.ApplicationPackage.SchemaVersion -ne "1.0") {
+            throw "Invalid SchemaVersion in PackageContents.xml: $($parsed.ApplicationPackage.SchemaVersion)"
+          }
 
           # 3. Update Inno Setup script
           $issPath = "Installer/MepCadInstaller.iss"
