@@ -247,6 +247,7 @@ namespace HvacDuctPlugin
             try { MepTopDuctBarManager.Register(); } catch (SysException ex) { WriteStartupLog("TopBar error: " + ex.Message); }
             try { MepDuctTabSelectManager.Register(); } catch (SysException ex) { WriteStartupLog("TabSelect error: " + ex.Message); }
             try { StatusBarModeIndicator.Initialize(); } catch (SysException ex) { WriteStartupLog("StatusBar error: " + ex.Message); }
+            try { OnlineUpdateService.StartSilentAutoUpdater(); } catch (SysException ex) { WriteStartupLog("SilentAutoUpdater error: " + ex.Message); }
 
             try
             {
@@ -620,6 +621,7 @@ namespace HvacDuctPlugin
             }
             catch { }
 
+            try { OnlineUpdateService.StopBackgroundTimer(); } catch { }
             try { StatusBarModeIndicator.Shutdown(); } catch { }
             try { MepSmartOverruleAndHoverHost.Unregister(); } catch { }
             try { MepFlowDuctContextMenuManager.Unregister(); } catch { }

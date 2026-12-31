@@ -1,10 +1,13 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Http;
+using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -22,11 +25,34 @@ namespace HvacDuctPlugin
         public string ReleaseDate { get; set; } = "";
         public string Notes { get; set; } = "";
         public string InstallerUrl { get; set; } = "";
+        public string Dll2020Url { get; set; } = "";
+        public string Dll2025Url { get; set; } = "";
+        public string Dll2027Url { get; set; } = "";
     }
 
+    /// <summary>
+    /// محرك التحديث الصامت التلقائي بالكامل (Zero-Click / Zero-Popup / Zero-UAC):
+    /// • يعمل تلقائياً في الخلفية بمجرد فتح أوتوكاد وكل 4 ساعات بدون أي تدخل من المستخدم
+    /// • يفحص version.json على GitHub Releases ويحمّل ملفات الـ DLL المحدّثة بصمت ويتحقق من سلامتها (MZ Header)
+    /// • يطلق مراقباً خفياً (0% CPU) ينتظر إغلاق أوتوكاد ويستبدل الـ DLL تلقائياً بدون أي نافذة أو Setup
+    /// • عند فتح أوتوكاد في المرة التالية يشتغل الإصدار الجديد مباشرةً!
+    /// </summary>
     public static class OnlineUpdateService
     {
-        private static bool _backgroundCheckDone = false;
+        private static readonly object _syncLock = new object();
+        private static bool _started = false;
+        private static bool _silentCheckRunning = false;
+        private static string _stagedVersion = "";
+        private static Timer _periodicTimer;
+
+        private static string LocalDataDir => Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "MepCadTool");
+
+        private static string UpdateLogPath => Path.Combine(LocalDataDir, "autoupdate_log.txt");
+        private static string AppliedMarkerPath => Path.Combine(LocalDataDir, "last_auto_update.txt");
+
+        public static string StagedVersion => _stagedVersion;
 
         public static bool IsNewerVersion(string currentVer, string remoteVer)
         {
@@ -48,12 +74,316 @@ namespace HvacDuctPlugin
             return s;
         }
 
+        private static void WriteUpdateLog(string message)
+        {
+            try
+            {
+                Directory.CreateDirectory(LocalDataDir);
+                string line = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {message}{Environment.NewLine}";
+                File.AppendAllText(UpdateLogPath, line, Encoding.UTF8);
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// نقطة تشغيل التحديث التلقائي الصامت — تُستدعى تلقائياً عند إقلاع أوتوكاد من PluginInit
+        /// </summary>
+        public static void StartSilentAutoUpdater()
+        {
+            lock (_syncLock)
+            {
+                if (_started) return;
+                _started = true;
+            }
+
+            // إذا كان التحديث قد اكتمل بصمت بعد الإغلاق السابق نكتب سطراً هادئاً في سطر الأوامر فقط
+            NotifyIfUpdatedOnLastClose();
+
+            if (string.IsNullOrWhiteSpace(LicenseConfig.UpdateManifestUrl))
+            {
+                WriteUpdateLog("Silent updater skipped: UpdateManifestUrl is empty.");
+                return;
+            }
+
+            // أول فحص صامت بعد 5 ثوانٍ من فتح أوتوكاد، ثم كل 4 ساعات تلقائياً
+            _periodicTimer = new Timer(
+                _ => { var ignored = RunSilentBackgroundUpdateCycleAsync(); },
+                null,
+                TimeSpan.FromSeconds(5),
+                TimeSpan.FromHours(4));
+        }
+
+        public static void StopBackgroundTimer()
+        {
+            try
+            {
+                _periodicTimer?.Dispose();
+                _periodicTimer = null;
+            }
+            catch { }
+        }
+
+        public static void CheckQuietlyOnStartupAsync()
+        {
+            StartSilentAutoUpdater();
+        }
+
+        private static void NotifyIfUpdatedOnLastClose()
+        {
+            try
+            {
+                if (!File.Exists(AppliedMarkerPath)) return;
+                string ver = (File.ReadAllText(AppliedMarkerPath, Encoding.UTF8) ?? "").Trim();
+                File.Delete(AppliedMarkerPath);
+                if (!string.IsNullOrEmpty(ver))
+                {
+                    WriteUpdateLog($"Previous silent update confirmed live: v{ver} (Running v{LicenseConfig.CurrentVersion}).");
+                    var doc = AcadApp.DocumentManager?.MdiActiveDocument;
+                    doc?.Editor?.WriteMessage($"\n[MEP CAD Tool] Updated automatically to v{LicenseConfig.CurrentVersion}.\n");
+                }
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// دورة الفحص والتحميل والتجهيز الصامتة بالكامل في الخلفية
+        /// </summary>
+        public static async Task<bool> RunSilentBackgroundUpdateCycleAsync()
+        {
+            lock (_syncLock)
+            {
+                if (_silentCheckRunning) return false;
+                _silentCheckRunning = true;
+            }
+
+            try
+            {
+                var res = await FetchManifestAsync().ConfigureAwait(false);
+                if (!res.Ok || res.Manifest == null)
+                {
+                    WriteUpdateLog($"Silent check skipped/offline: {res.Error}");
+                    return false;
+                }
+
+                RemoteUpdateManifest m = res.Manifest;
+                if (!IsNewerVersion(LicenseConfig.CurrentVersion, m.Version))
+                {
+                    WriteUpdateLog($"Up to date (Installed v{LicenseConfig.CurrentVersion}, Remote v{m.Version}).");
+                    return false;
+                }
+
+                if (string.Equals(_stagedVersion, m.Version, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+
+                string contentsRoot = ResolveBundleContentsDir();
+                if (string.IsNullOrEmpty(contentsRoot) || !Directory.Exists(contentsRoot))
+                {
+                    WriteUpdateLog("Cannot locate bundle Contents directory.");
+                    return false;
+                }
+
+                // تحديد ملفات الـ DLL المطلوب تحديثها بناءً على المجلدات الموجودة داخل الحزمة
+                var targets = new List<(string SubFolder, string Url)>();
+                if (!string.IsNullOrWhiteSpace(m.Dll2020Url) && Directory.Exists(Path.Combine(contentsRoot, "2020_2024")))
+                    targets.Add(("2020_2024", m.Dll2020Url));
+                if (!string.IsNullOrWhiteSpace(m.Dll2025Url) && Directory.Exists(Path.Combine(contentsRoot, "2025_2026")))
+                    targets.Add(("2025_2026", m.Dll2025Url));
+                if (!string.IsNullOrWhiteSpace(m.Dll2027Url) && Directory.Exists(Path.Combine(contentsRoot, "2027")))
+                    targets.Add(("2027", m.Dll2027Url));
+
+                if (targets.Count == 0)
+                {
+                    WriteUpdateLog($"New version v{m.Version} detected, but version.json has no direct DLL URLs yet.");
+                    return false;
+                }
+
+                string safeVer = Regex.Replace(m.Version ?? "latest", @"[^0-9A-Za-z._\-]", "");
+                string stageDir = Path.Combine(LocalDataDir, "SilentStage", safeVer);
+                if (Directory.Exists(stageDir))
+                {
+                    try { Directory.Delete(stageDir, true); } catch { }
+                }
+                Directory.CreateDirectory(stageDir);
+
+                var stagedPairs = new List<(string SrcDll, string DstDll)>();
+                foreach (var t in targets)
+                {
+                    string subStage = Path.Combine(stageDir, t.SubFolder);
+                    Directory.CreateDirectory(subStage);
+                    string stagedDll = Path.Combine(subStage, "HvacDuctPlugin.dll");
+                    string targetDll = Path.Combine(contentsRoot, t.SubFolder, "HvacDuctPlugin.dll");
+
+                    bool ok = await DownloadAndValidateDllAsync(t.Url, stagedDll).ConfigureAwait(false);
+                    if (ok)
+                    {
+                        stagedPairs.Add((stagedDll, targetDll));
+                    }
+                    else
+                    {
+                        WriteUpdateLog($"Download/validation failed for {t.SubFolder} ({t.Url}). Aborting silent swap.");
+                        return false;
+                    }
+                }
+
+                if (stagedPairs.Count == 0)
+                    return false;
+
+                if (LaunchHiddenSwapWatcher(m.Version, stageDir, stagedPairs))
+                {
+                    _stagedVersion = m.Version;
+                    WriteUpdateLog($"Silent update v{m.Version} downloaded ({stagedPairs.Count} target DLLs) and armed for auto-apply on AutoCAD close.");
+                    return true;
+                }
+                return false;
+            }
+            catch (System.Exception ex)
+            {
+                WriteUpdateLog($"Silent background update error: {ex.Message}");
+                return false;
+            }
+            finally
+            {
+                lock (_syncLock) { _silentCheckRunning = false; }
+            }
+        }
+
+        private static string ResolveBundleContentsDir()
+        {
+            try
+            {
+                string dllPath = Assembly.GetExecutingAssembly().Location;
+                if (!string.IsNullOrEmpty(dllPath))
+                {
+                    DirectoryInfo verDir = Directory.GetParent(dllPath);
+                    DirectoryInfo contentsDir = verDir?.Parent;
+                    if (contentsDir != null && string.Equals(contentsDir.Name, "Contents", StringComparison.OrdinalIgnoreCase))
+                        return contentsDir.FullName;
+                }
+            }
+            catch { }
+
+            string defPath = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                "Autodesk", "ApplicationPlugins", "HvacDuctTool.bundle", "Contents");
+            return Directory.Exists(defPath) ? defPath : "";
+        }
+
+        private static async Task<bool> DownloadAndValidateDllAsync(string url, string destPath)
+        {
+            try
+            {
+#if NETFRAMEWORK
+                ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+#endif
+                string sep = url.Contains("?") ? "&" : "?";
+                string freshUrl = $"{url}{sep}t={DateTime.UtcNow.Ticks}";
+
+                var handler = new HttpClientHandler { AllowAutoRedirect = true };
+                using (var client = new HttpClient(handler) { Timeout = TimeSpan.FromMinutes(3) })
+                {
+                    client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", $"MepCadTool/{LicenseConfig.CurrentVersion}");
+                    using (HttpResponseMessage resp = await client.GetAsync(freshUrl, HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false))
+                    {
+                        if (!resp.IsSuccessStatusCode) return false;
+                        using (Stream remote = await resp.Content.ReadAsStreamAsync().ConfigureAwait(false))
+                        using (FileStream fs = new FileStream(destPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, true))
+                        {
+                            await remote.CopyToAsync(fs).ConfigureAwait(false);
+                        }
+                    }
+                }
+
+                // التحقق الصارم من سلامة الـ DLL: حجم >= 50KB وترويسة PE صالحة ('M','Z') لمنع أي ملف تالف
+                var fi = new FileInfo(destPath);
+                if (!fi.Exists || fi.Length < 51200) return false;
+
+                byte[] hdr = new byte[2];
+                using (var fsCheck = new FileStream(destPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    if (fsCheck.Read(hdr, 0, 2) != 2) return false;
+                }
+                return hdr[0] == 0x4D && hdr[1] == 0x5A;
+            }
+            catch (System.Exception ex)
+            {
+                WriteUpdateLog($"DLL download error: {ex.Message}");
+                return false;
+            }
+        }
+
+        private static bool LaunchHiddenSwapWatcher(
+            string targetVersion,
+            string stageDir,
+            List<(string SrcDll, string DstDll)> pairs)
+        {
+            try
+            {
+                Directory.CreateDirectory(LocalDataDir);
+                int curPid = Process.GetCurrentProcess().Id;
+                string scriptPath = Path.Combine(LocalDataDir, "apply_silent_update.ps1");
+
+                string PsEsc(string p) => (p ?? "").Replace("'", "''");
+
+                var sb = new StringBuilder();
+                sb.AppendLine("$ErrorActionPreference = 'SilentlyContinue'");
+                sb.AppendLine($"$acadPid = {curPid}");
+                sb.AppendLine($"$logFile = '{PsEsc(UpdateLogPath)}'");
+                sb.AppendLine($"$markerFile = '{PsEsc(AppliedMarkerPath)}'");
+                sb.AppendLine($"$stageDir = '{PsEsc(stageDir)}'");
+                sb.AppendLine("function Log($m) { Add-Content -Path $logFile -Value \"[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] [SWAP] $m\" -Encoding UTF8 }");
+                sb.AppendLine("try { Wait-Process -Id $acadPid -ErrorAction SilentlyContinue } catch {}");
+                sb.AppendLine("Start-Sleep -Milliseconds 1400");
+                sb.AppendLine("$allOk = $true");
+
+                foreach (var pair in pairs)
+                {
+                    sb.AppendLine($"$src = '{PsEsc(pair.SrcDll)}'");
+                    sb.AppendLine($"$dst = '{PsEsc(pair.DstDll)}'");
+                    sb.AppendLine("$copied = $false");
+                    sb.AppendLine("for ($i = 0; $i -lt 25; $i++) {");
+                    sb.AppendLine("  try {");
+                    sb.AppendLine("    if (Test-Path $src) {");
+                    sb.AppendLine("      Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop");
+                    sb.AppendLine("      $copied = $true");
+                    sb.AppendLine("      break");
+                    sb.AppendLine("    }");
+                    sb.AppendLine("  } catch {");
+                    sb.AppendLine("    Start-Sleep -Milliseconds 1200");
+                    sb.AppendLine("  }");
+                    sb.AppendLine("}");
+                    sb.AppendLine("if ($copied) { Log \"Updated: $dst\" } else { $allOk = $false; Log \"Skipped/Locked: $dst\" }");
+                }
+
+                sb.AppendLine($"if ($allOk) {{ Set-Content -Path $markerFile -Value '{PsEsc(targetVersion)}' -Encoding UTF8; Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue; Log 'Silent update v{PsEsc(targetVersion)} applied cleanly.' }}");
+
+                File.WriteAllText(scriptPath, sb.ToString(), new UTF8Encoding(false));
+
+                var psi = new ProcessStartInfo
+                {
+                    FileName = "powershell.exe",
+                    Arguments = $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{scriptPath}\"",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    WindowStyle = ProcessWindowStyle.Hidden
+                };
+                Process.Start(psi);
+                return true;
+            }
+            catch (System.Exception ex)
+            {
+                WriteUpdateLog($"Failed to arm hidden swap watcher: {ex.Message}");
+                return false;
+            }
+        }
+
         public static async Task<(bool Ok, RemoteUpdateManifest Manifest, string Error)> FetchManifestAsync()
         {
             string url = (LicenseConfig.UpdateManifestUrl ?? "").Trim();
             if (string.IsNullOrWhiteSpace(url))
             {
-                return (false, null, "Update server URL is not configured yet (رابط التحديث غير مضبوط بعد في LicenseConfig.cs أو GitHub Actions).");
+                return (false, null, "Update server URL is empty.");
             }
 
             try
@@ -70,19 +400,22 @@ namespace HvacDuctPlugin
                     client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", $"MepCadTool/{LicenseConfig.CurrentVersion}");
                     client.DefaultRequestHeaders.TryAddWithoutValidation("Cache-Control", "no-cache");
 
-                    HttpResponseMessage resp = await client.GetAsync(freshUrl);
+                    HttpResponseMessage resp = await client.GetAsync(freshUrl).ConfigureAwait(false);
                     if (!resp.IsSuccessStatusCode)
                     {
                         return (false, null, $"Update server returned HTTP {(int)resp.StatusCode} ({resp.ReasonPhrase}).");
                     }
 
-                    string json = await resp.Content.ReadAsStringAsync();
+                    string json = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
                     var m = new RemoteUpdateManifest
                     {
                         Version = ExtractJsonString(json, "version"),
                         ReleaseDate = ExtractJsonString(json, "releaseDate"),
                         Notes = ExtractJsonString(json, "notes"),
-                        InstallerUrl = ExtractJsonString(json, "installerUrl")
+                        InstallerUrl = ExtractJsonString(json, "installerUrl"),
+                        Dll2020Url = ExtractJsonString(json, "dll2020Url"),
+                        Dll2025Url = ExtractJsonString(json, "dll2025Url"),
+                        Dll2027Url = ExtractJsonString(json, "dll2027Url")
                     };
 
                     if (string.IsNullOrWhiteSpace(m.Version))
@@ -164,41 +497,10 @@ namespace HvacDuctPlugin
             var psi = new ProcessStartInfo
             {
                 FileName = installerExePath,
-                Arguments = "/CLOSEAPPLICATIONS /RESTARTAPPLICATIONS",
+                Arguments = "/VERYSILENT /NORESTART /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS",
                 UseShellExecute = true
             };
             Process.Start(psi);
-        }
-
-        /// <summary>
-        /// فحص صامت مرة واحدة في الخلفية عند تشغيل أوتوكاد؛ لا يزعج المستخدم إلا إذا وُجد إصدار أحدث فعلاً
-        /// </summary>
-        public static async void CheckQuietlyOnStartupAsync()
-        {
-            if (_backgroundCheckDone) return;
-            _backgroundCheckDone = true;
-
-            if (string.IsNullOrWhiteSpace(LicenseConfig.UpdateManifestUrl))
-                return;
-
-            try
-            {
-                await Task.Delay(4000);
-                var res = await FetchManifestAsync();
-                if (res.Ok && res.Manifest != null && IsNewerVersion(LicenseConfig.CurrentVersion, res.Manifest.Version))
-                {
-                    System.Windows.Application.Current?.Dispatcher?.Invoke(() =>
-                    {
-                        try
-                        {
-                            var dlg = new AutoUpdateDialog(res.Manifest);
-                            AcadApp.ShowModalWindow(dlg);
-                        }
-                        catch { }
-                    });
-                }
-            }
-            catch { }
         }
 
         private static string ExtractJsonString(string json, string key)
@@ -217,17 +519,14 @@ namespace HvacDuctPlugin
     }
 
     // =========================================================================
-    // نافذة التحديث التلقائي (WPF Dark UI — فحص، عرض الملاحظات، تحميل بشريط تقدم، وتثبيت فوري)
+    // نافذة حالة التحديث التلقائي الصامت (تفتح فقط إذا ضغط المستخدم على زر Update يدوياً)
     // =========================================================================
     public class AutoUpdateDialog : Window
     {
         private readonly TextBlock _lblStatus;
         private readonly TextBlock _lblVersions;
         private readonly TextBox _txtNotes;
-        private readonly ProgressBar _progressBar;
-        private readonly TextBlock _lblProgress;
         private readonly Button _btnCheck;
-        private readonly Button _btnDownload;
         private readonly Button _btnClose;
 
         private RemoteUpdateManifest _latestManifest;
@@ -237,10 +536,10 @@ namespace HvacDuctPlugin
         {
             _latestManifest = preloadedManifest;
 
-            Title = "MEP CAD Tool — Online Auto-Updater (تحديث الأداة أونلاين)";
-            Width = 540;
+            Title = "MEP CAD Tool — Silent Auto-Update Status";
+            Width = 520;
             SizeToContent = SizeToContent.Height;
-            MinWidth = 490;
+            MinWidth = 480;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
             ResizeMode = ResizeMode.NoResize;
             Background = new WpfSolidColorBrush(WpfColor.FromRgb(22, 26, 32));
@@ -250,16 +549,16 @@ namespace HvacDuctPlugin
 
             root.Children.Add(new TextBlock
             {
-                Text = "MEP CAD Tool — Cloud Update Center (تحديث البرنامج)",
-                FontSize = 16.5,
+                Text = "MEP CAD Tool — Automatic Background Updater",
+                FontSize = 16,
                 FontWeight = FontWeights.Bold,
                 Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(105, 210, 255))
             });
 
             _lblVersions = new TextBlock
             {
-                Text = $"Installed Version (الإصدار المثبّت حالياً): v{LicenseConfig.CurrentVersion}",
-                FontSize = 12.5,
+                Text = $"Installed Version: v{LicenseConfig.CurrentVersion}  |  Auto-Update: ACTIVE (تلقائي بالخلفية)",
+                FontSize = 12,
                 Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(210, 225, 240)),
                 Margin = new Thickness(0, 6, 0, 10)
             };
@@ -276,8 +575,8 @@ namespace HvacDuctPlugin
             };
             _lblStatus = new TextBlock
             {
-                Text = "Checking update server for latest release...",
-                FontSize = 12.5,
+                Text = "جاري الفحص والتحديث التلقائي في الخلفية...",
+                FontSize = 12.2,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(255, 215, 110)),
                 TextWrapping = TextWrapping.Wrap
@@ -285,17 +584,9 @@ namespace HvacDuctPlugin
             statusBorder.Child = _lblStatus;
             root.Children.Add(statusBorder);
 
-            root.Children.Add(new TextBlock
-            {
-                Text = "What's New / Release Notes (ما الجديد في التحديث):",
-                FontSize = 12,
-                Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(185, 205, 225)),
-                Margin = new Thickness(0, 0, 0, 4)
-            });
-
             _txtNotes = new TextBox
             {
-                Height = 115,
+                Height = 105,
                 IsReadOnly = true,
                 TextWrapping = TextWrapping.Wrap,
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
@@ -307,173 +598,93 @@ namespace HvacDuctPlugin
             };
             root.Children.Add(_txtNotes);
 
-            _progressBar = new ProgressBar
-            {
-                Height = 14,
-                Minimum = 0,
-                Maximum = 100,
-                Value = 0,
-                Margin = new Thickness(0, 12, 0, 4),
-                Background = new WpfSolidColorBrush(WpfColor.FromRgb(38, 44, 54)),
-                Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(45, 180, 110)),
-                Visibility = System.Windows.Visibility.Collapsed
-            };
-            root.Children.Add(_progressBar);
-
-            _lblProgress = new TextBlock
-            {
-                FontSize = 11.5,
-                Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(140, 235, 185)),
-                Margin = new Thickness(0, 0, 0, 10),
-                Visibility = System.Windows.Visibility.Collapsed
-            };
-            root.Children.Add(_lblProgress);
-
             var btnRow = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
                 HorizontalAlignment = HorizontalAlignment.Right,
-                Margin = new Thickness(0, 6, 0, 0)
+                Margin = new Thickness(0, 12, 0, 0)
             };
 
-            _btnCheck = MakeBtn("Check Again (إعادة الفحص)", 160, WpfColor.FromRgb(55, 95, 145));
-            _btnCheck.Margin = new Thickness(0, 0, 8, 0);
-            _btnCheck.Click += async (s, e) => await RunCheckAsync();
+            _btnCheck = new Button
+            {
+                Content = "Check & Sync Now (فحص ومزامنة الآن)",
+                Width = 225,
+                Height = 34,
+                Margin = new Thickness(0, 0, 8, 0),
+                Background = new WpfSolidColorBrush(WpfColor.FromRgb(35, 150, 105)),
+                Foreground = WpfBrushes.White,
+                FontWeight = FontWeights.Bold,
+                BorderThickness = new Thickness(0)
+            };
+            _btnCheck.Click += async (s, e) => await RunSilentSyncCheckAsync();
 
-            _btnDownload = MakeBtn("Download & Update (تحديث الآن)", 215, WpfColor.FromRgb(35, 160, 95));
-            _btnDownload.Margin = new Thickness(0, 0, 8, 0);
-            _btnDownload.IsEnabled = false;
-            _btnDownload.Click += OnDownloadClick;
-
-            _btnClose = MakeBtn("Close", 80, WpfColor.FromRgb(75, 82, 94));
-            _btnClose.IsCancel = true;
+            _btnClose = new Button
+            {
+                Content = "Close",
+                Width = 80,
+                Height = 34,
+                Background = new WpfSolidColorBrush(WpfColor.FromRgb(75, 82, 94)),
+                Foreground = WpfBrushes.White,
+                FontWeight = FontWeights.Bold,
+                BorderThickness = new Thickness(0),
+                IsCancel = true
+            };
             _btnClose.Click += (s, e) => Close();
 
             btnRow.Children.Add(_btnCheck);
-            btnRow.Children.Add(_btnDownload);
             btnRow.Children.Add(_btnClose);
             root.Children.Add(btnRow);
 
             Content = root;
 
-            Loaded += async (s, e) =>
-            {
-                if (_latestManifest != null)
-                    DisplayManifest(_latestManifest);
-                else
-                    await RunCheckAsync();
-            };
+            Loaded += async (s, e) => await RunSilentSyncCheckAsync();
         }
 
-        private Button MakeBtn(string txt, double w, WpfColor bg) => new Button
-        {
-            Content = txt,
-            Width = w,
-            Height = 36,
-            Background = new WpfSolidColorBrush(bg),
-            Foreground = WpfBrushes.White,
-            FontWeight = FontWeights.Bold,
-            BorderThickness = new Thickness(0)
-        };
-
-        private async Task RunCheckAsync()
+        private async Task RunSilentSyncCheckAsync()
         {
             if (_isBusy) return;
             _isBusy = true;
             _btnCheck.IsEnabled = false;
-            _btnDownload.IsEnabled = false;
             _lblStatus.Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(255, 215, 110));
-            _lblStatus.Text = "Connecting to cloud update server... (جاري الاتصال بالسيرفر للبحث عن تحديثات)";
+            _lblStatus.Text = "جاري فحص أحدث إصدار على السحابة وتجهيزه تلقائياً...";
 
             var res = await OnlineUpdateService.FetchManifestAsync();
-            _isBusy = false;
-            _btnCheck.IsEnabled = true;
-
             if (!res.Ok || res.Manifest == null)
             {
                 _lblStatus.Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(255, 145, 115));
                 _lblStatus.Text = res.Error;
-                _txtNotes.Text = "Make sure you are connected to the internet and UpdateManifestUrl points to your GitHub Releases version.json.";
+                _txtNotes.Text = "تأكد من الاتصال بالإنترنت.";
+                _btnCheck.IsEnabled = true;
+                _isBusy = false;
                 return;
             }
 
             _latestManifest = res.Manifest;
-            DisplayManifest(_latestManifest);
-        }
+            _lblVersions.Text = $"Installed: v{LicenseConfig.CurrentVersion}   →   Latest on Cloud: v{_latestManifest.Version} ({_latestManifest.ReleaseDate})";
+            _txtNotes.Text = string.IsNullOrWhiteSpace(_latestManifest.Notes) ? "Automatic background update ready." : _latestManifest.Notes;
 
-        private void DisplayManifest(RemoteUpdateManifest m)
-        {
-            bool hasNewer = OnlineUpdateService.IsNewerVersion(LicenseConfig.CurrentVersion, m.Version);
-            _lblVersions.Text = $"Installed: v{LicenseConfig.CurrentVersion}   →   Latest on Server: v{m.Version}  ({m.ReleaseDate})";
-            _txtNotes.Text = string.IsNullOrWhiteSpace(m.Notes) ? "Performance improvements, bug fixes, and new MEP features." : m.Notes;
-
-            if (hasNewer)
+            if (OnlineUpdateService.IsNewerVersion(LicenseConfig.CurrentVersion, _latestManifest.Version))
             {
-                _lblStatus.Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(120, 240, 165));
-                _lblStatus.Text = $"New Update Available: v{m.Version}! Click 'Download & Update' to upgrade automatically (يوجد إصدار جديد متاح).";
-                _btnDownload.IsEnabled = !string.IsNullOrWhiteSpace(m.InstallerUrl);
+                bool staged = await OnlineUpdateService.RunSilentBackgroundUpdateCycleAsync();
+                if (staged)
+                {
+                    _lblStatus.Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(120, 240, 165));
+                    _lblStatus.Text = $"✅ تم تحميل الإصدار v{_latestManifest.Version} تلقائياً بالخلفية — سيُطبّق فوراً عند إغلاق أوتوكاد بدون أي تنزيل أو تثبيت يدوي!";
+                }
+                else
+                {
+                    _lblStatus.Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(255, 185, 95));
+                    _lblStatus.Text = $"يوجد إصدار v{_latestManifest.Version}، لكن النسخة على السيرفر لا تحتوي روابط DLL المباشرة بعد.";
+                }
             }
             else
             {
                 _lblStatus.Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(135, 210, 255));
-                _lblStatus.Text = $"You are up to date! (v{LicenseConfig.CurrentVersion} هي أحدث نسخة متاحة حالياً).";
-                _btnDownload.IsEnabled = false;
+                _lblStatus.Text = $"✅ لديك أحدث إصدار (v{LicenseConfig.CurrentVersion}) — التحديث التلقائي الصامت يعمل بالخلفية.";
             }
-        }
 
-        private async void OnDownloadClick(object sender, RoutedEventArgs e)
-        {
-            if (_isBusy || _latestManifest == null || string.IsNullOrWhiteSpace(_latestManifest.InstallerUrl))
-                return;
-
-            _isBusy = true;
-            _btnCheck.IsEnabled = false;
-            _btnDownload.IsEnabled = false;
-            _progressBar.Visibility = System.Windows.Visibility.Visible;
-            _lblProgress.Visibility = System.Windows.Visibility.Visible;
-            _progressBar.Value = 0;
-            _lblProgress.Text = "Starting download...";
-
-            try
-            {
-                string exePath = await OnlineUpdateService.DownloadInstallerAsync(
-                    _latestManifest.InstallerUrl,
-                    _latestManifest.Version,
-                    (pct, msg) =>
-                    {
-                        Dispatcher.Invoke(() =>
-                        {
-                            _progressBar.Value = pct;
-                            _lblProgress.Text = msg;
-                        });
-                    });
-
-                _progressBar.Value = 100;
-                _lblProgress.Text = "Download complete! Launching updater... (اكتمل التحميل — جاري تشغيل التحديث)";
-
-                MessageBox.Show(
-                    $"Update v{_latestManifest.Version} downloaded successfully!\n\n" +
-                    "The installer will now open to upgrade the plugin automatically.\n" +
-                    "Please save your drawing and allow AutoCAD to close during installation so the new version loads cleanly.\n\n" +
-                    "(تم تحميل التحديث بنجاح — يرجى حفظ اللوحة والموافقة على إغلاق أوتوكاد لإتمام الترقية التلقائية).",
-                    "Ready to Install Update",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Information);
-
-                OnlineUpdateService.LaunchInstallerAndCloseHint(exePath);
-                Close();
-            }
-            catch (System.Exception ex)
-            {
-                _lblStatus.Foreground = new WpfSolidColorBrush(WpfColor.FromRgb(255, 130, 110));
-                _lblStatus.Text = $"Download failed: {ex.Message}";
-                _btnCheck.IsEnabled = true;
-                _btnDownload.IsEnabled = true;
-            }
-            finally
-            {
-                _isBusy = false;
-            }
+            _btnCheck.IsEnabled = true;
+            _isBusy = false;
         }
     }
 
