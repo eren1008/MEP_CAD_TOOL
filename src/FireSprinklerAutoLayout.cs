@@ -82,10 +82,16 @@ namespace HvacDuctPlugin
         public bool RisersPerPolyline { get; set; } = true;
         public List<int> PerPolylineRiserCounts { get; set; } = new List<int>();
 
-        // Obstacles / Barriers (حواجز اختيارية داخل الـ Polyline الكبير)
+        // Obstacles & Column Blocks (قراءة الأعمدة كبلوك مرة واحدة + حواجز اختيارية)
+        public bool AutoReadColumnBlocks { get; set; } = false;
+        public int ColumnBlockMatchMode { get; set; } = 0; // 0=Same Block Name, 1=Same Layer, 2=Window Select All
         public bool UseObstacles { get; set; } = false;
         public int ObstacleCount { get; set; } = 0;
         public double ObstacleClearanceMm { get; set; } = 250.0;
+
+        // Non-rectangular / Angled Polyline alignment & strict inside-boundary pipe routing
+        public bool AlignToPolylineAngle { get; set; } = true;
+        public bool StrictInsidePolylineRouting { get; set; } = true;
     }
 
     public class FireObstacleZone
@@ -96,6 +102,7 @@ namespace HvacDuctPlugin
         public double MaxX { get; set; }
         public double MaxY { get; set; }
         public double AreaM2 { get; set; }
+        public bool IsColumn { get; set; }
     }
 
     /// <summary>
@@ -182,6 +189,52 @@ namespace HvacDuctPlugin
                 if (d < minDist) minDist = d;
             }
             return minDist;
+        }
+
+        /// <summary>
+        /// يكتشف الزاوية السائدة لأطول أضلاع الـ Polyline (بوحدة الراديان ضمن [-45°, +45°)) لمحاذاة الشبكة والمواسير للأشكال المائلة وغير القائمة
+        /// </summary>
+        public static double DetectDominantEdgeAngleRad(List<Point2d> poly)
+        {
+            if (poly == null || poly.Count < 3) return 0.0;
+            var binWeight = new Dictionary<int, double>();
+            var binSumSin = new Dictionary<int, double>();
+            var binSumCos = new Dictionary<int, double>();
+
+            int n = poly.Count;
+            double quarterPi = Math.PI * 0.25;
+            double halfPi = Math.PI * 0.5;
+
+            for (int i = 0; i < n; i++)
+            {
+                Point2d a = poly[i];
+                Point2d b = poly[(i + 1) % n];
+                double dx = b.X - a.X;
+                double dy = b.Y - a.Y;
+                double len = Math.Sqrt(dx * dx + dy * dy);
+                if (len < 1e-4) continue;
+
+                double ang = Math.Atan2(dy, dx);
+                while (ang >= quarterPi) ang -= halfPi;
+                while (ang < -quarterPi) ang += halfPi;
+
+                int bin = (int)Math.Round((ang * 180.0 / Math.PI) * 2.0);
+                if (!binWeight.ContainsKey(bin))
+                {
+                    binWeight[bin] = 0.0;
+                    binSumSin[bin] = 0.0;
+                    binSumCos[bin] = 0.0;
+                }
+                binWeight[bin] += len;
+                binSumSin[bin] += len * Math.Sin(ang * 4.0);
+                binSumCos[bin] += len * Math.Cos(ang * 4.0);
+            }
+
+            if (binWeight.Count == 0) return 0.0;
+            int bestBin = binWeight.OrderByDescending(kv => kv.Value).First().Key;
+            double avgAng = Math.Atan2(binSumSin[bestBin], binSumCos[bestBin]) * 0.25;
+            if (Math.Abs(avgAng) < (0.6 * Math.PI / 180.0)) return 0.0;
+            return avgAng;
         }
 
         private static double PointToSegmentDist(Point2d p, Point2d a, Point2d b)
@@ -662,6 +715,9 @@ namespace HvacDuctPlugin
         private readonly CheckBox _chkDoubleLine;
         private readonly CheckBox _chkZcvTdv;
         private readonly CheckBox _chkSummary;
+        private readonly CheckBox _chkAlignAngle;
+        private readonly CheckBox _chkAutoColBlocks;
+        private readonly ComboBox _cmbColMatchMode;
         private readonly CheckBox _chkUseObstacles;
         private readonly TextBox _txtObstacleCount;
         private readonly TextBox _txtObstacleClearance;
@@ -900,15 +956,17 @@ namespace HvacDuctPlugin
             _chkDoubleLine = MakeCheckBox("Draw Pipes as Double-Line (إلغاء التحديد = Single-Line أحمر نظيف بالأقطار)", false);
             _chkZcvTdv = MakeCheckBox("Place ZCV on each Riser Feed Main & TDV DN25 at Farthest Sprinkler", true);
             _chkCoverage = MakeCheckBox("Show Sprinkler Coverage Circles", false);
+            _chkAlignAngle = MakeCheckBox("Respect Non-Rectangular Polyline & Auto-Align Angle (احترام حدود الأشكال غير القائمة والانحراف معها)", true);
             _chkSummary = MakeCheckBox("Insert Multi-Riser Calculation & Zone Schedule Box", true);
             chkPanel.Children.Add(_chkPipes);
             chkPanel.Children.Add(_chkDoubleLine);
             chkPanel.Children.Add(_chkZcvTdv);
+            chkPanel.Children.Add(_chkAlignAngle);
             chkPanel.Children.Add(_chkCoverage);
             chkPanel.Children.Add(_chkSummary);
             root.Children.Add(chkPanel);
 
-            // بند جديد اختياري: حواجز (Obstacles / Barriers) داخل الـ Polyline الكبير
+            // بند الأعمدة كبلوك مرة واحدة + الحواجز الاختيارية داخل الـ Polyline
             var obsBorder = new Border
             {
                 Background = new SolidColorBrush(WpfColor.FromRgb(42, 34, 24)),
@@ -921,29 +979,44 @@ namespace HvacDuctPlugin
             var obsStack = new StackPanel();
             obsStack.Children.Add(new TextBlock
             {
-                Text = "🚧 حواجز / Obstacles (اختياري — مناطق ممنوع المرور فوقها داخل الـ Polyline)",
+                Text = "🚧 الأعمدة كبلوك والحواجز / Column Blocks & Obstacles (اختياري)",
                 FontWeight = FontWeights.Bold,
                 FontSize = 12.2,
                 Foreground = new SolidColorBrush(WpfColor.FromRgb(255, 200, 95)),
                 Margin = new Thickness(0, 0, 0, 4)
             });
 
-            _chkUseObstacles = MakeCheckBox("تفعيل الحواجز (الالتفاف حولها بكيعان 90° ومنع الرشاشات والمواسير فوقها)", false);
-            obsStack.Children.Add(_chkUseObstacles);
+            _chkAutoColBlocks = MakeCheckBox("قراءة الأعمدة كبلوك مرة واحدة (اختيار بلوك عمود واحد ← يقرأ كل الأعمدة داخل الـ Polyline تلقائياً)", false);
+            obsStack.Children.Add(_chkAutoColBlocks);
 
-            var obsGrid = new Grid { Margin = new Thickness(0, 4, 0, 0) };
+            var obsGrid = new Grid { Margin = new Thickness(0, 4, 0, 4) };
             obsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(250) });
             obsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
+            _cmbColMatchMode = new ComboBox { Height = 26, IsEnabled = false };
+            _cmbColMatchMode.Items.Add("Same Block Name — كل الأعمدة بنفس اسم البلوك (ضغطة واحدة)");
+            _cmbColMatchMode.Items.Add("Same Layer — كل البلوكات على نفس طبقة العمود (ضغطة واحدة)");
+            _cmbColMatchMode.Items.Add("Window Select All — تحديد كل الأعمدة والحواجز بنافذة واحدة");
+            _cmbColMatchMode.SelectedIndex = 0;
+            AddFormRow(obsGrid, 0, "طريقة قراءة الأعمدة (Column Mode):", _cmbColMatchMode);
+
+            _chkUseObstacles = MakeCheckBox("حواجز إضافية بالعدد (مناور / غرف / فتحات — Polyline أو Circle أو Block)", false);
+            obsStack.Children.Add(obsGrid);
+            obsStack.Children.Add(_chkUseObstacles);
+
+            var obsGrid2 = new Grid { Margin = new Thickness(0, 4, 0, 0) };
+            obsGrid2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(250) });
+            obsGrid2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
             _txtObstacleCount = MakeInputBox("1");
             _txtObstacleCount.IsEnabled = false;
-            AddFormRow(obsGrid, 0, "عدد الحواجز (Number of Obstacles 1-50):", _txtObstacleCount);
+            AddFormRow(obsGrid2, 0, "عدد الحواجز الإضافية (1-50):", _txtObstacleCount);
 
             _txtObstacleClearance = MakeInputBox("250");
             _txtObstacleClearance.IsEnabled = false;
-            AddFormRow(obsGrid, 1, "مسافة الأمان حول الحاجز (Clearance mm):", _txtObstacleClearance);
+            AddFormRow(obsGrid2, 1, "مسافة الأمان حول العمود/الحاجز (mm):", _txtObstacleClearance);
 
-            obsStack.Children.Add(obsGrid);
+            obsStack.Children.Add(obsGrid2);
             obsBorder.Child = obsStack;
             root.Children.Add(obsBorder);
 
@@ -991,18 +1064,21 @@ namespace HvacDuctPlugin
             _txtSubMainSpacing.TextChanged += (s, e) => RecalculateLive();
             _chkPipes.Checked += (s, e) => UpdateGenerateButtonLabel();
             _chkPipes.Unchecked += (s, e) => UpdateGenerateButtonLabel();
-            _chkUseObstacles.Checked += (s, e) =>
+            Action syncObsControls = () =>
             {
-                _txtObstacleCount.IsEnabled = true;
-                _txtObstacleClearance.IsEnabled = true;
+                bool colOn = _chkAutoColBlocks.IsChecked == true;
+                bool obsOn = _chkUseObstacles.IsChecked == true;
+                _cmbColMatchMode.IsEnabled = colOn;
+                _txtObstacleCount.IsEnabled = obsOn;
+                _txtObstacleClearance.IsEnabled = colOn || obsOn;
                 UpdateGenerateButtonLabel();
             };
-            _chkUseObstacles.Unchecked += (s, e) =>
-            {
-                _txtObstacleCount.IsEnabled = false;
-                _txtObstacleClearance.IsEnabled = false;
-                UpdateGenerateButtonLabel();
-            };
+            _chkAutoColBlocks.Checked += (s, e) => syncObsControls();
+            _chkAutoColBlocks.Unchecked += (s, e) => syncObsControls();
+            _chkUseObstacles.Checked += (s, e) => syncObsControls();
+            _chkUseObstacles.Unchecked += (s, e) => syncObsControls();
+            _chkAlignAngle.Checked += (s, e) => RecalculateLive();
+            _chkAlignAngle.Unchecked += (s, e) => RecalculateLive();
 
             UpdateGenerateButtonLabel();
             RecalculateLive();
@@ -1072,7 +1148,7 @@ namespace HvacDuctPlugin
         private void UpdateGenerateButtonLabel()
         {
             if (_btnGenerate == null) return;
-            bool hasObs = _chkUseObstacles != null && _chkUseObstacles.IsChecked == true;
+            bool hasObs = (_chkUseObstacles != null && _chkUseObstacles.IsChecked == true) || (_chkAutoColBlocks != null && _chkAutoColBlocks.IsChecked == true);
             if (_chkPipes.IsChecked == true)
             {
                 if (hasObs)
@@ -1248,9 +1324,11 @@ namespace HvacDuctPlugin
             LatestCalculations = new List<SprinklerGridCalculation>(_polylines.Count);
             bool anyTooMany = false;
             long maxEst = 0;
+            bool alignAngle = _chkAlignAngle == null || _chkAlignAngle.IsChecked == true;
             foreach (var pl in _polylines)
             {
-                var gc = SprinklerPolygonCalculator.ComputeGridExactSpacingAligned(pl, maxSx, maxSy, 0.0, _mmPerDrwUnit);
+                double polyAng = alignAngle ? SprinklerPolygonCalculator.DetectDominantEdgeAngleRad(pl) : 0.0;
+                var gc = SprinklerPolygonCalculator.ComputeGridExactSpacingAligned(pl, maxSx, maxSy, polyAng, _mmPerDrwUnit);
                 LatestCalculations.Add(gc);
                 if (gc.TooManySprinklers)
                 {
@@ -1395,6 +1473,10 @@ namespace HvacDuctPlugin
             SelectedOptions.PipeLabelUnit = (FirePipeLabelUnit)Math.Max(0, Math.Min(2, _cmbPipeLabelUnit.SelectedIndex));
             SelectedOptions.LabelEveryPipeSegment = true;
             SelectedOptions.SplitAxisMode = Math.Max(0, _cmbSplitMode.SelectedIndex);
+            SelectedOptions.AlignToPolylineAngle = _chkAlignAngle == null || _chkAlignAngle.IsChecked == true;
+            SelectedOptions.StrictInsidePolylineRouting = true;
+            SelectedOptions.AutoReadColumnBlocks = _chkAutoColBlocks != null && _chkAutoColBlocks.IsChecked == true;
+            SelectedOptions.ColumnBlockMatchMode = _cmbColMatchMode != null ? Math.Max(0, _cmbColMatchMode.SelectedIndex) : 0;
             SelectedOptions.UseObstacles = _chkUseObstacles != null && _chkUseObstacles.IsChecked == true;
             SelectedOptions.ObstacleCount = SelectedOptions.UseObstacles
                 ? Math.Max(1, Math.Min(50, (int)Math.Round(ParseDouble(_txtObstacleCount.Text, 1.0))))
@@ -1435,11 +1517,17 @@ namespace HvacDuctPlugin
         {
             public List<FireObstacleZone> Obstacles { get; } = new List<FireObstacleZone>();
             public List<Point2d> OuterPoly { get; set; }
+            public bool StrictInsidePoly { get; set; } = true;
+            public double WallInsetDrw { get; set; }
             public double ClearanceDrw { get; set; }
             public double LaneStepDrw { get; set; }
+            public Vector3d AxisU { get; set; } = Vector3d.XAxis;
+            public Vector3d AxisN { get; set; } = Vector3d.YAxis;
             public Dictionary<long, int> LaneCounters { get; } = new Dictionary<long, int>();
             public int BypassCount { get; set; }
+            public FireZoneAStarGrid GridRouter { get; set; }
             public bool HasObstacles => Obstacles.Count > 0;
+            public bool NeedsRouting => HasObstacles || (StrictInsidePoly && OuterPoly != null && OuterPoly.Count >= 3);
         }
 
         [CommandMethod("AUTO_SPRINKLER_LAYOUT")]
@@ -1549,26 +1637,126 @@ namespace HvacDuctPlugin
 
                 units = DrawingUnitContext.FromMmPerUnit(opt.MmPerDrawingUnit, opt.DrawingUnitLabel);
 
-                // 3.5 اختيار الحواجز (اختياري) — يمنع وضع رشاشات داخلها ويلف المواسير حولها بكيعان 90° نظيفة
+                // 3.5 قراءة الأعمدة كبلوك مرة واحدة + الحواجز الإضافية الاختيارية
                 var obstacles = new List<FireObstacleZone>();
-                int removedByObstacles = 0;
+                int colBlocksRead = 0;
+                int nudgedByCols = 0;
+                int removedByBarriers = 0;
 
+                // [أ] قراءة الأعمدة كبلوك دفعة واحدة (ضغطة واحدة على عمود واحد أو نافذة تحديد واحدة)
+                if (opt.AutoReadColumnBlocks)
+                {
+                    if (opt.ColumnBlockMatchMode == 2)
+                    {
+                        var pso = new PromptSelectionOptions
+                        {
+                            MessageForAdding = "\n[تحديد بنافذة] حدد جميع الأعمدة (Blocks) والحواجز (Polylines/Circles) دفعة واحدة ثم اضغط Enter: "
+                        };
+                        var sf = new SelectionFilter(new[]
+                        {
+                            new TypedValue((int)DxfCode.Start, "INSERT,LWPOLYLINE,CIRCLE,HATCH,SOLID")
+                        });
+                        PromptSelectionResult psr = ed.GetSelection(pso, sf);
+                        if (psr.Status == PromptStatus.Cancel) return;
+                        if (psr.Status == PromptStatus.OK && psr.Value != null)
+                        {
+                            using (Transaction tr = db.TransactionManager.StartTransaction())
+                            {
+                                foreach (SelectedObject so in psr.Value)
+                                {
+                                    if (so == null || so.ObjectId.IsNull || polyIds.Contains(so.ObjectId) || obstacleIds.Contains(so.ObjectId))
+                                        continue;
+                                    Entity ent = tr.GetObject(so.ObjectId, OpenMode.ForRead) as Entity;
+                                    if (TryExtractObstacleFromEntity(tr, ent, units, out var oz) &&
+                                        IsObstacleNearAnyPolyline(oz, polyList, units.MmToDrw(600.0)) &&
+                                        !IsDuplicateObstacle(obstacles, oz, units.MmToDrw(100.0)))
+                                    {
+                                        obstacles.Add(oz);
+                                        obstacleIds.Add(so.ObjectId);
+                                        if (oz.IsColumn) colBlocksRead++;
+                                        try { ent.Highlight(); } catch { }
+                                    }
+                                }
+                                tr.Commit();
+                            }
+                            ed.WriteMessage($"\n[تحديد بنافذة] تم قراءة {obstacles.Count} عمود/حاجز دفعة واحدة!");
+                        }
+                    }
+                    else
+                    {
+                        var peoCol = new PromptEntityOptions(
+                            "\nSelect ONE sample Column Block (اختر بلوك عمود واحد فقط — وسيقرأ كل الأعمدة المطابقة داخل المنطقة مرة واحدة، أو Enter للتخطي): ")
+                        {
+                            AllowNone = true
+                        };
+                        peoCol.SetRejectMessage("\nPlease select a BlockReference (بلوك عمود).");
+                        peoCol.AddAllowedClass(typeof(BlockReference), exactMatch: true);
+
+                        PromptEntityResult perCol = ed.GetEntity(peoCol);
+                        if (perCol.Status == PromptStatus.Cancel) return;
+                        if (perCol.Status == PromptStatus.OK)
+                        {
+                            string sampleBlkName = "";
+                            string sampleLayer = "";
+                            using (Transaction tr = db.TransactionManager.StartTransaction())
+                            {
+                                if (tr.GetObject(perCol.ObjectId, OpenMode.ForRead) is BlockReference sampleBr)
+                                {
+                                    sampleBlkName = GetEffectiveBlockName(tr, sampleBr);
+                                    sampleLayer = sampleBr.Layer ?? "0";
+                                }
+
+                                BlockTableRecord curSpace = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForRead);
+                                foreach (ObjectId oid in curSpace)
+                                {
+                                    if (oid.IsNull || oid.IsErased || polyIds.Contains(oid) || obstacleIds.Contains(oid))
+                                        continue;
+                                    if (!(tr.GetObject(oid, OpenMode.ForRead) is BlockReference candBr))
+                                        continue;
+
+                                    bool matched = opt.ColumnBlockMatchMode == 1
+                                        ? string.Equals(candBr.Layer ?? "", sampleLayer, StringComparison.OrdinalIgnoreCase)
+                                        : string.Equals(GetEffectiveBlockName(tr, candBr), sampleBlkName, StringComparison.OrdinalIgnoreCase);
+                                    if (!matched) continue;
+
+                                    if (TryExtractObstacleFromEntity(tr, candBr, units, out var oz) &&
+                                        IsObstacleNearAnyPolyline(oz, polyList, units.MmToDrw(600.0)) &&
+                                        !IsDuplicateObstacle(obstacles, oz, units.MmToDrw(100.0)))
+                                    {
+                                        oz.IsColumn = true;
+                                        obstacles.Add(oz);
+                                        obstacleIds.Add(oid);
+                                        colBlocksRead++;
+                                        try { candBr.Highlight(); } catch { }
+                                    }
+                                }
+                                tr.Commit();
+                            }
+
+                            string matchDesc = opt.ColumnBlockMatchMode == 1 ? $"الطبقة '{sampleLayer}'" : $"البلوك '{sampleBlkName}'";
+                            ed.WriteMessage($"\n[قراءة الأعمدة كبلوك مرة واحدة] ✅ تم قراءة {colBlocksRead} عمود من {matchDesc} داخل حدود المنطقة دفعة واحدة!");
+                        }
+                    }
+                }
+
+                // [ب] حواجز إضافية بالاختيار اليدوي (Polyline / Circle / BlockReference)
                 if (opt.UseObstacles && opt.ObstacleCount > 0)
                 {
-                    ed.WriteMessage($"\n[حواجز / Obstacles] اختر حتى {opt.ObstacleCount} حاجز (Polyline مغلق أو Circle) داخل المنطقة — أو اضغط Enter للاكتفاء:");
+                    ed.WriteMessage($"\n[حواجز / Obstacles] اختر حتى {opt.ObstacleCount} حاجز (Polyline مغلق أو Circle أو Block) — أو اضغط Enter للاكتفاء:");
                     for (int oi = 1; oi <= opt.ObstacleCount; oi++)
                     {
                         bool donePickingObstacles = false;
                         while (true)
                         {
                             var peoObs = new PromptEntityOptions(
-                                $"\nSelect Obstacle #{oi} of {opt.ObstacleCount} — closed Polyline or Circle (اختر الحاجز رقم {oi} — أو Enter للاكتفاء): ")
+                                $"\nSelect Obstacle #{oi} of {opt.ObstacleCount} — Polyline/Circle/Block (اختر الحاجز رقم {oi} — أو Enter للاكتفاء): ")
                             {
                                 AllowNone = true
                             };
-                            peoObs.SetRejectMessage("\nPlease select a closed Polyline or Circle for the obstacle.");
+                            peoObs.SetRejectMessage("\nPlease select a closed Polyline, Circle, or BlockReference.");
                             peoObs.AddAllowedClass(typeof(DbPolyline), exactMatch: true);
                             peoObs.AddAllowedClass(typeof(Circle), exactMatch: true);
+                            peoObs.AddAllowedClass(typeof(BlockReference), exactMatch: true);
 
                             PromptEntityResult perObs = ed.GetEntity(peoObs);
                             if (perObs.Status == PromptStatus.Cancel) return;
@@ -1594,32 +1782,10 @@ namespace HvacDuctPlugin
                             using (Transaction tr = db.TransactionManager.StartTransaction())
                             {
                                 Entity ent = tr.GetObject(perObs.ObjectId, OpenMode.ForRead) as Entity;
-                                List<Point2d> oPts = null;
-                                if (ent is DbPolyline opl && opl.NumberOfVertices >= 3)
+                                if (TryExtractObstacleFromEntity(tr, ent, units, out var oz))
                                 {
-                                    oPts = SprinklerPolygonCalculator.ExtractPolygonPoints(opl);
-                                }
-                                else if (ent is Circle oc && oc.Radius > 1e-4)
-                                {
-                                    oPts = new List<Point2d>(16);
-                                    for (int s = 0; s < 16; s++)
-                                    {
-                                        double ang = (2.0 * Math.PI * s) / 16.0;
-                                        oPts.Add(new Point2d(oc.Center.X + oc.Radius * Math.Cos(ang), oc.Center.Y + oc.Radius * Math.Sin(ang)));
-                                    }
-                                }
-
-                                if (oPts != null && oPts.Count >= 3)
-                                {
-                                    SprinklerPolygonCalculator.GetBounds(oPts, out double ox1, out double oy1, out double ox2, out double oy2);
-                                    double oArea = SprinklerPolygonCalculator.ComputeAreaM2(oPts) * units.MmPerDrawingUnit * units.MmPerDrawingUnit;
-                                    obsZone = new FireObstacleZone
-                                    {
-                                        Polygon = oPts,
-                                        MinX = ox1, MinY = oy1, MaxX = ox2, MaxY = oy2,
-                                        AreaM2 = oArea
-                                    };
-                                    ent.Highlight();
+                                    obsZone = oz;
+                                    try { ent.Highlight(); } catch { }
                                 }
                                 tr.Commit();
                             }
@@ -1634,31 +1800,62 @@ namespace HvacDuctPlugin
 
                         if (donePickingObstacles) break;
                     }
+                }
 
-                    // استبعاد أي رشاشات تقع داخل الحواجز (مع مسافة أمان 120مم) قبل التقسيم المتساوي على الصواعد
-                    if (obstacles.Count > 0)
+                // [ج] معالجة الرشاشات مع الأعمدة والحواجز قبل التقسيم المتساوي على الصواعد
+                if (obstacles.Count > 0)
+                {
+                    double colNudgeClr = Math.Max(units.MmToDrw(opt.ObstacleClearanceMm), units.MmToDrw(300.0));
+                    double barrierBuf = Math.Min(units.MmToDrw(opt.ObstacleClearanceMm), units.MmToDrw(120.0));
+                    var colOnly = obstacles.Where(o => o.IsColumn).ToList();
+                    var barrierOnly = obstacles.Where(o => !o.IsColumn).ToList();
+
+                    for (int ci = 0; ci < calcs.Count; ci++)
                     {
-                        double spkEdgeBuf = Math.Min(units.MmToDrw(opt.ObstacleClearanceMm), units.MmToDrw(120.0));
-                        for (int ci = 0; ci < calcs.Count; ci++)
-                        {
-                            var gc = calcs[ci];
-                            int before = gc.Points.Count;
-                            gc.Points = gc.Points.Where(pt => !IsPointInsideAnyObstacle(pt, obstacles, spkEdgeBuf)).ToList();
-                            removedByObstacles += (before - gc.Points.Count);
+                        var gc = calcs[ci];
+                        var zonePoly = polyList[ci];
+                        var cleanedPts = new List<Point2d>(gc.Points.Count);
 
-                            double obsAreaInside = 0.0;
-                            foreach (var oz in obstacles)
+                        foreach (Point2d pt in gc.Points)
+                        {
+                            if (barrierOnly.Count > 0 && IsPointInsideAnyObstacle(pt, barrierOnly, barrierBuf))
                             {
-                                Point2d oCtr = new Point2d((oz.MinX + oz.MaxX) * 0.5, (oz.MinY + oz.MaxY) * 0.5);
-                                if (SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(oCtr, polyList[ci]))
-                                    obsAreaInside += oz.AreaM2;
+                                removedByBarriers++;
+                                continue;
                             }
-                            if (obsAreaInside > 0.0 && gc.RoomAreaM2 > obsAreaInside)
-                                gc.RoomAreaM2 -= obsAreaInside;
+
+                            Point2d finalPt = pt;
+                            if (colOnly.Count > 0 && IsPointInsideAnyObstacle(finalPt, colOnly, colNudgeClr * 0.85))
+                            {
+                                if (TryNudgeSprinklerAwayFromColumns(finalPt, zonePoly, obstacles, colNudgeClr, out Point2d safePt))
+                                {
+                                    finalPt = safePt;
+                                    nudgedByCols++;
+                                }
+                                else
+                                {
+                                    removedByBarriers++;
+                                    continue;
+                                }
+                            }
+                            cleanedPts.Add(finalPt);
                         }
-                        ed.WriteMessage($"\n[حواجز / Obstacles] تم اعتماد {obstacles.Count} حاجز (استبعاد {removedByObstacles} رشاش داخل الحواجز) — سيتم التفاف المواسير حولها بكيعان 90°.");
+                        gc.Points = cleanedPts;
+
+                        double barrierAreaInside = 0.0;
+                        foreach (var oz in barrierOnly)
+                        {
+                            Point2d oCtr = new Point2d((oz.MinX + oz.MaxX) * 0.5, (oz.MinY + oz.MaxY) * 0.5);
+                            if (SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(oCtr, zonePoly))
+                                barrierAreaInside += oz.AreaM2;
+                        }
+                        if (barrierAreaInside > 0.0 && gc.RoomAreaM2 > barrierAreaInside)
+                            gc.RoomAreaM2 -= barrierAreaInside;
                     }
 
+                    ed.WriteMessage(
+                        $"\n[الأعمدة والحواجز] ✅ {obstacles.Count} عائق ({colOnly.Count} عمود، {barrierOnly.Count} حاجز) | " +
+                        $"إزاحة {nudgedByCols} رشاش عن الأعمدة، استبعاد {removedByBarriers} داخل الحواجز — المواسير ستلتف حولها وتحترم حدود الـ Polyline.");
                     SetHighlightForIds(db, obstacleIds, highlight: false);
                 }
 
@@ -1851,11 +2048,15 @@ namespace HvacDuctPlugin
 
             List<List<Point2d>> equalZones;
             List<List<Point2d>> dividerPolys;
+            double polyAngleRad = opt.AlignToPolylineAngle
+                ? SprinklerPolygonCalculator.DetectDominantEdgeAngleRad(polyPts)
+                : 0.0;
+
             if (opt.AutoDrawPipes && risers != null && risers.Count >= 1)
             {
                 equalZones = PartitionSprinklersEqually(
                     calc.Points, polyPts, risers, opt.MaxSpacingXM, opt.MaxSpacingYM, opt.SplitAxisMode, units,
-                    out dividerPolys);
+                    out dividerPolys, polyAngleRad);
             }
             else
             {
@@ -1938,17 +2139,16 @@ namespace HvacDuctPlugin
                             ? calc.RoomAreaM2 * ((double)zPts.Count / calc.TotalCount)
                             : 0.0;
 
-                        FireObstacleRouterContext obsCtx = null;
-                        if (obstacles != null && obstacles.Count > 0)
+                        var obsCtx = new FireObstacleRouterContext
                         {
-                            obsCtx = new FireObstacleRouterContext
-                            {
-                                OuterPoly = polyPts,
-                                ClearanceDrw = Mm(opt.ObstacleClearanceMm),
-                                LaneStepDrw = Mm(180.0)
-                            };
+                            OuterPoly = polyPts,
+                            StrictInsidePoly = opt.StrictInsidePolylineRouting,
+                            WallInsetDrw = Mm(180.0),
+                            ClearanceDrw = Mm(opt.ObstacleClearanceMm),
+                            LaneStepDrw = Mm(180.0)
+                        };
+                        if (obstacles != null && obstacles.Count > 0)
                             obsCtx.Obstacles.AddRange(obstacles);
-                        }
 
                         var rp = BuildThreeTierZonePiping(
                             tr, db, space,
@@ -2009,11 +2209,12 @@ namespace HvacDuctPlugin
             double syM,
             int splitAxisMode,
             DrawingUnitContext units,
-            out List<List<Point2d>> dividerPolys)
+            out List<List<Point2d>> dividerPolys,
+            double polyAngleRad = 0.0)
         {
             int nR = Math.Max(1, risers.Count);
             var zones = new List<List<Point2d>>(nR);
-            for (int i = 0; i < nR; i++) zones.Add(new List<Point2d>());
+            for (int zi = 0; zi < nR; zi++) zones.Add(new List<Point2d>());
             var divs = new List<List<Point2d>>();
             dividerPolys = divs;
 
@@ -2024,38 +2225,54 @@ namespace HvacDuctPlugin
                 return zones;
             }
 
-            SprinklerPolygonCalculator.GetBounds(polyPts, out double pMinX, out double pMinY, out double pMaxX, out double pMaxY);
-            double boxW = pMaxX - pMinX;
-            double boxH = pMaxY - pMinY;
+            Vector2d ax1 = new Vector2d(Math.Cos(polyAngleRad), Math.Sin(polyAngleRad));
+            Vector2d ax2 = new Vector2d(-ax1.Y, ax1.X);
+            Point2d orig = new Point2d(allPts.Average(pt0 => pt0.X), allPts.Average(pt0 => pt0.Y));
 
-            double rSpanX = risers.Max(p => p.X) - risers.Min(p => p.X);
-            double rSpanY = risers.Max(p => p.Y) - risers.Min(p => p.Y);
+            double Proj1(Point2d pArg) => (pArg.X - orig.X) * ax1.X + (pArg.Y - orig.Y) * ax1.Y;
+            double Proj2(Point2d pArg) => (pArg.X - orig.X) * ax2.X + (pArg.Y - orig.Y) * ax2.Y;
+            Point2d FromLocal(double c1, double c2) =>
+                new Point2d(orig.X + ax1.X * c1 + ax2.X * c2, orig.Y + ax1.Y * c1 + ax2.Y * c2);
 
-            bool splitAlongX;
+            double pMin1 = polyPts.Min(pp => Proj1(pp)), pMax1 = polyPts.Max(pp => Proj1(pp));
+            double pMin2 = polyPts.Min(pp => Proj2(pp)), pMax2 = polyPts.Max(pp => Proj2(pp));
+            double boxW = pMax1 - pMin1;
+            double boxH = pMax2 - pMin2;
+
+            double rSpan1 = risers.Max(rp => Proj1(new Point2d(rp.X, rp.Y))) - risers.Min(rp => Proj1(new Point2d(rp.X, rp.Y)));
+            double rSpan2 = risers.Max(rp => Proj2(new Point2d(rp.X, rp.Y))) - risers.Min(rp => Proj2(new Point2d(rp.X, rp.Y)));
+
+            bool splitAlong1;
             if (splitAxisMode == 1)
-                splitAlongX = true;
+                splitAlong1 = true;
             else if (splitAxisMode == 2)
-                splitAlongX = false;
+                splitAlong1 = false;
             else
             {
-                if (Math.Max(rSpanX, rSpanY) > units.MmToDrw(2000.0))
-                    splitAlongX = rSpanX >= rSpanY;
+                if (Math.Max(rSpan1, rSpan2) > units.MmToDrw(2000.0))
+                    splitAlong1 = rSpan1 >= rSpan2;
                 else
-                    splitAlongX = boxW >= boxH;
+                    splitAlong1 = boxW >= boxH;
             }
 
+            Func<Point2d, double> keyOf = pKey => splitAlong1 ? Proj1(pKey) : Proj2(pKey);
+            Func<Point2d, double> perpOf = pPerp => splitAlong1 ? Proj2(pPerp) : Proj1(pPerp);
+            Func<double, double, Point2d> toWorld = (kvArg, prArg) => splitAlong1 ? FromLocal(kvArg, prArg) : FromLocal(prArg, kvArg);
+            double perpMin = splitAlong1 ? pMin2 : pMin1;
+            double perpMax = splitAlong1 ? pMax2 : pMax1;
+
             var orderedRisers = risers
-                .Select((pt, idx) => new { Pt = pt, OrigIdx = idx, Key = splitAlongX ? pt.X : pt.Y })
-                .OrderBy(x => x.Key)
+                .Select((rPt, rIdx) => new { Pt = rPt, OrigIdx = rIdx, Key = keyOf(new Point2d(rPt.X, rPt.Y)) })
+                .OrderBy(rx => rx.Key)
                 .ToList();
 
-            double stripTol = units.MmToDrw(Math.Max((splitAlongX ? sxM : syM) * 1000.0 * 0.42, 450.0));
-            var sortedRaw = allPts.OrderBy(p => splitAlongX ? p.X : p.Y).ToList();
+            double stripTol = units.MmToDrw(Math.Max((splitAlong1 ? sxM : syM) * 1000.0 * 0.42, 450.0));
+            var sortedRaw = allPts.OrderBy(sp0 => keyOf(sp0)).ToList();
 
             var strips = new List<(double MeanKey, List<Point2d> Pts)>();
             foreach (Point2d pt in sortedRaw)
             {
-                double kv = splitAlongX ? pt.X : pt.Y;
+                double kv = keyOf(pt);
                 if (strips.Count == 0 || Math.Abs(kv - strips[strips.Count - 1].MeanKey) > stripTol)
                 {
                     strips.Add((kv, new List<Point2d> { pt }));
@@ -2064,7 +2281,7 @@ namespace HvacDuctPlugin
                 {
                     var cur = strips[strips.Count - 1];
                     cur.Pts.Add(pt);
-                    double newMean = cur.Pts.Average(q => splitAlongX ? q.X : q.Y);
+                    double newMean = cur.Pts.Average(q0 => keyOf(q0));
                     strips[strips.Count - 1] = (newMean, cur.Pts);
                 }
             }
@@ -2072,9 +2289,9 @@ namespace HvacDuctPlugin
             var orderedAll = new List<(Point2d Pt, int StripIdx, double StripKey, double PerpCoord)>(allPts.Count);
             for (int si = 0; si < strips.Count; si++)
             {
-                var stPts = strips[si].Pts.OrderBy(q => splitAlongX ? q.Y : q.X).ToList();
+                var stPts = strips[si].Pts.OrderBy(q1 => perpOf(q1)).ToList();
                 foreach (var pt in stPts)
-                    orderedAll.Add((pt, si, strips[si].MeanKey, splitAlongX ? pt.Y : pt.X));
+                    orderedAll.Add((pt, si, strips[si].MeanKey, perpOf(pt)));
             }
 
             int total = orderedAll.Count;
@@ -2088,7 +2305,7 @@ namespace HvacDuctPlugin
                 int take = baseCount + (ri < remainder ? 1 : 0);
                 int targetRiserIdx = orderedRisers[ri].OrigIdx;
 
-                for (int k = 0; k < take && cursor < total; k++, cursor++)
+                for (int kk = 0; kk < take && cursor < total; kk++, cursor++)
                     zones[targetRiserIdx].Add(orderedAll[cursor].Pt);
 
                 if (ri < nR - 1 && cursor > 0 && cursor < total)
@@ -2100,20 +2317,12 @@ namespace HvacDuctPlugin
                     if (lastItem.StripIdx != nextItem.StripIdx)
                     {
                         double midKey = (lastItem.StripKey + nextItem.StripKey) * 0.5;
-                        if (splitAlongX)
-                        {
-                            divPts.Add(new Point2d(midKey, pMinY - pad));
-                            divPts.Add(new Point2d(midKey, pMaxY + pad));
-                        }
-                        else
-                        {
-                            divPts.Add(new Point2d(pMinX - pad, midKey));
-                            divPts.Add(new Point2d(pMaxX + pad, midKey));
-                        }
+                        divPts.Add(toWorld(midKey, perpMin - pad));
+                        divPts.Add(toWorld(midKey, perpMax + pad));
                     }
                     else
                     {
-                        double halfStep = units.MmToDrw((splitAlongX ? sxM : syM) * 500.0);
+                        double halfStep = units.MmToDrw((splitAlong1 ? sxM : syM) * 500.0);
                         double kLeft = lastItem.StripIdx > 0
                             ? (strips[lastItem.StripIdx - 1].MeanKey + lastItem.StripKey) * 0.5
                             : lastItem.StripKey - halfStep;
@@ -2122,20 +2331,10 @@ namespace HvacDuctPlugin
                             : lastItem.StripKey + halfStep;
                         double midPerp = (lastItem.PerpCoord + nextItem.PerpCoord) * 0.5;
 
-                        if (splitAlongX)
-                        {
-                            divPts.Add(new Point2d(kRight, pMinY - pad));
-                            divPts.Add(new Point2d(kRight, midPerp));
-                            divPts.Add(new Point2d(kLeft, midPerp));
-                            divPts.Add(new Point2d(kLeft, pMaxY + pad));
-                        }
-                        else
-                        {
-                            divPts.Add(new Point2d(pMinX - pad, kRight));
-                            divPts.Add(new Point2d(midPerp, kRight));
-                            divPts.Add(new Point2d(midPerp, kLeft));
-                            divPts.Add(new Point2d(pMaxX + pad, kLeft));
-                        }
+                        divPts.Add(toWorld(kRight, perpMin - pad));
+                        divPts.Add(toWorld(kRight, midPerp));
+                        divPts.Add(toWorld(kLeft, midPerp));
+                        divPts.Add(toWorld(kLeft, perpMax + pad));
                     }
 
                     divs.Add(divPts);
@@ -2203,34 +2402,43 @@ namespace HvacDuctPlugin
             space.AppendEntity(rTag);
             tr.AddNewlyCreatedDBObject(rTag, true);
 
-            // 2. محاور الشبكة المتعامدة (uFeed للخط الرئيسي، uSub للتفريعات الرئيسية كل 10–20 م)
-            double zMinX = zonePts.Min(p => p.X), zMaxX = zonePts.Max(p => p.X);
-            double zMinY = zonePts.Min(p => p.Y), zMaxY = zonePts.Max(p => p.Y);
-            double spanX = zMaxX - zMinX;
-            double spanY = zMaxY - zMinY;
+            // 2. محاور الشبكة بمحاذاة زاوية ميل الـ Polyline الحقيقية (يدعم الأشكال المائلة وغير القائمة بالكامل!)
+            double polyAng = opt.AlignToPolylineAngle ? SprinklerPolygonCalculator.DetectDominantEdgeAngleRad(polyPts) : 0.0;
+            Vector3d baseAx1 = new Vector3d(Math.Cos(polyAng), Math.Sin(polyAng), 0.0).GetNormal();
+            Vector3d baseAx2 = new Vector3d(-baseAx1.Y, baseAx1.X, 0.0);
 
-            SprinklerPolygonCalculator.GetBounds(polyPts, out double pMinX, out double pMinY, out double pMaxX, out double pMaxY);
+            Point3d origin = new Point3d(zonePts.Average(zp => zp.X), zonePts.Average(zp => zp.Y), 0.0);
+            double minZ1 = zonePts.Min(zp => (new Point3d(zp.X, zp.Y, 0.0) - origin).DotProduct(baseAx1));
+            double maxZ1 = zonePts.Max(zp => (new Point3d(zp.X, zp.Y, 0.0) - origin).DotProduct(baseAx1));
+            double minZ2 = zonePts.Min(zp => (new Point3d(zp.X, zp.Y, 0.0) - origin).DotProduct(baseAx2));
+            double maxZ2 = zonePts.Max(zp => (new Point3d(zp.X, zp.Y, 0.0) - origin).DotProduct(baseAx2));
+            double span1 = maxZ1 - minZ1;
+            double span2 = maxZ2 - minZ2;
 
-            bool feedAlongX = spanX >= spanY;
-            Point3d origin = new Point3d((zMinX + zMaxX) * 0.5, (zMinY + zMaxY) * 0.5, 0.0);
+            bool feedAlong1 = span1 >= span2;
+            Vector3d feedAxis0 = feedAlong1 ? baseAx1 : baseAx2;
+            Vector3d subAxis0 = feedAlong1 ? baseAx2 : baseAx1;
 
-            Vector3d feedAxis0 = feedAlongX ? Vector3d.XAxis : Vector3d.YAxis;
-            Vector3d subAxis0 = feedAlongX ? Vector3d.YAxis : Vector3d.XAxis;
-
-            double minSubSpk = feedAlongX ? (zMinY - origin.Y) : (zMinX - origin.X);
-            double maxSubSpk = feedAlongX ? (zMaxY - origin.Y) : (zMaxX - origin.X);
-            double polyMinSub = feedAlongX ? (pMinY - origin.Y) : (pMinX - origin.X);
-            double polyMaxSub = feedAlongX ? (pMaxY - origin.Y) : (pMaxX - origin.X);
+            double minSubSpk = feedAlong1 ? minZ2 : minZ1;
+            double maxSubSpk = feedAlong1 ? maxZ2 : maxZ1;
+            double polyMinSub = polyPts.Min(pp => (new Point3d(pp.X, pp.Y, 0.0) - origin).DotProduct(subAxis0));
+            double polyMaxSub = polyPts.Max(pp => (new Point3d(pp.X, pp.Y, 0.0) - origin).DotProduct(subAxis0));
 
             double riserSub0 = (riserPt - origin).DotProduct(subAxis0);
             bool feedAtMinSubSide = Math.Abs(riserSub0 - minSubSpk) <= Math.Abs(riserSub0 - maxSubSpk);
             Vector3d uSub = feedAtMinSubSide ? subAxis0 : -subAxis0;
 
-            double minFeed0 = feedAlongX ? (zMinX - origin.X) : (zMinY - origin.Y);
-            double maxFeed0 = feedAlongX ? (zMaxX - origin.X) : (zMaxY - origin.Y);
+            double minFeed0 = feedAlong1 ? minZ1 : minZ2;
+            double maxFeed0 = feedAlong1 ? maxZ1 : maxZ2;
             double riserFeed0 = (riserPt - origin).DotProduct(feedAxis0);
             bool startAtMinFeed = Math.Abs(riserFeed0 - minFeed0) <= Math.Abs(riserFeed0 - maxFeed0);
             Vector3d uFeed = startAtMinFeed ? feedAxis0 : -feedAxis0;
+
+            if (obsCtx != null)
+            {
+                obsCtx.AxisU = uFeed;
+                obsCtx.AxisN = uSub;
+            }
 
             double feedMainOd = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, feedMainStartDn) * blkScale;
             double wallGap = feedAtMinSubSide ? (minSubSpk - polyMinSub) : (polyMaxSub - maxSubSpk);
@@ -2245,7 +2453,7 @@ namespace HvacDuctPlugin
             Point3d feedAxisOrigin = origin + subAxis0 * feedSubCoordInAxis0;
 
             // 3. تقسيم رشاشات الزون إلى تفريعات رئيسية (Sub-Mains) كل SubMainSpacingM (10–20 م)
-            double spkFeedStepMm = (feedAlongX ? opt.MaxSpacingXM : opt.MaxSpacingYM) * 1000.0;
+            double spkFeedStepMm = (feedAlong1 ? opt.MaxSpacingXM : opt.MaxSpacingYM) * 1000.0;
             double bandTol = Mm(Math.Max(spkFeedStepMm * 0.42, 450.0));
 
             var projPts = zonePts
@@ -2323,29 +2531,51 @@ namespace HvacDuctPlugin
             subMainPlans = subMainPlans.OrderBy(x => x.SubFeedCoord).ToList();
             report.SubMainCount = subMainPlans.Count;
 
-            // 4. توصيل الصاعد (Riser) -> ZCV -> مدخل الخط الرئيسي (Feed Main) مع الالتفاف حول الحواجز بكيعان 90°
-            Point3d firstSubTap = feedAxisOrigin + uFeed * subMainPlans[0].SubFeedCoord;
-            Point3d feedApproachPt = firstSubTap - uFeed * Math.Max(Mm(1400.0), feedMainOd * 5.0);
-            Point3d zcvPt = feedApproachPt + uFeed * Mm(550.0);
-
-            if (obsCtx != null && obsCtx.HasObstacles && IsPointInsideAnyObstacle(new Point2d(zcvPt.X, zcvPt.Y), obsCtx.Obstacles, obsCtx.ClearanceDrw))
+            // حساب نقطة بداية كل تفريعة رئيسية (Sub-Main Tap) داخل حدود الـ Polyline بدقة (تتبع الكسرات والأضلاع المائلة!)
+            var subMainTaps = new List<Point3d>(subMainPlans.Count);
+            for (int smIdx = 0; smIdx < subMainPlans.Count; smIdx++)
             {
-                zcvPt = NudgePointOutsideObstacles(zcvPt, uSub, obsCtx);
-                feedApproachPt = zcvPt - uFeed * Mm(550.0);
+                var smPlan = subMainPlans[smIdx];
+                double bayMinSub = smPlan.Pts.Min(q => (q - feedAxisOrigin).DotProduct(uSub));
+                double desiredTapSub = Math.Max(0.0, bayMinSub - desiredClearFromHeads);
+                Point3d bayCtr = new Point3d(smPlan.Pts.Average(q => q.X), smPlan.Pts.Average(q => q.Y), 0.0);
+                Point3d rawTap = feedAxisOrigin + uFeed * smPlan.SubFeedCoord + uSub * desiredTapSub;
+                Point3d safeTap = EnsurePointStrictlyInsideZone(rawTap, bayCtr, uSub, uFeed, obsCtx, Mm(240.0));
+                subMainTaps.Add(safeTap);
             }
 
-            var riserRoute = RoutePolylineAroundObstacles(
-                BuildClean2LegOrtho(riserPt, feedApproachPt, uSub, uFeed, Mm(60.0)),
-                obsCtx, feedMainOd);
+            // 4. توصيل الصاعد (Riser) -> ZCV -> مدخل الخط الرئيسي (Feed Main) داخل حدود الـ Polyline وحول الحواجز
+            Point3d firstSubTap = subMainTaps[0];
+            Point3d firstBayCtr = new Point3d(subMainPlans[0].Pts.Average(q => q.X), subMainPlans[0].Pts.Average(q => q.Y), 0.0);
+            Point3d feedApproachPt = firstSubTap - uFeed * Math.Max(Mm(1100.0), feedMainOd * 4.5);
+            Point3d zcvPt = feedApproachPt + uFeed * Mm(480.0);
+
+            if (obsCtx != null && obsCtx.NeedsRouting)
+            {
+                if (!IsPointStrictlyValidInside(zcvPt, obsCtx, Mm(240.0)) || !IsPointStrictlyValidInside(feedApproachPt, obsCtx, Mm(220.0)))
+                {
+                    Point3d safeRiserEntry = EnsurePointStrictlyInsideZone(riserPt, firstBayCtr, uSub, uFeed, obsCtx, Mm(240.0));
+                    Vector3d toFirst = firstSubTap - safeRiserEntry;
+                    if (toFirst.Length > Mm(900.0))
+                    {
+                        Vector3d dirToFirst = toFirst.GetNormal();
+                        zcvPt = EnsurePointStrictlyInsideZone(safeRiserEntry + dirToFirst * Mm(520.0), firstBayCtr, uSub, uFeed, obsCtx, Mm(240.0));
+                        feedApproachPt = EnsurePointStrictlyInsideZone(zcvPt - uFeed * Mm(320.0), firstBayCtr, uSub, uFeed, obsCtx, Mm(200.0));
+                    }
+                    else
+                    {
+                        zcvPt = EnsurePointStrictlyInsideZone(zcvPt, firstBayCtr, uSub, uFeed, obsCtx, Mm(220.0));
+                        feedApproachPt = EnsurePointStrictlyInsideZone(feedApproachPt, firstBayCtr, uSub, uFeed, obsCtx, Mm(200.0));
+                    }
+                }
+            }
+
+            var riserRoute = RoutePathStrictlyInside(riserPt, opt.PlaceZcvAndTdv ? (zcvPt - uFeed * Mm(180.0)) : firstSubTap, uSub, uFeed, obsCtx, feedMainOd);
             double zcvAngleRad = Math.Atan2(uFeed.Y, uFeed.X);
 
             if (opt.PlaceZcvAndTdv)
             {
                 DrawTrimmedFirePolyline(tr, db, space, riserRoute, feedMainStartDn, pipeLayer, opt.PipeElevationMm, opt.DoubleLinePipes, true, blkScale, opt.PipeLabelUnit);
-
-                Point3d zcvInlet = zcvPt - uFeed * Mm(180.0);
-                if ((zcvInlet - feedApproachPt).DotProduct(uFeed) > Mm(20.0))
-                    AppendFirePipeRouted(tr, db, space, feedApproachPt, zcvInlet, feedMainStartDn, pipeLayer, opt.PipeElevationMm, opt.DoubleLinePipes, false, blkScale, opt.PipeLabelUnit, obsCtx);
 
                 var zRef = new BlockReference(zcvPt, zcvBlkId)
                 {
@@ -2374,20 +2604,18 @@ namespace HvacDuctPlugin
                 DrawTrimmedFirePolyline(tr, db, space, riserRoute, feedMainStartDn, pipeLayer, opt.PipeElevationMm, opt.DoubleLinePipes, true, blkScale, opt.PipeLabelUnit);
             }
 
-            Point3d curFeedPt = opt.PlaceZcvAndTdv ? (zcvPt + uFeed * Mm(180.0)) : feedApproachPt;
+            Point3d curFeedPt = opt.PlaceZcvAndTdv ? (zcvPt + uFeed * Mm(180.0)) : firstSubTap;
             int remFeedSpks = totalZoneSpks;
             double prevFeedDn = feedMainStartDn;
 
             Point3d farthestSpk = zonePts.Select(p => new Point3d(p.X, p.Y, 0.0)).OrderByDescending(p => p.DistanceTo(riserPt)).First();
 
-            // 5. الخط الرئيسي (Feed Main) -> التفريعات الرئيسية (Sub-Mains) فقط عبر مشتركات 90° وكوع أخير
+            // 5. الخط الرئيسي (Feed Main) -> التفريعات الرئيسية (Sub-Mains) مع احترام حدود الـ Polyline والانحراف معها
             for (int sm = 0; sm < subMainPlans.Count; sm++)
             {
                 var plan = subMainPlans[sm];
                 bool isLastSubMain = (sm == subMainPlans.Count - 1);
-                Point3d tapPt = feedAxisOrigin + uFeed * plan.SubFeedCoord;
-                if (obsCtx != null && obsCtx.HasObstacles && IsPointInsideAnyObstacle(new Point2d(tapPt.X, tapPt.Y), obsCtx.Obstacles, obsCtx.ClearanceDrw))
-                    tapPt = NudgePointOutsideObstacles(tapPt, uSub, obsCtx);
+                Point3d tapPt = subMainTaps[sm];
 
                 double curFeedDn = Math.Max(
                     opt.MinSubMainDnMm,
@@ -2405,7 +2633,10 @@ namespace HvacDuctPlugin
                     double prevOd = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, prevFeedDn) * blkScale;
                     double redLen = Math.Max(Mm(140.0), Math.Abs(prevOd - curFeedOd) * 2.4);
                     double avail = (tapPt - curFeedPt).DotProduct(uFeed);
-                    if (avail > redLen + Mm(200.0))
+                    double feedLatDiff = Math.Abs((tapPt - curFeedPt).DotProduct(uSub));
+                    Point3d chkFRedEnd = curFeedPt + uFeed * (Mm(60.0) + redLen);
+                    bool feedRedClear = feedLatDiff < Mm(25.0) && IsSegmentStrictlyClear(curFeedPt, chkFRedEnd, obsCtx, prevOd * 0.5);
+                    if (feedRedClear && avail > redLen + Mm(200.0))
                     {
                         Point3d rStart = curFeedPt + uFeed * Mm(60.0);
                         Point3d rEnd = rStart + uFeed * redLen;
@@ -2567,9 +2798,15 @@ namespace HvacDuctPlugin
                 bool isLast = (i == stations.Count - 1);
                 Point3d tapPt = subAxisOrigin + uSub * st.MeanS;
                 bool tapShifted = false;
-                if (obsCtx != null && obsCtx.HasObstacles && IsPointInsideAnyObstacle(new Point2d(tapPt.X, tapPt.Y), obsCtx.Obstacles, obsCtx.ClearanceDrw))
+                if (obsCtx != null && obsCtx.NeedsRouting && !IsPointStrictlyValidInside(tapPt, obsCtx, Mm(200.0)))
                 {
-                    tapPt = NudgePointOutsideObstacles(tapPt, uBranchPos, obsCtx);
+                    var rowAll = new List<Point3d>(st.PosSide.Count + st.NegSide.Count);
+                    rowAll.AddRange(st.PosSide);
+                    rowAll.AddRange(st.NegSide);
+                    Point3d rowCtr = rowAll.Count > 0
+                        ? new Point3d(rowAll.Average(q => q.X), rowAll.Average(q => q.Y), 0.0)
+                        : tapPt;
+                    tapPt = EnsurePointStrictlyInsideZone(tapPt, rowCtr, uBranchPos, uSub, obsCtx, Mm(200.0));
                     tapShifted = true;
                 }
 
@@ -2602,7 +2839,7 @@ namespace HvacDuctPlugin
                     double avail = (tapPt - curSubPt).DotProduct(uSub);
                     double latDiff = Math.Abs((tapPt - curSubPt).DotProduct(uBranchPos));
                     Point3d chkRedEnd = curSubPt + uSub * (Mm(45.0) + redLen);
-                    bool redClear = latDiff < Mm(25.0) && !SegmentIntersectsAnyObstacle(curSubPt, chkRedEnd, obsCtx, prevOd * 0.5);
+                    bool redClear = latDiff < Mm(25.0) && IsSegmentStrictlyClear(curSubPt, chkRedEnd, obsCtx, prevOd * 0.5);
                     if (redClear && avail > redLen + Mm(160.0))
                     {
                         Point3d rStart = curSubPt + uSub * Mm(45.0);
@@ -2747,7 +2984,7 @@ namespace HvacDuctPlugin
                     double avail = (projPt - curPt).DotProduct(brDir);
 
                     Point3d chkBrRedEnd = curPt + brDir * (spkClear + redLen);
-                    bool brRedClear = !SegmentIntersectsAnyObstacle(curPt, chkBrRedEnd, obsCtx, odPrev * 0.5);
+                    bool brRedClear = IsSegmentStrictlyClear(curPt, chkBrRedEnd, obsCtx, odPrev * 0.5);
                     if (brRedClear && avail > spkClear + redLen + Mm(75.0))
                     {
                         Point3d rStart = curPt + brDir * spkClear;
@@ -2946,18 +3183,24 @@ namespace HvacDuctPlugin
                 if (l1 < 30.0 * blkScale || l2 < 30.0 * blkScale) continue;
                 Vector3d d1 = v1.GetNormal(), d2 = v2.GetNormal();
                 double dot = Math.Max(-1.0, Math.Min(1.0, d1.DotProduct(d2)));
-                if (Math.Abs(dot) > 0.96) continue;
+                double turnAngle = Math.Acos(dot);
+                if (turnAngle < (6.0 * Math.PI / 180.0) || turnAngle > (172.0 * Math.PI / 180.0)) continue;
 
-                double trim = Math.Min(rc, Math.Min(l1, l2) * 0.40);
-                if (trim < 20.0 * blkScale) continue;
-                Point3d t1 = pts[i] - d1 * trim;
-                Point3d t2 = pts[i] + d2 * trim;
+                double tanHalf = Math.Tan(turnAngle * 0.5);
+                if (tanHalf < 1e-4) continue;
+                double desiredTan = rc * tanHalf;
+                double tanDist = Math.Min(desiredTan, Math.Min(l1, l2) * 0.42);
+                double effRc = tanDist / tanHalf;
+                if (tanDist < 12.0 * blkScale || effRc < odDrw * 0.55) continue;
+
+                Point3d t1 = pts[i] - d1 * tanDist;
+                Point3d t2 = pts[i] + d2 * tanDist;
                 ends[i - 1] = t1;
                 starts[i] = t2;
 
                 var elbEnts = new List<Entity>();
                 PipeGeometryBuilder.BuildPipeElbowStyled(
-                    elbEnts, d1, d2, t1, t2, odDrw, trim, PipeMaterial.SteelFire, pipeLayer, doubleLine, lw);
+                    elbEnts, d1, d2, t1, t2, odDrw, effRc, PipeMaterial.SteelFire, pipeLayer, doubleLine, lw);
                 AppendEntities(tr, space, elbEnts);
             }
 
@@ -2969,8 +3212,254 @@ namespace HvacDuctPlugin
         }
 
         // =====================================================================
-        // محرك تفادي الحواجز والالتفاف حولها بكيعان 90° نظيفة (Obstacle Detour Engine)
+        // دوال قراءة بلوكات الأعمدة مرة واحدة + استخراج البصمة الهندسية الدقيقة
         // =====================================================================
+        private static string GetEffectiveBlockName(Transaction tr, BlockReference br)
+        {
+            if (br == null) return "";
+            try
+            {
+                ObjectId btrId = br.IsDynamicBlock ? br.DynamicBlockTableRecord : br.BlockTableRecord;
+                if (!btrId.IsNull && tr.GetObject(btrId, OpenMode.ForRead) is BlockTableRecord btr)
+                    return btr.Name ?? "";
+            }
+            catch { }
+            return br.Name ?? "";
+        }
+
+        private static List<Point2d> ExtractBlockFootprintPolygon(Transaction tr, BlockReference br)
+        {
+            if (br == null) return null;
+            try
+            {
+                ObjectId btrId = br.BlockTableRecord;
+                if (!btrId.IsNull && tr.GetObject(btrId, OpenMode.ForRead) is BlockTableRecord btr)
+                {
+                    double lMinX = double.MaxValue, lMinY = double.MaxValue;
+                    double lMaxX = double.MinValue, lMaxY = double.MinValue;
+                    bool hasGeom = false;
+                    foreach (ObjectId cid in btr)
+                    {
+                        if (cid.IsNull || cid.IsErased) continue;
+                        if (tr.GetObject(cid, OpenMode.ForRead) is Entity ce)
+                        {
+                            if (ce is DBText || ce is MText || ce is AttributeDefinition) continue;
+                            try
+                            {
+                                Extents3d ex = ce.GeometricExtents;
+                                if (ex.MinPoint.X < lMinX) lMinX = ex.MinPoint.X;
+                                if (ex.MinPoint.Y < lMinY) lMinY = ex.MinPoint.Y;
+                                if (ex.MaxPoint.X > lMaxX) lMaxX = ex.MaxPoint.X;
+                                if (ex.MaxPoint.Y > lMaxY) lMaxY = ex.MaxPoint.Y;
+                                hasGeom = true;
+                            }
+                            catch { }
+                        }
+                    }
+
+                    if (hasGeom && (lMaxX - lMinX) > 1e-4 && (lMaxY - lMinY) > 1e-4)
+                    {
+                        Matrix3d xf = br.BlockTransform;
+                        Point3d c0 = new Point3d(lMinX, lMinY, 0.0).TransformBy(xf);
+                        Point3d c1 = new Point3d(lMaxX, lMinY, 0.0).TransformBy(xf);
+                        Point3d c2 = new Point3d(lMaxX, lMaxY, 0.0).TransformBy(xf);
+                        Point3d c3 = new Point3d(lMinX, lMaxY, 0.0).TransformBy(xf);
+                        return new List<Point2d>
+                        {
+                            new Point2d(c0.X, c0.Y), new Point2d(c1.X, c1.Y),
+                            new Point2d(c2.X, c2.Y), new Point2d(c3.X, c3.Y)
+                        };
+                    }
+                }
+            }
+            catch { }
+
+            try
+            {
+                Extents3d wex = br.GeometricExtents;
+                if ((wex.MaxPoint.X - wex.MinPoint.X) > 1e-4 && (wex.MaxPoint.Y - wex.MinPoint.Y) > 1e-4)
+                {
+                    return new List<Point2d>
+                    {
+                        new Point2d(wex.MinPoint.X, wex.MinPoint.Y),
+                        new Point2d(wex.MaxPoint.X, wex.MinPoint.Y),
+                        new Point2d(wex.MaxPoint.X, wex.MaxPoint.Y),
+                        new Point2d(wex.MinPoint.X, wex.MaxPoint.Y)
+                    };
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private static bool TryExtractObstacleFromEntity(Transaction tr, Entity ent, DrawingUnitContext units, out FireObstacleZone obsZone)
+        {
+            obsZone = null;
+            if (ent == null) return false;
+            List<Point2d> oPts = null;
+            bool hintedColumn = false;
+
+            if (ent is BlockReference br)
+            {
+                oPts = ExtractBlockFootprintPolygon(tr, br);
+                hintedColumn = true;
+            }
+            else if (ent is DbPolyline opl && opl.NumberOfVertices >= 3)
+            {
+                oPts = SprinklerPolygonCalculator.ExtractPolygonPoints(opl);
+            }
+            else if (ent is Circle oc && oc.Radius > 1e-4)
+            {
+                oPts = new List<Point2d>(16);
+                for (int s = 0; s < 16; s++)
+                {
+                    double ang = (2.0 * Math.PI * s) / 16.0;
+                    oPts.Add(new Point2d(oc.Center.X + oc.Radius * Math.Cos(ang), oc.Center.Y + oc.Radius * Math.Sin(ang)));
+                }
+                hintedColumn = true;
+            }
+            else if (ent is Solid sol)
+            {
+                try
+                {
+                    oPts = new List<Point2d>(4);
+                    for (short vi = 0; vi < 4; vi++)
+                    {
+                        Point3d vp = sol.GetPointAt(vi);
+                        oPts.Add(new Point2d(vp.X, vp.Y));
+                    }
+                    hintedColumn = true;
+                }
+                catch { }
+            }
+            else if (ent is Hatch ht)
+            {
+                try
+                {
+                    Extents3d hex = ht.GeometricExtents;
+                    oPts = new List<Point2d>
+                    {
+                        new Point2d(hex.MinPoint.X, hex.MinPoint.Y),
+                        new Point2d(hex.MaxPoint.X, hex.MinPoint.Y),
+                        new Point2d(hex.MaxPoint.X, hex.MaxPoint.Y),
+                        new Point2d(hex.MinPoint.X, hex.MaxPoint.Y)
+                    };
+                }
+                catch { }
+            }
+
+            if (oPts == null || oPts.Count < 3) return false;
+            SprinklerPolygonCalculator.GetBounds(oPts, out double ox1, out double oy1, out double ox2, out double oy2);
+            double wMm = (ox2 - ox1) * units.MmPerDrawingUnit;
+            double hMm = (oy2 - oy1) * units.MmPerDrawingUnit;
+            double oArea = SprinklerPolygonCalculator.ComputeAreaM2(oPts) * units.MmPerDrawingUnit * units.MmPerDrawingUnit;
+            if (wMm < 40.0 || hMm < 40.0 || oArea < 0.005) return false;
+
+            bool isColSize = oArea <= 4.5 && wMm <= 2400.0 && hMm <= 2400.0;
+            obsZone = new FireObstacleZone
+            {
+                Polygon = oPts,
+                MinX = ox1, MinY = oy1, MaxX = ox2, MaxY = oy2,
+                AreaM2 = oArea,
+                IsColumn = hintedColumn ? isColSize : (oArea <= 2.5 && wMm <= 1800.0 && hMm <= 1800.0)
+            };
+            return true;
+        }
+
+        private static bool IsObstacleNearAnyPolyline(FireObstacleZone oz, List<List<Point2d>> polyList, double tolDrw)
+        {
+            if (oz == null || polyList == null || polyList.Count == 0) return false;
+            Point2d ctr = new Point2d((oz.MinX + oz.MaxX) * 0.5, (oz.MinY + oz.MaxY) * 0.5);
+            foreach (var pl in polyList)
+            {
+                if (SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(ctr, pl) ||
+                    SprinklerPolygonCalculator.DistanceToEdgesMm(ctr, pl) <= tolDrw)
+                    return true;
+                foreach (var v in oz.Polygon)
+                {
+                    if (SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(v, pl))
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool IsDuplicateObstacle(List<FireObstacleZone> existing, FireObstacleZone cand, double tolDrw)
+        {
+            Point2d c2 = new Point2d((cand.MinX + cand.MaxX) * 0.5, (cand.MinY + cand.MaxY) * 0.5);
+            foreach (var e in existing)
+            {
+                Point2d e2 = new Point2d((e.MinX + e.MaxX) * 0.5, (e.MinY + e.MaxY) * 0.5);
+                if (c2.GetDistanceTo(e2) < tolDrw)
+                    return true;
+            }
+            return false;
+        }
+
+        private static bool TryNudgeSprinklerAwayFromColumns(
+            Point2d pt, List<Point2d> zonePoly, List<FireObstacleZone> obstacles, double clrDrw, out Point2d safePt)
+        {
+            safePt = pt;
+            FireObstacleZone hit = null;
+            foreach (var obs in obstacles)
+            {
+                if (pt.X >= obs.MinX - clrDrw && pt.X <= obs.MaxX + clrDrw &&
+                    pt.Y >= obs.MinY - clrDrw && pt.Y <= obs.MaxY + clrDrw &&
+                    (SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(pt, obs.Polygon) ||
+                     SprinklerPolygonCalculator.DistanceToEdgesMm(pt, obs.Polygon) <= clrDrw))
+                {
+                    hit = obs;
+                    break;
+                }
+            }
+            if (hit == null) return true;
+
+            double off = clrDrw * 1.12;
+            Point2d[] cands =
+            {
+                new Point2d(hit.MaxX + off, pt.Y),
+                new Point2d(hit.MinX - off, pt.Y),
+                new Point2d(pt.X, hit.MaxY + off),
+                new Point2d(pt.X, hit.MinY - off),
+                new Point2d(hit.MaxX + off, hit.MaxY + off),
+                new Point2d(hit.MinX - off, hit.MaxY + off),
+                new Point2d(hit.MaxX + off, hit.MinY - off),
+                new Point2d(hit.MinX - off, hit.MinY - off)
+            };
+
+            double bestDist = double.MaxValue;
+            bool found = false;
+            foreach (var cand in cands)
+            {
+                if (!SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(cand, zonePoly))
+                    continue;
+                if (IsPointInsideAnyObstacle(cand, obstacles, clrDrw * 0.85))
+                    continue;
+                double d = pt.GetDistanceTo(cand);
+                if (d < bestDist)
+                {
+                    bestDist = d;
+                    safePt = cand;
+                    found = true;
+                }
+            }
+            return found;
+        }
+
+        // =====================================================================
+        // محرك احترام حدود الـ Polyline (الأشكال غير القائمة) + تفادي الأعمدة والحواجز بكيعان دقيقة
+        // =====================================================================
+        private static bool SegmentsProperlyIntersect(Point2d a, Point2d b, Point2d c, Point2d d)
+        {
+            double Cross(Point2d o, Point2d p, Point2d q) => (p.X - o.X) * (q.Y - o.Y) - (p.Y - o.Y) * (q.X - o.X);
+            double d1 = Cross(c, d, a);
+            double d2 = Cross(c, d, b);
+            double d3 = Cross(a, b, c);
+            double d4 = Cross(a, b, d);
+            return (((d1 > 1e-5 && d2 < -1e-5) || (d1 < -1e-5 && d2 > 1e-5)) &&
+                    ((d3 > 1e-5 && d4 < -1e-5) || (d3 < -1e-5 && d4 > 1e-5)));
+        }
+
         private static bool IsPointInsideAnyObstacle(Point2d pt, List<FireObstacleZone> obstacles, double marginDrw)
         {
             if (obstacles == null || obstacles.Count == 0) return false;
@@ -2985,6 +3474,69 @@ namespace HvacDuctPlugin
                     return true;
             }
             return false;
+        }
+
+        private static bool IsPointStrictlyValidInside(Point3d pt, FireObstacleRouterContext obsCtx, double wallInsetDrw)
+        {
+            if (obsCtx == null) return true;
+            Point2d p2 = new Point2d(pt.X, pt.Y);
+            if (obsCtx.StrictInsidePoly && obsCtx.OuterPoly != null && obsCtx.OuterPoly.Count >= 3)
+            {
+                if (!SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(p2, obsCtx.OuterPoly))
+                    return false;
+                if (wallInsetDrw > 1e-4 && SprinklerPolygonCalculator.DistanceToEdgesMm(p2, obsCtx.OuterPoly) < wallInsetDrw * 0.65)
+                    return false;
+            }
+            if (obsCtx.HasObstacles && IsPointInsideAnyObstacle(p2, obsCtx.Obstacles, obsCtx.ClearanceDrw * 0.9))
+                return false;
+            return true;
+        }
+
+        private static Point3d EnsurePointStrictlyInsideZone(
+            Point3d rawPt, Point3d interiorRef, Vector3d perpAxis, Vector3d alongAxis,
+            FireObstacleRouterContext obsCtx, double wallInsetDrw)
+        {
+            if (obsCtx == null || !obsCtx.NeedsRouting) return rawPt;
+            Point3d cur = rawPt;
+
+            if (obsCtx.StrictInsidePoly && obsCtx.OuterPoly != null && obsCtx.OuterPoly.Count >= 3)
+            {
+                Point2d c2 = new Point2d(cur.X, cur.Y);
+                if (!SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(c2, obsCtx.OuterPoly) ||
+                    SprinklerPolygonCalculator.DistanceToEdgesMm(c2, obsCtx.OuterPoly) < wallInsetDrw * 0.65)
+                {
+                    Vector3d toIn = interiorRef - cur;
+                    if (toIn.Length > 1e-3)
+                    {
+                        for (int step = 1; step <= 24; step++)
+                        {
+                            double t = (double)step / 24.0;
+                            Point3d cand = cur + toIn * t;
+                            Point2d cp2 = new Point2d(cand.X, cand.Y);
+                            if (SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(cp2, obsCtx.OuterPoly) &&
+                                SprinklerPolygonCalculator.DistanceToEdgesMm(cp2, obsCtx.OuterPoly) >= wallInsetDrw * 0.75)
+                            {
+                                cur = cand;
+                                break;
+                            }
+                        }
+                    }
+                    Point2d chk2 = new Point2d(cur.X, cur.Y);
+                    if (!SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(chk2, obsCtx.OuterPoly))
+                        cur = interiorRef;
+                }
+            }
+
+            if (obsCtx.HasObstacles && IsPointInsideAnyObstacle(new Point2d(cur.X, cur.Y), obsCtx.Obstacles, obsCtx.ClearanceDrw))
+            {
+                Point3d nudged = NudgePointOutsideObstacles(cur, perpAxis, obsCtx);
+                if (!IsPointStrictlyValidInside(nudged, obsCtx, wallInsetDrw * 0.5))
+                    nudged = NudgePointOutsideObstacles(cur, alongAxis, obsCtx);
+                if (IsPointStrictlyValidInside(nudged, obsCtx, 0.0))
+                    cur = nudged;
+            }
+
+            return cur;
         }
 
         private static bool SegmentIntersectsAnyObstacle(Point3d p1, Point3d p2, FireObstacleRouterContext obsCtx, double extraMarginDrw)
@@ -3015,6 +3567,54 @@ namespace HvacDuctPlugin
                     return true;
             }
             return false;
+        }
+
+        private static bool SegmentExitsOuterPoly(Point3d p1, Point3d p2, FireObstacleRouterContext obsCtx)
+        {
+            if (obsCtx == null || !obsCtx.StrictInsidePoly || obsCtx.OuterPoly == null || obsCtx.OuterPoly.Count < 3)
+                return false;
+
+            var poly = obsCtx.OuterPoly;
+            Point2d a2 = new Point2d(p1.X, p1.Y);
+            Point2d b2 = new Point2d(p2.X, p2.Y);
+
+            int n = poly.Count;
+            for (int i = 0; i < n; i++)
+            {
+                if (SegmentsProperlyIntersect(a2, b2, poly[i], poly[(i + 1) % n]))
+                    return true;
+            }
+
+            double len = p1.DistanceTo(p2);
+            double stepLen = Math.Max(obsCtx.WallInsetDrw * 2.0, len / 18.0);
+            int samples = Math.Max(2, Math.Min(24, (int)Math.Ceiling(len / Math.Max(stepLen, 1e-3))));
+            for (int k = 1; k < samples; k++)
+            {
+                double t = (double)k / samples;
+                Point2d mp = new Point2d(p1.X + (p2.X - p1.X) * t, p1.Y + (p2.Y - p1.Y) * t);
+                if (!SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(mp, poly))
+                    return true;
+            }
+            return false;
+        }
+
+        private static bool IsSegmentStrictlyClear(Point3d p1, Point3d p2, FireObstacleRouterContext obsCtx, double extraMarginDrw)
+        {
+            if (obsCtx == null || !obsCtx.NeedsRouting) return true;
+            if (SegmentExitsOuterPoly(p1, p2, obsCtx)) return false;
+            if (SegmentIntersectsAnyObstacle(p1, p2, obsCtx, extraMarginDrw)) return false;
+            return true;
+        }
+
+        private static bool IsPolylineStrictlyClear(List<Point3d> pts, FireObstacleRouterContext obsCtx, double extraMarginDrw)
+        {
+            if (pts == null || pts.Count < 2) return true;
+            for (int i = 0; i < pts.Count - 1; i++)
+            {
+                if (!IsSegmentStrictlyClear(pts[i], pts[i + 1], obsCtx, extraMarginDrw))
+                    return false;
+            }
+            return true;
         }
 
         private static Point3d NudgePointOutsideObstacles(Point3d pt, Vector3d perpAxis, FireObstacleRouterContext obsCtx)
@@ -3059,6 +3659,267 @@ namespace HvacDuctPlugin
                 else cur = (candPos.DistanceTo(pt) <= candNeg.DistanceTo(pt)) ? candPos : candNeg;
             }
             return cur;
+        }
+
+        /// <summary>
+        /// شبكة A* موجّهة بمحور الـ Polyline الحقيقي: تضمن بقاء كل ماسورة 100% داخل الـ Polyline وخارج كل الأعمدة والحواجز
+        /// مع تنعيم Line-of-Sight لتتبع الأضلاع المائلة وغير القائمة بخطوط مستقيمة وكيعان دقيقة بدون تدرج!
+        /// </summary>
+        private class FireZoneAStarGrid
+        {
+            private readonly Point2d _pivot;
+            private readonly double _cosM, _sinM, _cosP, _sinP;
+            private readonly double _minX, _minY, _dx, _dy;
+            private readonly int _nx, _ny;
+            private readonly bool[,] _walkable;
+            private readonly int[,] _stamp;
+            private readonly double[,] _gCost;
+            private readonly int[,] _pR, _pC;
+            private readonly sbyte[,] _pDir;
+            private int _curStamp;
+
+            public FireZoneAStarGrid(FireObstacleRouterContext ctx)
+            {
+                var poly = ctx.OuterPoly;
+                double ang = Math.Atan2(ctx.AxisU.Y, ctx.AxisU.X);
+                _pivot = new Point2d(poly.Average(pt0 => pt0.X), poly.Average(pt0 => pt0.Y));
+                _cosM = Math.Cos(-ang); _sinM = Math.Sin(-ang);
+                _cosP = Math.Cos(ang); _sinP = Math.Sin(ang);
+
+                double lMinX = double.MaxValue, lMinY = double.MaxValue;
+                double lMaxX = double.MinValue, lMaxY = double.MinValue;
+                foreach (var pv in poly)
+                {
+                    Point2d lp = ToLocal(pv);
+                    if (lp.X < lMinX) lMinX = lp.X;
+                    if (lp.Y < lMinY) lMinY = lp.Y;
+                    if (lp.X > lMaxX) lMaxX = lp.X;
+                    if (lp.Y > lMaxY) lMaxY = lp.Y;
+                }
+
+                double pad = Math.Max(ctx.WallInsetDrw * 2.0, (lMaxX - lMinX) * 0.02);
+                _minX = lMinX - pad;
+                _minY = lMinY - pad;
+                double w = Math.Max(1e-2, (lMaxX - lMinX) + 2.0 * pad);
+                double h = Math.Max(1e-2, (lMaxY - lMinY) + 2.0 * pad);
+
+                double cellTarget = Math.Max(ctx.WallInsetDrw * 0.9, Math.Max(w, h) / 210.0);
+                _nx = Math.Max(20, Math.Min(230, (int)Math.Ceiling(w / Math.Max(cellTarget, 1e-4))));
+                _ny = Math.Max(20, Math.Min(230, (int)Math.Ceiling(h / Math.Max(cellTarget, 1e-4))));
+                _dx = w / _nx;
+                _dy = h / _ny;
+
+                _walkable = new bool[_ny, _nx];
+                _stamp = new int[_ny, _nx];
+                _gCost = new double[_ny, _nx];
+                _pR = new int[_ny, _nx];
+                _pC = new int[_ny, _nx];
+                _pDir = new sbyte[_ny, _nx];
+
+                double edgeGuard = Math.Min(ctx.WallInsetDrw * 0.55, Math.Min(_dx, _dy) * 0.45);
+                double obsGuard = ctx.ClearanceDrw * 0.85;
+
+                for (int r = 0; r < _ny; r++)
+                {
+                    double ly = _minY + (r + 0.5) * _dy;
+                    for (int c = 0; c < _nx; c++)
+                    {
+                        double lx = _minX + (c + 0.5) * _dx;
+                        Point2d wp = ToWorld(new Point2d(lx, ly));
+                        if (!SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(wp, poly))
+                            continue;
+                        if (edgeGuard > 1e-4 && SprinklerPolygonCalculator.DistanceToEdgesMm(wp, poly) < edgeGuard)
+                            continue;
+                        if (ctx.HasObstacles && IsPointInsideAnyObstacle(wp, ctx.Obstacles, obsGuard))
+                            continue;
+                        _walkable[r, c] = true;
+                    }
+                }
+            }
+
+            private Point2d ToLocal(Point2d w)
+            {
+                double dx = w.X - _pivot.X, dy = w.Y - _pivot.Y;
+                return new Point2d(dx * _cosM - dy * _sinM, dx * _sinM + dy * _cosM);
+            }
+
+            private Point2d ToWorld(Point2d l)
+            {
+                return new Point2d(_pivot.X + l.X * _cosP - l.Y * _sinP, _pivot.Y + l.X * _sinP + l.Y * _cosP);
+            }
+
+            private Point3d CellCenterWorld(int r, int c)
+            {
+                Point2d wp = ToWorld(new Point2d(_minX + (c + 0.5) * _dx, _minY + (r + 0.5) * _dy));
+                return new Point3d(wp.X, wp.Y, 0.0);
+            }
+
+            private bool FindNearestWalkable(Point3d worldPt, out int outR, out int outC)
+            {
+                Point2d lp = ToLocal(new Point2d(worldPt.X, worldPt.Y));
+                int c0 = Math.Max(0, Math.Min(_nx - 1, (int)((lp.X - _minX) / _dx)));
+                int r0 = Math.Max(0, Math.Min(_ny - 1, (int)((lp.Y - _minY) / _dy)));
+                if (_walkable[r0, c0]) { outR = r0; outC = c0; return true; }
+
+                for (int rad = 1; rad <= 14; rad++)
+                {
+                    double bestD = double.MaxValue;
+                    int bR = -1, bC = -1;
+                    for (int dr = -rad; dr <= rad; dr++)
+                    {
+                        for (int dc = -rad; dc <= rad; dc++)
+                        {
+                            if (Math.Abs(dr) != rad && Math.Abs(dc) != rad) continue;
+                            int rr = r0 + dr, cc = c0 + dc;
+                            if (rr < 0 || rr >= _ny || cc < 0 || cc >= _nx) continue;
+                            if (!_walkable[rr, cc]) continue;
+                            double d = dr * dr + dc * dc;
+                            if (d < bestD) { bestD = d; bR = rr; bC = cc; }
+                        }
+                    }
+                    if (bR >= 0) { outR = bR; outC = bC; return true; }
+                }
+                outR = r0; outC = c0;
+                return false;
+            }
+
+            public List<Point3d> Route(Point3d pStart, Point3d pEnd, FireObstacleRouterContext ctx, double pipeOdDrw)
+            {
+                if (!FindNearestWalkable(pStart, out int sr, out int sc) ||
+                    !FindNearestWalkable(pEnd, out int tr, out int tc))
+                    return new List<Point3d> { pStart, pEnd };
+
+                _curStamp++;
+                int stamp = _curStamp;
+
+                int[] dR = { 0, 0, 1, -1, 1, 1, -1, -1 };
+                int[] dC = { 1, -1, 0, 0, 1, -1, 1, -1 };
+                double[] stepCost = { 1.0, 1.0, 1.0, 1.0, 1.44, 1.44, 1.44, 1.44 };
+
+                var heapF = new List<double>(512);
+                var heapR = new List<int>(512);
+                var heapC = new List<int>(512);
+
+                void PushNode(double fVal, int rowVal, int colVal)
+                {
+                    int idx0 = heapF.Count;
+                    heapF.Add(fVal); heapR.Add(rowVal); heapC.Add(colVal);
+                    while (idx0 > 0)
+                    {
+                        int par = (idx0 - 1) >> 1;
+                        if (heapF[par] <= heapF[idx0]) break;
+                        double tf = heapF[par]; heapF[par] = heapF[idx0]; heapF[idx0] = tf;
+                        int tr0 = heapR[par]; heapR[par] = heapR[idx0]; heapR[idx0] = tr0;
+                        int tc0 = heapC[par]; heapC[par] = heapC[idx0]; heapC[idx0] = tc0;
+                        idx0 = par;
+                    }
+                }
+
+                bool PopNode(out int rowVal, out int colVal)
+                {
+                    int cnt = heapF.Count;
+                    if (cnt == 0) { rowVal = 0; colVal = 0; return false; }
+                    rowVal = heapR[0]; colVal = heapC[0];
+                    int last = cnt - 1;
+                    heapF[0] = heapF[last]; heapR[0] = heapR[last]; heapC[0] = heapC[last];
+                    heapF.RemoveAt(last); heapR.RemoveAt(last); heapC.RemoveAt(last);
+                    int idx0 = 0;
+                    while (true)
+                    {
+                        int lc = (idx0 << 1) + 1;
+                        int rc = lc + 1;
+                        int smIdx = idx0;
+                        if (lc < last && heapF[lc] < heapF[smIdx]) smIdx = lc;
+                        if (rc < last && heapF[rc] < heapF[smIdx]) smIdx = rc;
+                        if (smIdx == idx0) break;
+                        double tf = heapF[idx0]; heapF[idx0] = heapF[smIdx]; heapF[smIdx] = tf;
+                        int tr0 = heapR[idx0]; heapR[idx0] = heapR[smIdx]; heapR[smIdx] = tr0;
+                        int tc0 = heapC[idx0]; heapC[idx0] = heapC[smIdx]; heapC[smIdx] = tc0;
+                        idx0 = smIdx;
+                    }
+                    return true;
+                }
+
+                _stamp[sr, sc] = stamp;
+                _gCost[sr, sc] = 0.0;
+                _pR[sr, sc] = -1;
+                _pC[sr, sc] = -1;
+                _pDir[sr, sc] = -1;
+                PushNode(Math.Sqrt((tr - sr) * (tr - sr) + (tc - sc) * (tc - sc)), sr, sc);
+
+                bool reached = false;
+                int guard = 0;
+                int maxExpand = _nx * _ny;
+
+                while (PopNode(out int cr, out int cc) && guard++ < maxExpand)
+                {
+                    if (cr == tr && cc == tc) { reached = true; break; }
+                    double curG = _gCost[cr, cc];
+                    sbyte curDir = _pDir[cr, cc];
+
+                    for (int dirIdx = 0; dirIdx < 8; dirIdx++)
+                    {
+                        int nr = cr + dR[dirIdx], nc = cc + dC[dirIdx];
+                        if (nr < 0 || nr >= _ny || nc < 0 || nc >= _nx) continue;
+                        if (!_walkable[nr, nc]) continue;
+                        if (dirIdx >= 4 && (!_walkable[cr, nc] || !_walkable[nr, cc])) continue;
+
+                        double turnPen = (curDir >= 0 && curDir != dirIdx) ? 0.32 : 0.0;
+                        double ng = curG + stepCost[dirIdx] + turnPen;
+                        if (_stamp[nr, nc] != stamp || ng < _gCost[nr, nc] - 1e-9)
+                        {
+                            _stamp[nr, nc] = stamp;
+                            _gCost[nr, nc] = ng;
+                            _pR[nr, nc] = cr;
+                            _pC[nr, nc] = cc;
+                            _pDir[nr, nc] = (sbyte)dirIdx;
+                            double hDist = Math.Sqrt((tr - nr) * (tr - nr) + (tc - nc) * (tc - nc));
+                            PushNode(ng + hDist, nr, nc);
+                        }
+                    }
+                }
+
+                if (!reached)
+                    return new List<Point3d> { pStart, pEnd };
+
+                var raw = new List<Point3d>();
+                int br = tr, bc = tc;
+                while (br >= 0 && bc >= 0)
+                {
+                    raw.Add(CellCenterWorld(br, bc));
+                    int pr = _pR[br, bc], pc = _pC[br, bc];
+                    br = pr; bc = pc;
+                }
+                raw.Reverse();
+
+                var full = new List<Point3d>(raw.Count + 2) { pStart };
+                full.AddRange(raw);
+                full.Add(pEnd);
+
+                return SmoothPathStrictlyInside(full, ctx, pipeOdDrw * 0.45);
+            }
+        }
+
+        private static List<Point3d> SmoothPathStrictlyInside(List<Point3d> pts, FireObstacleRouterContext obsCtx, double extraMarginDrw)
+        {
+            if (pts == null || pts.Count <= 2) return pts;
+            var smoothed = new List<Point3d> { pts[0] };
+            int i = 0;
+            while (i < pts.Count - 1)
+            {
+                int farthest = i + 1;
+                for (int j = pts.Count - 1; j > i + 1; j--)
+                {
+                    if (IsSegmentStrictlyClear(pts[i], pts[j], obsCtx, extraMarginDrw))
+                    {
+                        farthest = j;
+                        break;
+                    }
+                }
+                smoothed.Add(pts[farthest]);
+                i = farthest;
+            }
+            return SimplifyOrthogonalPolyline(smoothed, Math.Max(extraMarginDrw * 0.5, 1e-3));
         }
 
         private static List<Point3d> RouteSegmentAroundObstacles(
@@ -3184,20 +4045,55 @@ namespace HvacDuctPlugin
             return SimplifyOrthogonalPolyline(refined, Math.Max(15.0 * (pipeOdDrw > 1e-4 ? pipeOdDrw / 35.0 : 1.0), 1e-3));
         }
 
-        private static List<Point3d> RoutePolylineAroundObstacles(
-            List<Point3d> pts, FireObstacleRouterContext obsCtx, double pipeOdDrw)
+        private static List<Point3d> RouteSegmentStrictlyInside(
+            Point3d p1, Point3d p2, FireObstacleRouterContext obsCtx, double pipeOdDrw)
         {
-            if (pts == null || pts.Count < 2 || obsCtx == null || !obsCtx.HasObstacles)
-                return pts;
+            if (obsCtx == null || !obsCtx.NeedsRouting)
+                return new List<Point3d> { p1, p2 };
 
-            var routed = new List<Point3d> { pts[0] };
-            for (int i = 0; i < pts.Count - 1; i++)
+            if (IsSegmentStrictlyClear(p1, p2, obsCtx, pipeOdDrw * 0.5))
+                return new List<Point3d> { p1, p2 };
+
+            if (!SegmentExitsOuterPoly(p1, p2, obsCtx) && obsCtx.HasObstacles)
             {
-                var leg = RouteSegmentAroundObstacles(pts[i], pts[i + 1], obsCtx, pipeOdDrw, 0);
-                for (int k = 1; k < leg.Count; k++)
-                    routed.Add(leg[k]);
+                var detour = RouteSegmentAroundObstacles(p1, p2, obsCtx, pipeOdDrw, 0);
+                if (detour.Count > 2 && IsPolylineStrictlyClear(detour, obsCtx, pipeOdDrw * 0.35))
+                    return detour;
             }
-            return SimplifyOrthogonalPolyline(routed, Math.Max(pipeOdDrw * 0.25, 1e-3));
+
+            if (obsCtx.OuterPoly != null && obsCtx.OuterPoly.Count >= 3)
+            {
+                if (obsCtx.GridRouter == null)
+                    obsCtx.GridRouter = new FireZoneAStarGrid(obsCtx);
+
+                var gridPath = obsCtx.GridRouter.Route(p1, p2, obsCtx, pipeOdDrw);
+                if (gridPath != null && gridPath.Count >= 2)
+                {
+                    if (gridPath.Count > 2) obsCtx.BypassCount++;
+                    return gridPath;
+                }
+            }
+
+            return RouteSegmentAroundObstacles(p1, p2, obsCtx, pipeOdDrw, 0);
+        }
+
+        private static List<Point3d> RoutePathStrictlyInside(
+            Point3d a, Point3d b, Vector3d firstAxis, Vector3d secondAxis,
+            FireObstacleRouterContext obsCtx, double pipeOdDrw)
+        {
+            if (obsCtx == null || !obsCtx.NeedsRouting)
+                return BuildClean2LegOrtho(a, b, firstAxis, secondAxis, Math.Max(pipeOdDrw, 25.0));
+
+            double minLeg = Math.Max(pipeOdDrw, obsCtx.WallInsetDrw * 0.25);
+            var legA = BuildClean2LegOrtho(a, b, firstAxis, secondAxis, minLeg);
+            if (IsPolylineStrictlyClear(legA, obsCtx, pipeOdDrw * 0.45))
+                return legA;
+
+            var legB = BuildClean2LegOrtho(a, b, secondAxis, firstAxis, minLeg);
+            if (IsPolylineStrictlyClear(legB, obsCtx, pipeOdDrw * 0.45))
+                return legB;
+
+            return RouteSegmentStrictlyInside(a, b, obsCtx, pipeOdDrw);
         }
 
         private static List<Point3d> SimplifyOrthogonalPolyline(List<Point3d> pts, double tol)
@@ -3232,14 +4128,14 @@ namespace HvacDuctPlugin
             double len = p1.DistanceTo(p2);
             if (len < 15.0 * blkScale) return;
 
-            if (obsCtx == null || !obsCtx.HasObstacles)
+            if (obsCtx == null || !obsCtx.NeedsRouting)
             {
                 AppendFirePipeSeg(tr, db, space, p1, p2, dnMm, elvMm, doubleLine, addTag, blkScale, labelUnit);
                 return;
             }
 
             double odDrw = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, dnMm) * blkScale;
-            var path = RouteSegmentAroundObstacles(p1, p2, obsCtx, odDrw, 0);
+            var path = RouteSegmentStrictlyInside(p1, p2, obsCtx, odDrw);
             if (path.Count <= 2)
                 AppendFirePipeSeg(tr, db, space, p1, p2, dnMm, elvMm, doubleLine, addTag, blkScale, labelUnit);
             else
@@ -3252,18 +4148,16 @@ namespace HvacDuctPlugin
             double dnMm, string pipeLayer, double elvMm, bool doubleLine,
             bool addTag, double blkScale, FirePipeLabelUnit labelUnit, FireObstacleRouterContext obsCtx)
         {
-            double dPrim = (toPt - fromPt).DotProduct(primaryAxis);
-            double dPerp = Math.Abs((toPt - fromPt).DotProduct(perpAxis));
-            if (dPrim <= 15.0 * blkScale && dPerp <= 15.0 * blkScale) return;
+            if (fromPt.DistanceTo(toPt) <= 15.0 * blkScale) return;
 
             double odDrw = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, dnMm) * blkScale;
+            double dPerp = Math.Abs((toPt - fromPt).DotProduct(perpAxis));
             if (dPerp > 25.0 * blkScale)
             {
-                var twoLeg = BuildClean2LegOrtho(fromPt, toPt, primaryAxis, perpAxis, 25.0 * blkScale);
-                var routed = RoutePolylineAroundObstacles(twoLeg, obsCtx, odDrw);
+                var routed = RoutePathStrictlyInside(fromPt, toPt, primaryAxis, perpAxis, obsCtx, odDrw);
                 DrawTrimmedFirePolyline(tr, db, space, routed, dnMm, pipeLayer, elvMm, doubleLine, addTag, blkScale, labelUnit);
             }
-            else if (dPrim > 15.0 * blkScale)
+            else
             {
                 AppendFirePipeRouted(tr, db, space, fromPt, toPt, dnMm, pipeLayer, elvMm, doubleLine, addTag, blkScale, labelUnit, obsCtx);
             }
