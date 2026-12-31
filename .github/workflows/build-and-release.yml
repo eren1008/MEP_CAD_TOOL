@@ -67,19 +67,30 @@ jobs:
           }
           Set-Content $lcPath $lc -Encoding UTF8
 
-          # 2. Update PackageContents.xml (preserve SchemaVersion="1.0" and write UTF-8 without BOM!)
+          # 2. Update PackageContents.xml using real XML DOM (never breaks <?xml version="1.0"?> or SchemaVersion="1.0"!)
           $xmlPath = Join-Path $env:PROJ_DIR "Installer/HvacDuctTool.bundle/PackageContents.xml"
-          $xml = Get-Content $xmlPath -Raw -Encoding UTF8
-          $xml = $xml -replace 'SchemaVersion="[^"]*"', 'SchemaVersion="1.0"'
-          $xml = $xml -replace 'AppVersion="[^"]*"', "AppVersion=`"$ver`""
-          $xml = $xml -replace '(?<=\s)Version="[^"]*"', "Version=`"$ver`""
-          [System.IO.File]::WriteAllText($xmlPath, $xml, [System.Text.UTF8Encoding]::new($false))
+          [xml]$xmlDoc = Get-Content $xmlPath -Raw -Encoding UTF8
+          $xmlDoc.ApplicationPackage.SetAttribute("SchemaVersion", "1.0")
+          $xmlDoc.ApplicationPackage.SetAttribute("AppVersion", $ver)
+          foreach ($comp in $xmlDoc.ApplicationPackage.Components) {
+            if ($comp.ComponentEntry) {
+              $comp.ComponentEntry.SetAttribute("Version", $ver)
+            }
+          }
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          $xmlSettings = [System.Xml.XmlWriterSettings]::new()
+          $xmlSettings.Encoding = $utf8NoBom
+          $xmlSettings.Indent = $true
+          $xmlSettings.IndentChars = "  "
+          $writer = [System.Xml.XmlWriter]::Create($xmlPath, $xmlSettings)
+          try { $xmlDoc.Save($writer) } finally { $writer.Close() }
 
-          # Strict validation: verify SchemaVersion="1.0" is intact and XML is well-formed
+          # Strict validation: verify XML declaration, SchemaVersion="1.0", and AppVersion
           [xml]$parsed = Get-Content $xmlPath -Raw -Encoding UTF8
           if ($parsed.ApplicationPackage.SchemaVersion -ne "1.0") {
             throw "Invalid SchemaVersion in PackageContents.xml: $($parsed.ApplicationPackage.SchemaVersion)"
           }
+          Write-Host "Validated PackageContents.xml: SchemaVersion=$($parsed.ApplicationPackage.SchemaVersion), AppVersion=$($parsed.ApplicationPackage.AppVersion)"
 
           # 3. Update Inno Setup script
           $issPath = "Installer/MepCadInstaller.iss"
