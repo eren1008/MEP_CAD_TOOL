@@ -2199,7 +2199,7 @@ namespace HvacDuctPlugin
                         DamperType dType = res.SystemMode == AutoDuctSystemMode.SmokeExtract ? DamperType.FSD : DamperType.VCD;
                         Point3d dPt = geom.StraightStartPt + flowDir * 280.0;
                         double dRot = Math.Atan2(flowDir.Y, flowDir.X);
-                        string dBlkName = $"HVAC_{dType}_PRO_{seg.WidthMm:0}";
+                        string dBlkName = $"HVAC_{dType}_REAL_{seg.WidthMm:0}";
                         ObjectId dDefId = DuctTerminalsCommands.GetOrCreateBlock(
                             tr, db, dBlkName,
                             () => DamperGeometryBuilder.BuildLocalGeometry(dType, seg.WidthMm, isPreview: false));
@@ -2333,7 +2333,7 @@ namespace HvacDuctPlugin
                     // إدراج دامبر VCD مضبوط المقاس (neckW) في منتصف الرقبة بعد الـ Take-Off مباشرة
                     Point3d damperPt = takeoffOutPt + outward * (damperNeckLen * 0.5);
                     double damperRot = Math.Atan2(outward.Y, outward.X);
-                    string vcdBlkName = $"HVAC_VCD_PRO_{neckW:0}";
+                    string vcdBlkName = $"HVAC_VCD_REAL_{neckW:0}";
                     ObjectId vcdDefId = DuctTerminalsCommands.GetOrCreateBlock(
                         tr, db, vcdBlkName,
                         () => DamperGeometryBuilder.BuildLocalGeometry(DamperType.VCD, neckW, isPreview: false));
@@ -2348,11 +2348,11 @@ namespace HvacDuctPlugin
                     AccessoryXDataHelper.AttachDamperMetadata(tr, db, vcdRef, DamperType.VCD, neckW, res.GrilleHeightMm, bopMm);
                 }
 
-                // ③ الجريلة (SMG أو SAG) بعد الدامبر مباشرة
-                string gBlkName = $"HVAC_SG_{res.GrilleType}_{res.GrilleWidthMm:0}";
+                // ③ الجريلة الجانبية الواقعية (SMG أو SAG) بعد الدامبر مباشرة
+                string gBlkName = $"HVAC_SG_REAL_{res.GrilleType}_{res.GrilleWidthMm:0}";
                 ObjectId gDefId = DuctTerminalsCommands.GetOrCreateBlock(
                     tr, db, gBlkName,
-                    () => TerminalsAndEquipBuilder.BuildSideGrilleLocal(res.GrilleType, res.GrilleWidthMm, isPreview: false));
+                    () => RealisticHvacBlocksBuilder.BuildRealisticSideGrilleLocal(res.GrilleType, res.GrilleWidthMm, isPreview: false));
 
                 var gRef = new BlockReference(grilleMountPt, gDefId)
                 {
@@ -2392,24 +2392,33 @@ namespace HvacDuctPlugin
                 double rotRad = Math.Atan2(dir0.Y, dir0.X);
 
                 bool isSmoke = res.SystemMode == AutoDuctSystemMode.SmokeExtract;
+                bool isPress = res.SystemMode == AutoDuctSystemMode.Pressurization;
                 double eqLen = isSmoke
-                    ? Math.Min(2200.0, Math.Max(1200.0, firstSeg.WidthMm * 1.15))
-                    : Math.Min(3400.0, Math.Max(1800.0, firstSeg.WidthMm * 1.50));
+                    ? Math.Min(2200.0, Math.Max(1350.0, firstSeg.WidthMm * 1.35))
+                    : (isPress
+                        ? Math.Min(2400.0, Math.Max(1500.0, firstSeg.WidthMm * 1.45))
+                        : Math.Min(3400.0, Math.Max(2200.0, firstSeg.WidthMm * 1.90)));
                 double eqWid = isSmoke
-                    ? Math.Min(1800.0, Math.Max(900.0, firstSeg.WidthMm * 1.10))
-                    : Math.Min(2000.0, Math.Max(1100.0, firstSeg.WidthMm * 1.10));
-                double stub = isSmoke ? 120.0 : 150.0;
+                    ? Math.Min(1850.0, Math.Max(1050.0, firstSeg.WidthMm * 1.25))
+                    : (isPress
+                        ? Math.Min(1850.0, Math.Max(1150.0, firstSeg.WidthMm * 1.30))
+                        : Math.Min(2100.0, Math.Max(1300.0, firstSeg.WidthMm * 1.35)));
+                double stub = 160.0;
 
+                // وصلة القماش المرنة داخل كل بلوك تنتهي بالضبط عند x = +eqLen/2 + stub وبعرض firstSeg.WidthMm
                 Point3d fanCenter = firstSeg.StartPt - dir0 * (eqLen * 0.5 + stub);
-                double fanBlockRot = isSmoke ? (rotRad + Math.PI) : rotRad;
+                double fanBlockRot = rotRad;
 
-                string typeCode = isSmoke ? "SEF" : "FAHU";
-                string blkName = $"HVAC_EQ_{typeCode}_{eqLen:0}x{eqWid:0}";
+                string typeCode = isSmoke ? "SEF" : (isPress ? "PF" : "FAHU");
+                string blkName = $"HVAC_EQ_REAL_{typeCode}_{eqLen:0}x{eqWid:0}_D{firstSeg.WidthMm:0}";
+                double capturedDuctW = firstSeg.WidthMm;
                 ObjectId fanDefId = DuctTerminalsCommands.GetOrCreateBlock(
                     tr, db, blkName,
                     () => isSmoke
-                        ? TerminalsAndEquipBuilder.BuildSmokeFanLocal(SmokeFanType.SEF, eqLen, eqWid, isPreview: false)
-                        : TerminalsAndEquipBuilder.BuildAirUnitLocal(AirUnitType.FAHU, eqLen, eqWid, isPreview: false));
+                        ? RealisticHvacBlocksBuilder.BuildRealisticSmokeExtractFanLocal(eqLen, eqWid, capturedDuctW, stub, isPreview: false)
+                        : (isPress
+                            ? RealisticHvacBlocksBuilder.BuildRealisticPressurizationFanLocal(eqLen, eqWid, capturedDuctW, stub, isPreview: false)
+                            : RealisticHvacBlocksBuilder.BuildRealisticFahuLocal(eqLen, eqWid, capturedDuctW, stub, isPreview: false)));
 
                 var fanRef = new BlockReference(fanCenter, fanDefId)
                 {

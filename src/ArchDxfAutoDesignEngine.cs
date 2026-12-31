@@ -3628,8 +3628,8 @@ namespace HvacDuctPlugin
                     }
 
                     ObjectId efDefId = DuctTerminalsCommands.GetOrCreateBlock(
-                        tr, db, "HVAC_EQ_TOILET_EF01",
-                        () => TerminalsAndEquipBuilder.BuildSmokeFanLocal(SmokeFanType.SEF, 1100.0, 900.0, isPreview: false));
+                        tr, db, "HVAC_EQ_REAL_TOILET_EF01",
+                        () => RealisticHvacBlocksBuilder.BuildRealisticSmokeExtractFanLocal(1150.0, 950.0, 450.0, 140.0, isPreview: false));
                     var efRef = new BlockReference(efUnitPt, efDefId) { Layer = TerminalsAndEquipBuilder.SmokeEquipLayer };
                     space.AppendEntity(efRef); tr.AddNewlyCreatedDBObject(efRef, true);
                     TerminalEquipXDataHelper.AttachEquipmentData(tr, db, efRef, "SEF", "EF-01", 1100.0, 900.0, totalToiletExhaustCfm);
@@ -3641,11 +3641,14 @@ namespace HvacDuctPlugin
                 double totalEspPa = (totalStraightLossPa + totalElbows * 0.25 * dynPress + 130.0) * 1.15;
                 double totalEspInWg = totalEspPa / 249.0889;
 
+                double capturedMainW0 = mainW0;
                 ObjectId eqDefId = DuctTerminalsCommands.GetOrCreateBlock(
-                    tr, db, $"HVAC_EQ_ARCH_{eqTag}",
+                    tr, db, $"HVAC_EQ_REAL_ARCH_{eqTag}_{capturedMainW0:0}",
                     () => isSmoke
-                        ? TerminalsAndEquipBuilder.BuildSmokeFanLocal(SmokeFanType.SEF, 1600.0, 1200.0, isPreview: false)
-                        : TerminalsAndEquipBuilder.BuildAirUnitLocal(isCooling ? AirUnitType.AHU : AirUnitType.FAHU, 2200.0, 1400.0, isPreview: false));
+                        ? RealisticHvacBlocksBuilder.BuildRealisticSmokeExtractFanLocal(1650.0, 1250.0, capturedMainW0, 160.0, isPreview: false)
+                        : (isPress
+                            ? RealisticHvacBlocksBuilder.BuildRealisticPressurizationFanLocal(1750.0, 1300.0, capturedMainW0, 160.0, isPreview: false)
+                            : RealisticHvacBlocksBuilder.BuildRealisticFahuLocal(2400.0, 1500.0, capturedMainW0, 160.0, isPreview: false)));
 
                 var eqRef = new BlockReference(unitPt, eqDefId)
                 {
@@ -4308,7 +4311,7 @@ namespace HvacDuctPlugin
             Transaction tr, Database db, BlockTableRecord space,
             Point3d pt, Vector3d dir, DamperType dType, double ductW, double ductH, double bopMm)
         {
-            string blkName = $"HVAC_{dType}_PRO_{ductW:0}";
+            string blkName = $"HVAC_{dType}_REAL_{ductW:0}";
             ObjectId defId = DuctTerminalsCommands.GetOrCreateBlock(
                 tr, db, blkName, () => DamperGeometryBuilder.BuildLocalGeometry(dType, ductW, isPreview: false));
             var dRef = new BlockReference(pt, defId)
