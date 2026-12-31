@@ -588,76 +588,422 @@ namespace HvacDuctPlugin
     }
 
     /// <summary>
-    /// محرك تحسين وترتيب مسار اللوب (Nearest-Neighbor + 2-Opt Shortest Orthogonal Routing)
-    /// يضمن مساراً منتظماً وموفراً للكابلات من دائرة البداية عبر كل الغرف والحساسات حتى دائرة النهاية
+    /// محرك التوزيع المنتظم وترتيب مسار اللوب النظيف (Aligned Uniform Grid + Serpentine S-Pattern + Zero-Wrap Cable Routing)
+    /// يمنع الالتفاف ودوران الخطوط حول الحساسات ويضمن توزيعاً متماثلاً 100% لأنظمة Fire Alarm و CO
     /// </summary>
     public static class LoopRouteOptimizer
     {
         public static double ManhattanMm(Point2d a, Point2d b) =>
             Math.Abs(a.X - b.X) + Math.Abs(a.Y - b.Y);
 
-        public static List<Point2d> BuildSnakePath(
-            SprinklerGridCalculation calc,
-            Point3d startPt,
-            Point3d endPt)
+        /// <summary>
+        /// حساب شبكة توزيع منتظمة ومتماثلة بالكامل (Uniform Balanced Grid) بمحاذاة زاوية الـ Polyline الحقيقية
+        /// وبوعي كامل بوحدة الرسم (mm / cm / m):
+        /// • عند wallOffsetCm &lt;= 0: توزيع متماثل بمسافة S/2 من الجدران و S منتظمة بين كل الحساسات (معيار NFPA 72 / CO)
+        /// • عند wallOffsetCm &gt; 0: توزيع منتظم مع الالتزام بإزاحة الجدار المحددة
+        /// </summary>
+        public static SprinklerGridCalculation ComputeUniformBalancedGridAligned(
+            List<Point2d> poly,
+            double maxSpacingXM,
+            double maxSpacingYM,
+            double wallOffsetCm = 0.0,
+            double mmPerDrwUnit = 1.0,
+            double? forcedAngleRad = null)
         {
-            if (calc == null || calc.Points == null || calc.Points.Count == 0)
-                return new List<Point2d>();
-            return OptimizeMultiRoomDetectorOrder(startPt, calc.Points, endPt);
+            if (poly == null || poly.Count < 3)
+                return new SprinklerGridCalculation();
+
+            double mmPerUnit = mmPerDrwUnit > 1e-6 ? mmPerDrwUnit : 1.0;
+            double scale = 1.0 / mmPerUnit; // mm -> drawing units
+            double angleRad = forcedAngleRad.HasValue
+                ? forcedAngleRad.Value
+                : SprinklerPolygonCalculator.DetectDominantEdgeAngleRad(poly);
+
+            double cx = poly.Average(pt0 => pt0.X);
+            double cy = poly.Average(pt0 => pt0.Y);
+            double cosM = Math.Cos(-angleRad), sinM = Math.Sin(-angleRad);
+            double cosP = Math.Cos(angleRad), sinP = Math.Sin(angleRad);
+
+            var localPoly = new List<Point2d>(poly.Count);
+            foreach (var p in poly)
+            {
+                double dx = p.X - cx, dy = p.Y - cy;
+                localPoly.Add(new Point2d(dx * cosM - dy * sinM, dx * sinM + dy * cosM));
+            }
+
+            SprinklerPolygonCalculator.GetBounds(localPoly, out double minX, out double minY, out double maxX, out double maxY);
+            double widthDrw = Math.Max(100.0 * scale, maxX - minX);
+            double heightDrw = Math.Max(100.0 * scale, maxY - minY);
+            double widthMm = widthDrw * mmPerUnit;
+            double heightMm = heightDrw * mmPerUnit;
+            double areaM2 = SprinklerPolygonCalculator.ComputeAreaM2(localPoly) * (mmPerUnit * mmPerUnit);
+
+            double maxSxDrw = Math.Max(500.0, maxSpacingXM * 1000.0) * scale;
+            double maxSyDrw = Math.Max(500.0, maxSpacingYM * 1000.0) * scale;
+
+            int nx, ny;
+            double startX, startY, stepXDrw, stepYDrw;
+            double wallXDrw, wallYDrw;
+
+            if (wallOffsetCm <= 0.5)
+            {
+                // التوزيع المتماثل المثالي (Uniform S/2): كل الحساسات متساوية البعد تماماً عن بعضها وعن الجدران
+                nx = Math.Max(1, (int)Math.Ceiling(widthDrw / maxSxDrw));
+                ny = Math.Max(1, (int)Math.Ceiling(heightDrw / maxSyDrw));
+                stepXDrw = widthDrw / nx;
+                stepYDrw = heightDrw / ny;
+                wallXDrw = stepXDrw * 0.5;
+                wallYDrw = stepYDrw * 0.5;
+                startX = minX + wallXDrw;
+                startY = minY + wallYDrw;
+            }
+            else
+            {
+                double offDrw = Math.Max(100.0, wallOffsetCm * 10.0) * scale;
+                double effX = widthDrw - 2.0 * offDrw;
+                double effY = heightDrw - 2.0 * offDrw;
+
+                if (effX <= 100.0 * scale)
+                {
+                    nx = 1;
+                    stepXDrw = widthDrw;
+                    wallXDrw = widthDrw * 0.5;
+                    startX = (minX + maxX) * 0.5;
+                }
+                else
+                {
+                    nx = Math.Max(2, (int)Math.Ceiling(effX / maxSxDrw) + 1);
+                    stepXDrw = effX / (nx - 1);
+                    wallXDrw = offDrw;
+                    startX = minX + offDrw;
+                }
+
+                if (effY <= 100.0 * scale)
+                {
+                    ny = 1;
+                    stepYDrw = heightDrw;
+                    wallYDrw = heightDrw * 0.5;
+                    startY = (minY + maxY) * 0.5;
+                }
+                else
+                {
+                    ny = Math.Max(2, (int)Math.Ceiling(effY / maxSyDrw) + 1);
+                    stepYDrw = effY / (ny - 1);
+                    wallYDrw = offDrw;
+                    startY = minY + offDrw;
+                }
+            }
+
+            var calc = new SprinklerGridCalculation
+            {
+                RoomAreaM2 = areaM2,
+                BoxWidthM = widthMm / 1000.0,
+                BoxHeightM = heightMm / 1000.0,
+                WallOffsetXCm = (wallXDrw * mmPerUnit) / 10.0,
+                WallOffsetYCm = (wallYDrw * mmPerUnit) / 10.0,
+                WallOffsetCm = Math.Min(wallXDrw, wallYDrw) * mmPerUnit / 10.0,
+                Cols = nx,
+                Rows = ny,
+                ActualSxM = nx > 1 ? (stepXDrw * mmPerUnit) / 1000.0 : (widthMm / 1000.0),
+                ActualSyM = ny > 1 ? (stepYDrw * mmPerUnit) / 1000.0 : (heightMm / 1000.0)
+            };
+
+            long est = (long)nx * ny;
+            calc.EstimatedGridCount = est;
+            if (est > 15000)
+            {
+                calc.TooManySprinklers = true;
+                return calc;
+            }
+
+            Point2d ToWorld(double lx, double ly) =>
+                new Point2d(cx + lx * cosP - ly * sinP, cy + lx * sinP + ly * cosP);
+
+            double minEdgeGuard = wallOffsetCm > 0.5
+                ? Math.Min(wallXDrw, wallYDrw) * 0.40
+                : Math.Min(150.0 * scale, Math.Min(stepXDrw, stepYDrw) * 0.12);
+
+            for (int r = 0; r < ny; r++)
+            {
+                double ly = startY + (r * stepYDrw);
+                var rowPts = new List<Point2d>();
+
+                for (int c = 0; c < nx; c++)
+                {
+                    double lx = startX + (c * stepXDrw);
+                    var lpt = new Point2d(lx, ly);
+
+                    if (SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(lpt, localPoly) &&
+                        SprinklerPolygonCalculator.DistanceToEdgesMm(lpt, localPoly) >= minEdgeGuard)
+                    {
+                        Point2d wpt = ToWorld(lx, ly);
+                        calc.Points.Add(wpt);
+                        rowPts.Add(wpt);
+                    }
+                }
+
+                if (rowPts.Count > 0)
+                    calc.RowGroups.Add(rowPts);
+            }
+
+            if (calc.Points.Count == 0)
+            {
+                Point2d ctr = ToWorld((minX + maxX) * 0.5, (minY + maxY) * 0.5);
+                if (!SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(ctr, poly))
+                    ctr = new Point2d(cx, cy);
+                calc.Points.Add(ctr);
+                calc.RowGroups.Add(new List<Point2d> { ctr });
+                calc.Cols = 1;
+                calc.Rows = 1;
+            }
+
+            return calc;
         }
 
         /// <summary>
-        /// يرتب جميع الحساسات عبر خوارزمية Nearest-Neighbor متبوعة بتحسين 2-Opt لإيجاد أقصر وأكثر مسار موفر للكابلات
+        /// يرتب نقاط الشبكة المنتظمة بمسار S-Pattern (متعرّج منتظم صفاً بصف أو عموداً بعمود) بدون أي التفاف أو عشوائية
         /// </summary>
-        public static List<Point2d> OptimizeMultiRoomDetectorOrder(
+        public static List<Point2d> BuildSnakePath(
+            SprinklerGridCalculation calc,
             Point3d startPt,
-            List<Point2d> detectors,
-            Point3d endPt)
+            Point3d endPt,
+            double angleRad = 0.0)
         {
-            if (detectors == null || detectors.Count == 0)
+            if (calc == null || calc.Points == null || calc.Points.Count == 0)
                 return new List<Point2d>();
-            if (detectors.Count == 1)
-                return new List<Point2d> { detectors[0] };
+            return BuildCleanSerpentineOrder(calc.Points, startPt, endPt, angleRad);
+        }
+
+        /// <summary>
+        /// ترتيب متعرّج منتظم (Serpentine S-Pattern) يجرب الصفوف والأعمدة في اتجاهات الدخول الأربعة ويختار أقصر مسار بلا تقاطع أو التفاف
+        /// </summary>
+        public static List<Point2d> BuildCleanSerpentineOrder(
+            List<Point2d> pts,
+            Point3d startPt,
+            Point3d endPt,
+            double angleRad = 0.0)
+        {
+            if (pts == null || pts.Count == 0) return new List<Point2d>();
+            if (pts.Count == 1) return new List<Point2d> { pts[0] };
+
+            double ux = Math.Cos(angleRad), uy = Math.Sin(angleRad);
+            double nx = -uy, ny = ux;
+
+            double ProjU(Point2d ptIn) => ptIn.X * ux + ptIn.Y * uy;
+            double ProjN(Point2d ptIn) => ptIn.X * nx + ptIn.Y * ny;
+            double RotManh(Point2d ptA, Point2d ptB) => Math.Abs(ProjU(ptA) - ProjU(ptB)) + Math.Abs(ProjN(ptA) - ProjN(ptB));
 
             Point2d s2 = new Point2d(startPt.X, startPt.Y);
             Point2d e2 = new Point2d(endPt.X, endPt.Y);
 
-            int n = detectors.Count;
+            List<List<Point2d>> GroupIntoStrips(bool byRow)
+            {
+                var tagged = new List<(double Key, double Along, Point2d Pt)>(pts.Count);
+                foreach (var pt in pts)
+                {
+                    double k = byRow ? ProjN(pt) : ProjU(pt);
+                    double al = byRow ? ProjU(pt) : ProjN(pt);
+                    tagged.Add((k, al, pt));
+                }
+                tagged.Sort((tA, tB) => tA.Key.CompareTo(tB.Key));
+
+                double minGap = double.MaxValue;
+                for (int i = 0; i < tagged.Count - 1; i++)
+                {
+                    double g = tagged[i + 1].Key - tagged[i].Key;
+                    if (g > 1e-2 && g < minGap)
+                        minGap = g;
+                }
+                // نحسب تسامح التجميع كنسبة من أصغر خطوة فعلية بين الصفوف (يدعم mm و cm و m تلقائياً)
+                double spanKey = tagged[tagged.Count - 1].Key - tagged[0].Key;
+                double tol = minGap < double.MaxValue * 0.5
+                    ? Math.Max(minGap * 0.42, spanKey * 0.015)
+                    : Math.Max(spanKey * 0.05, 0.2);
+
+                // إذا كانت الفجوة الصغرى مجرد اهتزاز بسيط (< 8% من العرض الكلي) نوسّع قليلاً للعثور على الخطوة الحقيقية
+                if (spanKey > 1e-3 && minGap < spanKey * 0.08)
+                {
+                    double robustGap = double.MaxValue;
+                    for (int i = 0; i < tagged.Count - 1; i++)
+                    {
+                        double g = tagged[i + 1].Key - tagged[i].Key;
+                        if (g >= spanKey * 0.08 && g < robustGap)
+                            robustGap = g;
+                    }
+                    if (robustGap < double.MaxValue * 0.5)
+                        tol = robustGap * 0.42;
+                }
+
+                var strips = new List<(double MeanKey, List<(double Along, Point2d Pt)> Items)>();
+                foreach (var item in tagged)
+                {
+                    if (strips.Count == 0 || Math.Abs(item.Key - strips[strips.Count - 1].MeanKey) > tol)
+                    {
+                        strips.Add((item.Key, new List<(double Along, Point2d Pt)> { (item.Along, item.Pt) }));
+                    }
+                    else
+                    {
+                        var cur = strips[strips.Count - 1];
+                        cur.Items.Add((item.Along, item.Pt));
+                        double sumK = 0.0;
+                        foreach (var sub in cur.Items)
+                            sumK += (byRow ? ProjN(sub.Pt) : ProjU(sub.Pt));
+                        strips[strips.Count - 1] = (sumK / cur.Items.Count, cur.Items);
+                    }
+                }
+
+                var outStrips = new List<List<Point2d>>(strips.Count);
+                foreach (var st in strips)
+                {
+                    st.Items.Sort((sA, sB) => sA.Along.CompareTo(sB.Along));
+                    var rowPts = new List<Point2d>(st.Items.Count);
+                    foreach (var it in st.Items) rowPts.Add(it.Pt);
+                    outStrips.Add(rowPts);
+                }
+                return outStrips;
+            }
+
+            List<Point2d> bestOrder = null;
+            double bestScore = double.MaxValue;
+
+            for (int mode = 0; mode < 2; mode++)
+            {
+                var baseStrips = GroupIntoStrips(mode == 0);
+                if (baseStrips.Count == 0) continue;
+
+                for (int revStrips = 0; revStrips < 2; revStrips++)
+                {
+                    var stList = new List<List<Point2d>>(baseStrips);
+                    if (revStrips == 1) stList.Reverse();
+
+                    for (int startRev = 0; startRev < 2; startRev++)
+                    {
+                        var ord = new List<Point2d>(pts.Count);
+                        for (int idx = 0; idx < stList.Count; idx++)
+                        {
+                            bool goRev = (startRev == 1) ? (idx % 2 == 0) : (idx % 2 == 1);
+                            if (goRev)
+                            {
+                                for (int k = stList[idx].Count - 1; k >= 0; k--)
+                                    ord.Add(stList[idx][k]);
+                            }
+                            else
+                            {
+                                for (int k = 0; k < stList[idx].Count; k++)
+                                    ord.Add(stList[idx][k]);
+                            }
+                        }
+
+                        double cost = RotManh(s2, ord[0]) + RotManh(ord[ord.Count - 1], e2);
+                        for (int k = 0; k < ord.Count - 1; k++)
+                            cost += RotManh(ord[k], ord[k + 1]);
+
+                        if (cost < bestScore)
+                        {
+                            bestScore = cost;
+                            bestOrder = ord;
+                        }
+                    }
+                }
+            }
+
+            return bestOrder ?? new List<Point2d>(pts);
+        }
+
+        /// <summary>
+        /// يرتب الغرف المتعددة أولاً كوحدات متماسكة ثم يرتب الحساسات داخل كل غرفة بمسار S-Pattern نظيف
+        /// (يمنع القفز من غرفة لأخرى والعودة إليها، ويمنع التفاف الكابلات حول الحساسات!)
+        /// </summary>
+        public static List<Point2d> OptimizeRoomGroupedOrder(
+            Point3d startPt,
+            List<FireAlarmRoomPlan> rooms,
+            Point3d endPt,
+            double floorAngleRad = 0.0)
+        {
+            if (rooms == null || rooms.Count == 0)
+                return new List<Point2d>();
+
+            var nonEmpty = rooms.Where(rm => rm != null && rm.Detectors != null && rm.Detectors.Count > 0).ToList();
+            if (nonEmpty.Count == 0) return new List<Point2d>();
+            if (nonEmpty.Count == 1)
+                return BuildCleanSerpentineOrder(nonEmpty[0].Detectors, startPt, endPt, floorAngleRad);
+
+            // 1. ترتيب الغرف حسب مراكزها (Nearest + 2-Opt على الغرف فقط)
+            var roomCenters = new List<Point2d>(nonEmpty.Count);
+            foreach (var rm in nonEmpty)
+            {
+                double rx = rm.Detectors.Average(dp0 => dp0.X);
+                double ry = rm.Detectors.Average(dp0 => dp0.Y);
+                roomCenters.Add(new Point2d(rx, ry));
+            }
+
+            var orderedRoomIndices = OrderIndicesShortestPath(
+                new Point2d(startPt.X, startPt.Y),
+                roomCenters,
+                new Point2d(endPt.X, endPt.Y));
+
+            // 2. داخل كل غرفة نرتب الحساسات بمسار S-Pattern نظيف من نقطة الدخول من الغرفة السابقة نحو الغرفة التالية
+            var result = new List<Point2d>();
+            Point3d curEntry = startPt;
+
+            for (int rIdx = 0; rIdx < orderedRoomIndices.Count; rIdx++)
+            {
+                var rm = nonEmpty[orderedRoomIndices[rIdx]];
+                Point3d nextTarget = (rIdx + 1 < orderedRoomIndices.Count)
+                    ? new Point3d(roomCenters[orderedRoomIndices[rIdx + 1]].X, roomCenters[orderedRoomIndices[rIdx + 1]].Y, 0.0)
+                    : endPt;
+
+                double rmAng = rm.Polygon != null && rm.Polygon.Count >= 3
+                    ? SprinklerPolygonCalculator.DetectDominantEdgeAngleRad(rm.Polygon)
+                    : floorAngleRad;
+
+                var rmOrd = BuildCleanSerpentineOrder(rm.Detectors, curEntry, nextTarget, rmAng);
+                result.AddRange(rmOrd);
+                if (rmOrd.Count > 0)
+                {
+                    Point2d lastPt = rmOrd[rmOrd.Count - 1];
+                    curEntry = new Point3d(lastPt.X, lastPt.Y, 0.0);
+                }
+            }
+
+            return result;
+        }
+
+        private static List<int> OrderIndicesShortestPath(Point2d s2, List<Point2d> pts, Point2d e2)
+        {
+            int n = pts.Count;
+            if (n == 0) return new List<int>();
+            if (n == 1) return new List<int> { 0 };
+
             var remaining = new HashSet<int>();
             for (int i = 0; i < n; i++) remaining.Add(i);
 
             var order = new List<int>(n);
             Point2d cur = s2;
-
             while (remaining.Count > 0)
             {
                 int bestIdx = -1;
                 double bestD = double.MaxValue;
                 foreach (int idx in remaining)
                 {
-                    double d = ManhattanMm(cur, detectors[idx]);
-                    if (d < bestD)
-                    {
-                        bestD = d;
-                        bestIdx = idx;
-                    }
+                    double d = ManhattanMm(cur, pts[idx]);
+                    if (d < bestD) { bestD = d; bestIdx = idx; }
                 }
                 order.Add(bestIdx);
                 remaining.Remove(bestIdx);
-                cur = detectors[bestIdx];
+                cur = pts[bestIdx];
             }
 
             double PathCost(List<int> ord)
             {
-                double total = ManhattanMm(s2, detectors[ord[0]]);
+                double total = ManhattanMm(s2, pts[ord[0]]);
                 for (int k = 0; k < ord.Count - 1; k++)
-                    total += ManhattanMm(detectors[ord[k]], detectors[ord[k + 1]]);
-                total += ManhattanMm(detectors[ord[ord.Count - 1]], e2);
+                    total += ManhattanMm(pts[ord[k]], pts[ord[k + 1]]);
+                total += ManhattanMm(pts[ord[ord.Count - 1]], e2);
                 return total;
             }
 
-            // تحسين 2-Opt لإزالة أي تقاطعات أو التفافات غير ضرورية
-            if (n >= 3 && n <= 160)
+            if (n >= 3 && n <= 120)
             {
                 bool improved = true;
                 int guard = 0;
@@ -675,7 +1021,7 @@ namespace HvacDuctPlugin
                             for (int c = j + 1; c < n; c++) cand.Add(order[c]);
 
                             double cc = PathCost(cand);
-                            if (cc + 5.0 < bestCost)
+                            if (cc + 1e-3 < bestCost)
                             {
                                 order = cand;
                                 bestCost = cc;
@@ -685,49 +1031,56 @@ namespace HvacDuctPlugin
                     }
                 }
             }
-
-            var result = new List<Point2d>(n);
-            foreach (int idx in order)
-                result.Add(detectors[idx]);
-            return result;
+            return order;
         }
 
         /// <summary>
-        /// يحسب أفضل نقطتي بداية ونهاية تلقائياً على حافة المساحة الإجمالية لتوفير طول كابل اللوب
+        /// يحافظ على التوافق الخلفي مع بقية الملفات ويستخدم مسار S-Pattern النظيف بدلاً من الترتيب العشوائي الملتف
+        /// </summary>
+        public static List<Point2d> OptimizeMultiRoomDetectorOrder(
+            Point3d startPt,
+            List<Point2d> detectors,
+            Point3d endPt,
+            double angleRad = 0.0)
+        {
+            return BuildCleanSerpentineOrder(detectors, startPt, endPt, angleRad);
+        }
+
+        /// <summary>
+        /// يحسب أفضل نقطتي بداية ونهاية تلقائياً على حافة المساحة الإجمالية لتوفير طول كابل اللوب (مع دعم وحدات الرسم)
         /// </summary>
         public static void ComputeOptimalStartAndEnd(
             List<Point2d> floorPoly,
             List<Point2d> detectors,
             out Point3d bestStart,
-            out Point3d bestEnd)
+            out Point3d bestEnd,
+            double mmPerDrwUnit = 1.0)
         {
+            double sc = mmPerDrwUnit > 1e-6 ? (1.0 / mmPerDrwUnit) : 1.0;
             SprinklerPolygonCalculator.GetBounds(floorPoly, out double minX, out double minY, out double maxX, out double maxY);
             Point2d anchor;
             if (detectors != null && detectors.Count > 0)
             {
-                // نختار أقرب حساس إلى محيط المخطط
-                anchor = detectors.OrderBy(d => SprinklerPolygonCalculator.DistanceToEdgesMm(d, floorPoly)).First();
+                anchor = detectors.OrderBy(det0 => SprinklerPolygonCalculator.DistanceToEdgesMm(det0, floorPoly)).First();
             }
             else
             {
-                anchor = new Point2d(minX + 600.0, (minY + maxY) * 0.5);
+                anchor = new Point2d(minX + 600.0 * sc, (minY + maxY) * 0.5);
             }
 
-            // إسقاط عمودي على أقرب ضلع من حدود المخطط وإزاحته للداخل بمسافة 350مم
             Point2d edgePt = FindClosestBoundaryPoint(anchor, floorPoly);
             Vector2d inward = (anchor - edgePt);
-            if (inward.Length > 50.0)
-                edgePt = edgePt + inward.GetNormal() * Math.Min(350.0, inward.Length * 0.4);
+            if (inward.Length > 50.0 * sc)
+                edgePt = edgePt + inward.GetNormal() * Math.Min(380.0 * sc, inward.Length * 0.35);
 
-            // نضع دائرة Start ودائرة End جنباً إلى جنب بانتظام بمسافة 600مم
-            Vector2d tangent = inward.Length > 5.0
+            Vector2d tangent = inward.Length > 5.0 * sc
                 ? new Vector2d(-inward.GetNormal().Y, inward.GetNormal().X)
                 : new Vector2d(1.0, 0.0);
 
             bestStart = new Point3d(edgePt.X, edgePt.Y, 0.0);
-            Point2d endCand = edgePt + tangent * 650.0;
+            Point2d endCand = edgePt + tangent * (700.0 * sc);
             if (!SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(endCand, floorPoly))
-                endCand = edgePt - tangent * 650.0;
+                endCand = edgePt - tangent * (700.0 * sc);
             bestEnd = new Point3d(endCand.X, endCand.Y, 0.0);
         }
 
@@ -748,25 +1101,48 @@ namespace HvacDuctPlugin
             return best;
         }
 
-        public static double EstimateCableLengthMeters(Point3d startPt, List<Point2d> orderedPts, Point3d endPt)
+        public static double EstimateCableLengthMeters(
+            Point3d startPt, List<Point2d> orderedPts, Point3d endPt, double mmPerDrwUnit = 1.0)
         {
+            double mmPerUnit = mmPerDrwUnit > 1e-6 ? mmPerDrwUnit : 1.0;
             if (orderedPts == null || orderedPts.Count == 0)
-                return (Math.Abs(startPt.X - endPt.X) + Math.Abs(startPt.Y - endPt.Y)) / 1000.0;
+                return ((Math.Abs(startPt.X - endPt.X) + Math.Abs(startPt.Y - endPt.Y)) * mmPerUnit) / 1000.0;
 
-            double totalMm = 0.0;
+            double totalDrw = 0.0;
             Point3d prev = startPt;
             foreach (Point2d p in orderedPts)
             {
                 Point3d cur = new Point3d(p.X, p.Y, 0.0);
-                totalMm += Math.Abs(cur.X - prev.X) + Math.Abs(cur.Y - prev.Y);
+                totalDrw += Math.Abs(cur.X - prev.X) + Math.Abs(cur.Y - prev.Y);
                 prev = cur;
             }
-            totalMm += Math.Abs(endPt.X - prev.X) + Math.Abs(endPt.Y - prev.Y);
-            return totalMm / 1000.0;
+            totalDrw += Math.Abs(endPt.X - prev.X) + Math.Abs(endPt.Y - prev.Y);
+            return (totalDrw * mmPerUnit) / 1000.0;
+        }
+
+        private static double PointToSegDist2d(Point2d p, Point2d a, Point2d b)
+        {
+            double dx = b.X - a.X, dy = b.Y - a.Y;
+            double lsq = dx * dx + dy * dy;
+            if (lsq < 1e-9) return p.GetDistanceTo(a);
+            double t = Math.Max(0.0, Math.Min(1.0, ((p.X - a.X) * dx + (p.Y - a.Y) * dy) / lsq));
+            return p.GetDistanceTo(new Point2d(a.X + t * dx, a.Y + t * dy));
+        }
+
+        private static bool SegmentsProperlyCross(Point2d a, Point2d b, Point2d c, Point2d d)
+        {
+            double Cross(Point2d o, Point2d p, Point2d q) => (p.X - o.X) * (q.Y - o.Y) - (p.Y - o.Y) * (q.X - o.X);
+            double d1 = Cross(c, d, a), d2 = Cross(c, d, b);
+            double d3 = Cross(a, b, c), d4 = Cross(a, b, d);
+            return (((d1 > 1e-5 && d2 < -1e-5) || (d1 < -1e-5 && d2 > 1e-5)) &&
+                    ((d3 > 1e-5 && d4 < -1e-5) || (d3 < -1e-5 && d4 > 1e-5)));
         }
 
         /// <summary>
-        /// يرسم مسار كابل اللوب المتعامد المنتظم مع محاذاة الخطوط وتنظيف الكسرات الصغيرة (< 120مم)
+        /// يرسم مسار كابل اللوب المتعامد النظيف بدون أي التفاف أو دوران حول الحساسات:
+        /// • يقص الكابل بدقة عند حافة دائرة كل حساس (لا يدخل فوق النص داخل الحساس أبداً)
+        /// • يختار زاوية الكوع (L-Bend) التي لا تمر على أي حساس آخر ولا تتقاطع مع الكابلات المرسومة
+        /// • إذا كان خط العودة إلى END سيمر عبر حساسات، يلتف بنظافة من ممر خارجي موازٍ بدون أي تراكب!
         /// </summary>
         public static double DrawAddressableLoopCable(
             Transaction tr,
@@ -778,123 +1154,214 @@ namespace HvacDuctPlugin
             string cableLayer,
             string systemCode,
             int loopNo,
-            short arrowColor)
+            short arrowColor,
+            double mmPerDrwUnit = 1.0,
+            double angleRad = 0.0,
+            double detectorRadiusMm = 140.0)
         {
-            // محاذاة إحداثيات الحساسات المتقاربة أفقياً أو رأسياً (< 120مم) ليكون الكابل مستقيماً تماماً
-            var alignedDets = new List<Point2d>();
-            foreach (Point2d d in orderedDetectors)
+            double mmPerUnit = mmPerDrwUnit > 1e-6 ? mmPerDrwUnit : 1.0;
+            double sc = 1.0 / mmPerUnit;
+            double detTrimDrw = detectorRadiusMm * sc;
+            double startEndTrimDrw = 175.0 * sc;
+            double cableWidthDrw = 22.0 * sc;
+            double colTolDrw = 260.0 * sc;
+            double clearCheckDrw = detTrimDrw * 2.05;
+            double laneClearDrw = Math.Max(550.0 * sc, detTrimDrw * 3.8);
+
+            double ux = Math.Cos(angleRad), uy = Math.Sin(angleRad);
+            double nx = -uy, ny = ux;
+
+            double ProjU(Point2d ptIn) => ptIn.X * ux + ptIn.Y * uy;
+            double ProjN(Point2d ptIn) => ptIn.X * nx + ptIn.Y * ny;
+            Point2d FromUN(double u, double v) => new Point2d(u * ux + v * nx, u * uy + v * ny);
+
+            var allDets = orderedDetectors ?? new List<Point2d>();
+            var nodes = new List<Point2d>(allDets.Count + 2) { new Point2d(startPt.X, startPt.Y) };
+            nodes.AddRange(allDets);
+            nodes.Add(new Point2d(endPt.X, endPt.Y));
+
+            double uMin = nodes.Min(np0 => ProjU(np0));
+            double uMax = nodes.Max(np0 => ProjU(np0));
+            double vMin = nodes.Min(np0 => ProjN(np0));
+            double vMax = nodes.Max(np0 => ProjN(np0));
+
+            var drawnSegs = new List<(Point2d A, Point2d B)>();
+
+            int ScoreSegment(Point2d segA, Point2d segB, Point2d ignoreA, Point2d ignoreB)
             {
-                double x = d.X;
-                double y = d.Y;
-                if (alignedDets.Count > 0)
+                int penalty = 0;
+                double igTol = 40.0 * sc;
+                foreach (var d in allDets)
                 {
-                    Point2d prev = alignedDets[alignedDets.Count - 1];
-                    if (Math.Abs(x - prev.X) < 120.0) x = prev.X;
-                    if (Math.Abs(y - prev.Y) < 120.0) y = prev.Y;
-                }
-                alignedDets.Add(new Point2d(x, y));
-            }
-
-            var rawVertices = new List<Point2d> { new Point2d(startPt.X, startPt.Y) };
-
-            void AddCleanOrthogonalStep(Point2d from, Point2d to, bool preferHorzFirst)
-            {
-                double dx = Math.Abs(to.X - from.X);
-                double dy = Math.Abs(to.Y - from.Y);
-                if (dx > 80.0 && dy > 80.0)
-                {
-                    Point2d elbow = preferHorzFirst ? new Point2d(to.X, from.Y) : new Point2d(from.X, to.Y);
-                    rawVertices.Add(elbow);
-                }
-                rawVertices.Add(to);
-            }
-
-            if (alignedDets.Count > 0)
-            {
-                Point2d prev = rawVertices[0];
-                bool startHorz = Math.Abs(alignedDets[0].X - prev.X) >= Math.Abs(alignedDets[0].Y - prev.Y);
-                AddCleanOrthogonalStep(prev, alignedDets[0], startHorz);
-                prev = alignedDets[0];
-
-                for (int i = 1; i < alignedDets.Count; i++)
-                {
-                    Point2d next = alignedDets[i];
-                    bool horz = Math.Abs(next.X - prev.X) >= Math.Abs(next.Y - prev.Y);
-                    AddCleanOrthogonalStep(prev, next, horz);
-                    prev = next;
-                }
-
-                Point2d end2 = new Point2d(endPt.X, endPt.Y);
-                bool endHorz = Math.Abs(end2.X - prev.X) >= Math.Abs(end2.Y - prev.Y);
-                AddCleanOrthogonalStep(prev, end2, endHorz);
-            }
-            else
-            {
-                AddCleanOrthogonalStep(rawVertices[0], new Point2d(endPt.X, endPt.Y), true);
-            }
-
-            // دمج النقاط المتكررة أو الواقعة على استقامة واحدة
-            var vertices = new List<Point2d> { rawVertices[0] };
-            for (int i = 1; i < rawVertices.Count; i++)
-            {
-                Point2d p = rawVertices[i];
-                if (p.GetDistanceTo(vertices[vertices.Count - 1]) < 15.0) continue;
-                if (vertices.Count >= 2)
-                {
-                    Point2d a = vertices[vertices.Count - 2];
-                    Point2d b = vertices[vertices.Count - 1];
-                    bool colX = Math.Abs(a.X - b.X) < 10.0 && Math.Abs(b.X - p.X) < 10.0;
-                    bool colY = Math.Abs(a.Y - b.Y) < 10.0 && Math.Abs(b.Y - p.Y) < 10.0;
-                    if (colX || colY)
-                    {
-                        vertices[vertices.Count - 1] = p;
+                    if (d.GetDistanceTo(ignoreA) < igTol || d.GetDistanceTo(ignoreB) < igTol)
                         continue;
+                    if (PointToSegDist2d(d, segA, segB) < clearCheckDrw)
+                        penalty += 100;
+                }
+                foreach (var seg in drawnSegs)
+                {
+                    if (SegmentsProperlyCross(segA, segB, seg.A, seg.B))
+                        penalty += 25;
+                }
+                return penalty;
+            }
+
+            int ScorePath(List<Point2d> path, Point2d igA, Point2d igB)
+            {
+                int pen = 0;
+                for (int k = 0; k < path.Count - 1; k++)
+                    pen += ScoreSegment(path[k], path[k + 1], igA, igB);
+                return pen;
+            }
+
+            double PathLenDrw(List<Point2d> path)
+            {
+                double tot = 0.0;
+                for (int k = 0; k < path.Count - 1; k++)
+                    tot += path[k].GetDistanceTo(path[k + 1]);
+                return tot;
+            }
+
+            double totalLenDrw = 0.0;
+
+            for (int idx = 0; idx < nodes.Count - 1; idx++)
+            {
+                Point2d a = nodes[idx];
+                Point2d b = nodes[idx + 1];
+                if (a.GetDistanceTo(b) < 25.0 * sc) continue;
+
+                double ua = ProjU(a), va = ProjN(a);
+                double ub = ProjU(b), vb = ProjN(b);
+                double du = Math.Abs(ub - ua), dv = Math.Abs(vb - va);
+
+                List<Point2d> chosenPath = null;
+
+                // 1) إذا كانت النقطتان على نفس الصف أو العمود -> خط مستقيم واحد نظيف بدون أي كسرات!
+                if (du <= colTolDrw || dv <= colTolDrw)
+                {
+                    var straight = new List<Point2d> { a, b };
+                    if (ScorePath(straight, a, b) == 0)
+                        chosenPath = straight;
+                }
+
+                // 2) تجربة كوعين متعامدين نظيفين (L-Bend) مع تجنب المرور على أي حساس أو تقاطع مع خط مرسوم
+                if (chosenPath == null)
+                {
+                    Point2d c1 = FromUN(ub, va);
+                    Point2d c2 = FromUN(ua, vb);
+                    var p1 = new List<Point2d> { a, c1, b };
+                    var p2 = new List<Point2d> { a, c2, b };
+                    int s1 = ScorePath(p1, a, b);
+                    int s2 = ScorePath(p2, a, b);
+
+                    if (s1 < 100 || s2 < 100)
+                    {
+                        if (s1 < s2) chosenPath = p1;
+                        else if (s2 < s1) chosenPath = p2;
+                        else chosenPath = (du >= dv) ? p1 : p2;
+                    }
+                    else
+                    {
+                        // 3) إذا كان المسار المباشر يقطع حساسات وسطية (مثلاً خط العودة إلى END): ممر محيطي نظيف خارج الحساسات!
+                        var lanes = new List<List<Point2d>>
+                        {
+                            new List<Point2d> { a, FromUN(ua, vMin - laneClearDrw), FromUN(ub, vMin - laneClearDrw), b },
+                            new List<Point2d> { a, FromUN(ua, vMax + laneClearDrw), FromUN(ub, vMax + laneClearDrw), b },
+                            new List<Point2d> { a, FromUN(uMin - laneClearDrw, va), FromUN(uMin - laneClearDrw, vb), b },
+                            new List<Point2d> { a, FromUN(uMax + laneClearDrw, va), FromUN(uMax + laneClearDrw, vb), b }
+                        };
+
+                        double bestMetric = double.MaxValue;
+                        foreach (var lp in lanes)
+                        {
+                            int pen = ScorePath(lp, a, b);
+                            double metric = pen * 100000.0 + PathLenDrw(lp);
+                            if (metric < bestMetric)
+                            {
+                                bestMetric = metric;
+                                chosenPath = lp;
+                            }
+                        }
                     }
                 }
-                vertices.Add(p);
+
+                // تنظيف النقاط المتكررة أو المتقاربة جداً
+                var cleanPts = new List<Point2d> { chosenPath[0] };
+                for (int k = 1; k < chosenPath.Count; k++)
+                {
+                    if (chosenPath[k].GetDistanceTo(cleanPts[cleanPts.Count - 1]) > 15.0 * sc)
+                        cleanPts.Add(chosenPath[k]);
+                }
+                if (cleanPts.Count < 2) continue;
+
+                // تسجيل الأضلاع الأصلية لاكتشاف التقاطع لاحقاً
+                for (int k = 0; k < cleanPts.Count - 1; k++)
+                    drawnSegs.Add((cleanPts[k], cleanPts[k + 1]));
+
+                // قص طرفي الوصلة عند محيط دائرة الحساس / START / END حتى لا يدخل الكابل داخل رمز الحساس!
+                double rStart = (idx == 0) ? startEndTrimDrw : detTrimDrw;
+                double rEnd = (idx == nodes.Count - 2) ? startEndTrimDrw : detTrimDrw;
+
+                double dFirst = cleanPts[0].GetDistanceTo(cleanPts[1]);
+                if (dFirst > rStart + 15.0 * sc)
+                {
+                    Vector2d v0 = (cleanPts[1] - cleanPts[0]).GetNormal();
+                    cleanPts[0] = cleanPts[0] + v0 * rStart;
+                }
+
+                int lastI = cleanPts.Count - 1;
+                double dLast = cleanPts[lastI - 1].GetDistanceTo(cleanPts[lastI]);
+                if (dLast > rEnd + 15.0 * sc)
+                {
+                    Vector2d vLast = (cleanPts[lastI] - cleanPts[lastI - 1]).GetNormal();
+                    cleanPts[lastI] = cleanPts[lastI] - vLast * rEnd;
+                }
+
+                var pl = new DbPolyline(cleanPts.Count);
+                double hopLenDrw = 0.0;
+                for (int k = 0; k < cleanPts.Count; k++)
+                {
+                    pl.AddVertexAt(k, cleanPts[k], 0.0, cableWidthDrw, cableWidthDrw);
+                    if (k > 0) hopLenDrw += cleanPts[k - 1].GetDistanceTo(cleanPts[k]);
+                }
+                pl.Layer = cableLayer;
+                space.AppendEntity(pl);
+                tr.AddNewlyCreatedDBObject(pl, true);
+
+                double hopLenM = (hopLenDrw * mmPerUnit) / 1000.0;
+                totalLenDrw += hopLenDrw;
+                FireAlarmXDataHelper.Attach(
+                    tr, db, pl, systemCode, "CABLE",
+                    systemCode == "CO" ? "CO_CABLE" : "FA_CABLE",
+                    loopNo, 0, $"{systemCode}-LOOP-{loopNo}", hopLenM);
+
+                // رسم سهم اتجاه نظيف على منتصف أطول ضلع في الوصلة فقط (بعيداً عن دوائر الحساسات)
+                int bestSegIdx = -1;
+                double bestSegLen = 900.0 * sc;
+                for (int k = 0; k < cleanPts.Count - 1; k++)
+                {
+                    double sl = cleanPts[k].GetDistanceTo(cleanPts[k + 1]);
+                    if (sl > bestSegLen) { bestSegLen = sl; bestSegIdx = k; }
+                }
+                if (bestSegIdx >= 0)
+                {
+                    Point2d sa = cleanPts[bestSegIdx];
+                    Point2d sb = cleanPts[bestSegIdx + 1];
+                    Point3d mid = new Point3d((sa.X + sb.X) * 0.5, (sa.Y + sb.Y) * 0.5, 0.0);
+                    Vector3d dir = new Vector3d(sb.X - sa.X, sb.Y - sa.Y, 0.0).GetNormal();
+                    Vector3d perp = new Vector3d(-dir.Y, dir.X, 0.0);
+                    double hs = 85.0 * sc;
+                    Point3d tip = mid + dir * (hs * 0.5);
+                    Point3d back = tip - dir * hs;
+
+                    var w1 = new Line(tip, back + perp * (hs * 0.45)) { Layer = cableLayer, ColorIndex = arrowColor };
+                    var w2 = new Line(tip, back - perp * (hs * 0.45)) { Layer = cableLayer, ColorIndex = arrowColor };
+                    space.AppendEntity(w1); tr.AddNewlyCreatedDBObject(w1, true);
+                    space.AppendEntity(w2); tr.AddNewlyCreatedDBObject(w2, true);
+                }
             }
 
-            var pl = new DbPolyline(vertices.Count);
-            double totalLenMm = 0.0;
-            for (int i = 0; i < vertices.Count; i++)
-            {
-                pl.AddVertexAt(i, vertices[i], 0.0, 22.0, 22.0);
-                if (i > 0)
-                    totalLenMm += vertices[i - 1].GetDistanceTo(vertices[i]);
-            }
-            pl.Layer = cableLayer;
-            space.AppendEntity(pl);
-            tr.AddNewlyCreatedDBObject(pl, true);
-
-            double totalLenM = totalLenMm / 1000.0;
-            FireAlarmXDataHelper.Attach(
-                tr, db, pl, systemCode, "CABLE",
-                systemCode == "CO" ? "CO_CABLE" : "FA_CABLE",
-                loopNo, 0, $"{systemCode}-LOOP-{loopNo}", totalLenM);
-
-            for (int i = 0; i < vertices.Count - 1; i++)
-            {
-                Point2d a = vertices[i];
-                Point2d b = vertices[i + 1];
-                double segLen = a.GetDistanceTo(b);
-                if (segLen < 850.0) continue;
-
-                Point3d mid = new Point3d((a.X + b.X) * 0.5, (a.Y + b.Y) * 0.5, 0.0);
-                Vector3d dir = new Vector3d(b.X - a.X, b.Y - a.Y, 0.0).GetNormal();
-                Vector3d perp = new Vector3d(-dir.Y, dir.X, 0.0);
-                double hs = 85.0;
-                Point3d tip = mid + dir * (hs * 0.5);
-                Point3d back = tip - dir * hs;
-
-                var w1 = new Line(tip, back + perp * (hs * 0.45)) { Layer = cableLayer, ColorIndex = arrowColor };
-                var w2 = new Line(tip, back - perp * (hs * 0.45)) { Layer = cableLayer, ColorIndex = arrowColor };
-                space.AppendEntity(w1);
-                tr.AddNewlyCreatedDBObject(w1, true);
-                space.AppendEntity(w2);
-                tr.AddNewlyCreatedDBObject(w2, true);
-            }
-
-            return totalLenM;
+            return (totalLenDrw * mmPerUnit) / 1000.0;
         }
     }
 
@@ -1228,9 +1695,10 @@ namespace HvacDuctPlugin
             int startAddr = (int)Math.Max(1, Math.Round(ParseDbl(_txtStartAddr.Text, 1)));
             var detType = (FireDetectorType)Math.Max(0, _cmbDetType.SelectedIndex);
 
-            LatestCalc = SprinklerPolygonCalculator.ComputeGrid(_poly, offsetCm, maxSx, maxSy);
-            LatestOrderedPts = LoopRouteOptimizer.BuildSnakePath(LatestCalc, _startPt, _endPt);
-            double estCableM = LoopRouteOptimizer.EstimateCableLengthMeters(_startPt, LatestOrderedPts, _endPt);
+            double polyAng = SprinklerPolygonCalculator.DetectDominantEdgeAngleRad(_poly);
+            LatestCalc = LoopRouteOptimizer.ComputeUniformBalancedGridAligned(_poly, maxSx, maxSy, offsetCm, 1.0, polyAng);
+            LatestOrderedPts = LoopRouteOptimizer.BuildSnakePath(LatestCalc, _startPt, _endPt, polyAng);
+            double estCableM = LoopRouteOptimizer.EstimateCableLengthMeters(_startPt, LatestOrderedPts, _endPt, 1.0);
 
             var c = LatestCalc;
             _lblRoom.Text = $"Selected Polyline Area: {c.RoomAreaM2:0.00} m²   |   Bounding: {c.BoxWidthM:0.00} m × {c.BoxHeightM:0.00} m";
@@ -1275,6 +1743,8 @@ namespace HvacDuctPlugin
         private readonly List<Point2d> _poly;
         private readonly Point3d _startPt;
         private readonly Point3d _endPt;
+        private readonly double _mmPerDrwUnit;
+        private readonly double _polyAngleRad;
 
         private readonly ComboBox _cmbPreset;
         private readonly ComboBox _cmbSensorType;
@@ -1308,11 +1778,13 @@ namespace HvacDuctPlugin
         public SprinklerGridCalculation LatestCalc { get; private set; }
         public List<Point2d> LatestOrderedPts { get; private set; }
 
-        public AutoCoSystemDialog(List<Point2d> poly, Point3d startPt, Point3d endPt, int defaultLoop, int defaultStartAddr)
+        public AutoCoSystemDialog(List<Point2d> poly, Point3d startPt, Point3d endPt, int defaultLoop, int defaultStartAddr, double mmPerDrwUnit = 1.0)
         {
             _poly = poly;
             _startPt = startPt;
             _endPt = endPt;
+            _mmPerDrwUnit = mmPerDrwUnit > 1e-6 ? mmPerDrwUnit : 1.0;
+            _polyAngleRad = SprinklerPolygonCalculator.DetectDominantEdgeAngleRad(poly);
 
             Title = "Auto CO / NO2 Gas Detection Layout (نظام كشف غاز CO)";
             Width = 570;
@@ -1420,8 +1892,8 @@ namespace HvacDuctPlugin
             _cmbSensorType.SelectionChanged += (s, e) => RecalculateLive();
             AddRow(grid, r++, "Sensor Type (نوع الحساس):", _cmbSensorType);
 
-            _txtOffsetCm = MakeBox("150");
-            AddRow(grid, r++, "Wall Offset from Polyline (cm):", _txtOffsetCm);
+            _txtOffsetCm = MakeBox("0");
+            AddRow(grid, r++, "Wall Offset cm (0 = منتظم S/2 تلقائي):", _txtOffsetCm);
 
             var fitPanel = new DockPanel();
             var btnFit = new Button
@@ -1590,7 +2062,7 @@ namespace HvacDuctPlugin
         private void RecalculateLive()
         {
             if (_updating) return;
-            double offsetCm = ParseDbl(_txtOffsetCm.Text, 150.0);
+            double offsetCm = ParseNonNeg(_txtOffsetCm.Text, 0.0);
             double maxSx = ParseDbl(_txtMaxSx.Text, 15.0);
             double maxSy = ParseDbl(_txtMaxSy.Text, 15.0);
             int loopNo = (int)Math.Max(1, Math.Round(ParseDbl(_txtLoopNo.Text, 1)));
@@ -1598,13 +2070,14 @@ namespace HvacDuctPlugin
             var sensType = (CoDeviceType)Math.Max(0, _cmbSensorType.SelectedIndex);
             string codePrefix = sensType == CoDeviceType.CO ? "CO" : sensType == CoDeviceType.NO2 ? "NO2" : "CONO2";
 
-            LatestCalc = SprinklerPolygonCalculator.ComputeGrid(_poly, offsetCm, maxSx, maxSy);
-            LatestOrderedPts = LoopRouteOptimizer.BuildSnakePath(LatestCalc, _startPt, _endPt);
-            double estCableM = LoopRouteOptimizer.EstimateCableLengthMeters(_startPt, LatestOrderedPts, _endPt);
+            LatestCalc = LoopRouteOptimizer.ComputeUniformBalancedGridAligned(_poly, maxSx, maxSy, offsetCm, _mmPerDrwUnit, _polyAngleRad);
+            LatestOrderedPts = LoopRouteOptimizer.BuildSnakePath(LatestCalc, _startPt, _endPt, _polyAngleRad);
+            double estCableM = LoopRouteOptimizer.EstimateCableLengthMeters(_startPt, LatestOrderedPts, _endPt, _mmPerDrwUnit);
 
             var c = LatestCalc;
+            string offDesc = offsetCm <= 0.5 ? $"Auto S/2 ({c.WallOffsetXCm:0}×{c.WallOffsetYCm:0} cm)" : $"{offsetCm:0} cm";
             _lblRoom.Text = $"Selected Polyline Area: {c.RoomAreaM2:0.00} m²   |   Bounding: {c.BoxWidthM:0.00} m × {c.BoxHeightM:0.00} m";
-            _lblCount.Text = $"Sensors: {c.TotalCount} Nos ({codePrefix})   |   Grid: {c.Cols} Cols × {c.Rows} Rows   |   Offset: {offsetCm:0} cm";
+            _lblCount.Text = $"Sensors: {c.TotalCount} Nos ({codePrefix})   |   Uniform Grid: {c.Cols} Cols × {c.Rows} Rows   |   Wall: {offDesc}";
             _lblSpacing.Text = $"Exact Spacing: Sx = {c.ActualSxM:0.00} m × Sy = {c.ActualSyM:0.00} m   |   Coverage: {c.CoveragePerSprinklerM2:0.0} m²/sensor";
 
             if (c.TotalCount > 0)
@@ -1622,7 +2095,7 @@ namespace HvacDuctPlugin
         private void OnDrawClick(object sender, RoutedEventArgs e)
         {
             SelectedSensorType = (CoDeviceType)Math.Max(0, _cmbSensorType.SelectedIndex);
-            WallOffsetCm = ParseDbl(_txtOffsetCm.Text, 150.0);
+            WallOffsetCm = ParseNonNeg(_txtOffsetCm.Text, 0.0);
             LoopNumber = (int)Math.Max(1, Math.Round(ParseDbl(_txtLoopNo.Text, 1)));
             StartAddress = (int)Math.Max(1, Math.Round(ParseDbl(_txtStartAddr.Text, 1)));
             DrawLoopCable = _chkDrawCable.IsChecked == true;
@@ -1635,6 +2108,9 @@ namespace HvacDuctPlugin
 
         private static double ParseDbl(string t, double fb) =>
             (double.TryParse(t?.Trim().Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out double v) && v > 0) ? v : fb;
+
+        private static double ParseNonNeg(string t, double fb) =>
+            (double.TryParse(t?.Trim().Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out double v) && v >= 0) ? v : fb;
     }
 
     public class FireAlarmRoomPlan
@@ -1935,12 +2411,18 @@ namespace HvacDuctPlugin
                 tr.Commit();
             }
 
-            double floorAreaM2 = SprinklerPolygonCalculator.ComputeAreaM2(floorPoly);
+            SprinklerPolygonCalculator.GetBounds(floorPoly, out double fMinX, out double fMinY, out double fMaxX, out double fMaxY);
+            double floorSpan = Math.Max(fMaxX - fMinX, fMaxY - fMinY);
+            DrawingUnitContext units = DrawingUnitContext.Resolve(db, RevitRoomSettings.Current.UnitOverride, floorSpan);
+
+            double floorAreaM2 = SprinklerPolygonCalculator.ComputeAreaM2(floorPoly) * (units.MmPerDrawingUnit * units.MmPerDrawingUnit);
             if (floorAreaM2 < 0.5)
             {
                 ed.WriteMessage("\nSelected polyline area is too small (< 0.5 m²).");
                 return;
             }
+
+            double floorAngleRad = SprinklerPolygonCalculator.DetectDominantEdgeAngleRad(floorPoly);
 
             // 2. فتح نافذة تحديد عدد الغرف ونوع الحساسات والمسافات
             int defAddr = GetNextAddr(FaNextAddrByLoop, _lastFaLoop);
@@ -1955,7 +2437,7 @@ namespace HvacDuctPlugin
             for (int r = 1; r <= dlg.TargetRoomCount; r++)
             {
                 var peoRoom = new PromptEntityOptions(
-                    $"\nPick Polyline for Room #{r} of {dlg.TargetRoomCount} (or Esc/Enter if done early): ");
+                    $"\nPick Polyline for Room #{r} of {dlg.TargetRoomCount} (or Esc/Enter to distribute across whole zone): ");
                 peoRoom.SetRejectMessage("\nPlease select a closed Polyline for the room.");
                 peoRoom.AddAllowedClass(typeof(DbPolyline), exactMatch: true);
 
@@ -1972,8 +2454,9 @@ namespace HvacDuctPlugin
                     tr.Commit();
                 }
 
-                // توزيع الحساسات داخل الغرفة: حساس واحد بالمنتصف إذا كانت الغرفة <= Sx × Sy، أو شبكة منتظمة إذا كانت أكبر
-                var calc = SprinklerPolygonCalculator.ComputeGridAutoOffset(roomPoly, dlg.MaxSxM, dlg.MaxSyM);
+                // توزيع منتظم متماثل (Uniform S/2) بمحاذاة زاوية الغرفة ووحدة الرسم الفعلية
+                var calc = LoopRouteOptimizer.ComputeUniformBalancedGridAligned(
+                    roomPoly, dlg.MaxSxM, dlg.MaxSyM, wallOffsetCm: 0.0, mmPerDrwUnit: units.MmPerDrawingUnit);
                 if (calc.Points.Count == 0) continue;
 
                 rooms.Add(new FireAlarmRoomPlan
@@ -1985,18 +2468,19 @@ namespace HvacDuctPlugin
                 });
                 allDetectors.AddRange(calc.Points);
 
-                ed.WriteMessage($"\n  -> Room #{r} ({calc.RoomAreaM2:0.0} m²): Placed {calc.Points.Count} {dlg.SelectedDetectorType} detector(s).");
+                ed.WriteMessage($"\n  -> Room #{r} ({calc.RoomAreaM2:0.0} m²): Placed {calc.Points.Count} {dlg.SelectedDetectorType} detector(s) ({calc.Cols}×{calc.Rows}, {calc.ActualSxM:0.00}m×{calc.ActualSyM:0.00}m).");
             }
 
-            // إذا لم يختر المستخدم غرفاً فرعية (ضغط Enter فوراً)، نوزع على المساحة الإجمالية نفسها
+            // إذا لم يختر المستخدم غرفاً فرعية (ضغط Enter فوراً)، نوزع شبكة منتظمة متماثلة على كامل المساحة الإجمالية
             if (rooms.Count == 0)
             {
-                var fallbackCalc = SprinklerPolygonCalculator.ComputeGridAutoOffset(floorPoly, dlg.MaxSxM, dlg.MaxSyM);
+                var fallbackCalc = LoopRouteOptimizer.ComputeUniformBalancedGridAligned(
+                    floorPoly, dlg.MaxSxM, dlg.MaxSyM, wallOffsetCm: 0.0, mmPerDrwUnit: units.MmPerDrawingUnit, forcedAngleRad: floorAngleRad);
                 rooms.Add(new FireAlarmRoomPlan
                 {
                     RoomNumber = 1,
                     Polygon = floorPoly,
-                    AreaM2 = floorAreaM2,
+                    AreaM2 = fallbackCalc.RoomAreaM2,
                     Detectors = new List<Point2d>(fallbackCalc.Points)
                 });
                 allDetectors.AddRange(fallbackCalc.Points);
@@ -2006,7 +2490,7 @@ namespace HvacDuctPlugin
             Point3d startPt, endPt;
             if (dlg.AutoPlaceStartEnd)
             {
-                LoopRouteOptimizer.ComputeOptimalStartAndEnd(floorPoly, allDetectors, out startPt, out endPt);
+                LoopRouteOptimizer.ComputeOptimalStartAndEnd(floorPoly, allDetectors, out startPt, out endPt, units.MmPerDrawingUnit);
             }
             else
             {
@@ -2023,16 +2507,16 @@ namespace HvacDuctPlugin
                 endPt = endJig.InsertPoint;
             }
 
-            // 5. ترتيب الحساسات بأقصر مسار موفر (Nearest-Neighbor + 2-Opt) ورسم الشبكة
-            var orderedDetectors = LoopRouteOptimizer.OptimizeMultiRoomDetectorOrder(startPt, allDetectors, endPt);
-            CommitMultiRoomFireAlarm(db, floorPoly, rooms, orderedDetectors, startPt, endPt, dlg);
+            // 5. ترتيب الحساسات بمسار S-Pattern منتظم غرفةً بغرفة بدون أي التفاف أو دوران حول الحساسات
+            var orderedDetectors = LoopRouteOptimizer.OptimizeRoomGroupedOrder(startPt, rooms, endPt, floorAngleRad);
+            CommitMultiRoomFireAlarm(db, floorPoly, rooms, orderedDetectors, startPt, endPt, dlg, units, floorAngleRad);
 
             int nextAfter = dlg.StartAddress + orderedDetectors.Count;
             SetNextAddr(FaNextAddrByLoop, dlg.LoopNumber, nextAfter);
 
             ed.WriteMessage(
                 $"\n[Auto Fire Alarm] Complete! {rooms.Count} Room(s), {orderedDetectors.Count} {dlg.SelectedDetectorType} detectors " +
-                $"(L{dlg.LoopNumber}-{dlg.SelectedDetectorType}-{dlg.StartAddress:00} to {nextAfter - 1:00}).");
+                $"(L{dlg.LoopNumber}-{dlg.SelectedDetectorType}-{dlg.StartAddress:00} to {nextAfter - 1:00} | Units: {units.UnitLabel}).");
         }
 
         private void CommitMultiRoomFireAlarm(
@@ -2042,12 +2526,16 @@ namespace HvacDuctPlugin
             List<Point2d> orderedDetectors,
             Point3d startPt,
             Point3d endPt,
-            MultiRoomFireAlarmDialog dlg)
+            MultiRoomFireAlarmDialog dlg,
+            DrawingUnitContext units,
+            double floorAngleRad)
         {
             var detType = dlg.SelectedDetectorType;
             int loopNo = dlg.LoopNumber;
             int addr = dlg.StartAddress;
             double covRadiusMm = dlg.ShowCoverageCircles ? Math.Min(dlg.MaxSxM, dlg.MaxSyM) * 500.0 : 0.0;
+            double blkScale = units.MmToDrw(1.0);
+            Scale3d blkSc3 = new Scale3d(blkScale, blkScale, blkScale);
 
             string detBlkName = $"FA_DET_{detType}_{covRadiusMm:0}";
             string startBlkName = $"FA_LOOP_START_L{loopNo}";
@@ -2064,8 +2552,16 @@ namespace HvacDuctPlugin
                     tr, db, endBlkName,
                     () => FireAlarmGeometryBuilder.BuildStartEndCircleLocal(false, $"END L{loopNo}", 2, isPreview: false));
 
-                var startRef = new BlockReference(startPt, startId) { Layer = FireAlarmGeometryBuilder.FaMarkerLayer };
-                var endRef = new BlockReference(endPt, endId) { Layer = FireAlarmGeometryBuilder.FaMarkerLayer };
+                var startRef = new BlockReference(startPt, startId)
+                {
+                    Layer = FireAlarmGeometryBuilder.FaMarkerLayer,
+                    ScaleFactors = blkSc3
+                };
+                var endRef = new BlockReference(endPt, endId)
+                {
+                    Layer = FireAlarmGeometryBuilder.FaMarkerLayer,
+                    ScaleFactors = blkSc3
+                };
                 space.AppendEntity(startRef); tr.AddNewlyCreatedDBObject(startRef, true);
                 space.AppendEntity(endRef); tr.AddNewlyCreatedDBObject(endRef, true);
 
@@ -2080,7 +2576,11 @@ namespace HvacDuctPlugin
                     Point3d pt = new Point3d(p.X, p.Y, 0.0);
                     string codeTag = $"L{loopNo}-{detType}-{curAddr:00}";
 
-                    var blkRef = new BlockReference(pt, detId) { Layer = FireAlarmGeometryBuilder.FaDetLayer };
+                    var blkRef = new BlockReference(pt, detId)
+                    {
+                        Layer = FireAlarmGeometryBuilder.FaDetLayer,
+                        ScaleFactors = blkSc3
+                    };
                     space.AppendEntity(blkRef);
                     tr.AddNewlyCreatedDBObject(blkRef, true);
 
@@ -2091,8 +2591,8 @@ namespace HvacDuctPlugin
                     var tag = new MText
                     {
                         Layer = FireAlarmGeometryBuilder.FaTagLayer,
-                        Location = pt + new Vector3d(0, -175.0, 0),
-                        TextHeight = 105.0,
+                        Location = pt + new Vector3d(0, -175.0 * blkScale, 0),
+                        TextHeight = 105.0 * blkScale,
                         Attachment = AttachmentPoint.TopCenter,
                         Contents = codeTag
                     };
@@ -2107,7 +2607,8 @@ namespace HvacDuctPlugin
                 {
                     cableLenM = LoopRouteOptimizer.DrawAddressableLoopCable(
                         tr, db, space, startPt, orderedDetectors, endPt,
-                        FireAlarmGeometryBuilder.FaCableLayer, "FA", loopNo, 6);
+                        FireAlarmGeometryBuilder.FaCableLayer, "FA", loopNo, 6,
+                        units.MmPerDrawingUnit, floorAngleRad, detectorRadiusMm: 135.0);
                 }
 
                 if (dlg.InsertSummaryBox)
@@ -2116,16 +2617,16 @@ namespace HvacDuctPlugin
                     double totalRoomsArea = rooms.Sum(rm => rm.AreaM2);
                     string summary =
                         $"MULTI-ROOM FIRE ALARM LOOP SUMMARY ({dlg.ActivityLabel})\\P" +
-                        $"Rooms Covered: {rooms.Count} Rooms (Total {totalRoomsArea:0.0} m²)\\P" +
+                        $"Rooms Covered: {rooms.Count} Rooms (Total {totalRoomsArea:0.0} m² | Units: {units.UnitLabel})\\P" +
                         $"Loop: L{loopNo} | Devices: {orderedDetectors.Count} Nos ({detType})\\P" +
                         $"Addresses: L{loopNo}-{detType}-{addr:00} to L{loopNo}-{detType}-{curAddr - 1:00}\\P" +
-                        $"Optimized Loop Cable: {cableLenM:0.0} m";
+                        $"Clean Serpentine Loop Cable: {cableLenM:0.0} m";
 
                     var mt = new MText
                     {
                         Layer = FireAlarmGeometryBuilder.FaTagLayer,
-                        Location = new Point3d(maxX + 450.0, maxY, 0.0),
-                        TextHeight = 135.0,
+                        Location = new Point3d(maxX + 450.0 * blkScale, maxY, 0.0),
+                        TextHeight = 135.0 * blkScale,
                         Attachment = AttachmentPoint.TopLeft,
                         Contents = summary
                     };
@@ -2138,12 +2639,11 @@ namespace HvacDuctPlugin
         }
 
         // =====================================================================
-        // 2. AUTO_CO_LAYOUT: توزيع حساسات نظام الـ CO ومسار اللوب تلقائياً
+        // 2. AUTO_CO_LAYOUT: توزيع حساسات نظام الـ CO المنتظم ومسار اللوب النظيف تلقائياً
         // =====================================================================
         [CommandMethod("AUTO_CO_LAYOUT")]
         public void RunAutoCoSystemLayout()
         {
-
             if (!LicenseGuard.EnsureAuthorized()) return;
             Document doc = AcadApp.DocumentManager.MdiActiveDocument;
             Database db = doc.Database;
@@ -2170,11 +2670,18 @@ namespace HvacDuctPlugin
                 tr.Commit();
             }
 
-            if (SprinklerPolygonCalculator.ComputeAreaM2(polyPts) < 1.0)
+            SprinklerPolygonCalculator.GetBounds(polyPts, out double pMinX, out double pMinY, out double pMaxX, out double pMaxY);
+            double polySpan = Math.Max(pMaxX - pMinX, pMaxY - pMinY);
+            DrawingUnitContext units = DrawingUnitContext.Resolve(db, RevitRoomSettings.Current.UnitOverride, polySpan);
+            double areaM2 = SprinklerPolygonCalculator.ComputeAreaM2(polyPts) * (units.MmPerDrawingUnit * units.MmPerDrawingUnit);
+
+            if (areaM2 < 1.0)
             {
                 ed.WriteMessage("\nSelected polyline area is too small.");
                 return;
             }
+
+            double polyAngleRad = SprinklerPolygonCalculator.DetectDominantEdgeAngleRad(polyPts);
 
             var startJig = new FreeBlockPlacementJig(
                 () => FireAlarmGeometryBuilder.BuildStartEndCircleLocal(true, "CO-S", 3, isPreview: true),
@@ -2191,19 +2698,19 @@ namespace HvacDuctPlugin
             Point3d endPt = endJig.InsertPoint;
 
             int defAddr = GetNextAddr(CoNextAddrByLoop, _lastCoLoop);
-            var dlg = new AutoCoSystemDialog(polyPts, startPt, endPt, _lastCoLoop, defAddr);
+            var dlg = new AutoCoSystemDialog(polyPts, startPt, endPt, _lastCoLoop, defAddr, units.MmPerDrawingUnit);
             if (AcadApp.ShowModalWindow(dlg) != true || dlg.LatestCalc == null || dlg.LatestOrderedPts == null || dlg.LatestOrderedPts.Count == 0)
                 return;
 
             _lastCoLoop = dlg.LoopNumber;
-            CommitAutoCoLayout(db, polyPts, startPt, endPt, dlg);
+            CommitAutoCoLayout(db, polyPts, startPt, endPt, dlg, units, polyAngleRad);
 
             int nextAfter = dlg.StartAddress + dlg.LatestOrderedPts.Count;
             SetNextAddr(CoNextAddrByLoop, dlg.LoopNumber, nextAfter);
 
             ed.WriteMessage(
                 $"\n[Auto CO System] Placed {dlg.LatestOrderedPts.Count} {dlg.SelectedSensorType} sensors " +
-                $"(Loop {dlg.LoopNumber}, Addr {dlg.StartAddress:00} to {nextAfter - 1:00}).");
+                $"(Loop {dlg.LoopNumber}, Addr {dlg.StartAddress:00} to {nextAfter - 1:00} | Units: {units.UnitLabel}).");
         }
 
         private void CommitAutoCoLayout(
@@ -2211,7 +2718,9 @@ namespace HvacDuctPlugin
             List<Point2d> polyPts,
             Point3d startPt,
             Point3d endPt,
-            AutoCoSystemDialog dlg)
+            AutoCoSystemDialog dlg,
+            DrawingUnitContext units,
+            double polyAngleRad)
         {
             var calc = dlg.LatestCalc;
             var ordered = dlg.LatestOrderedPts;
@@ -2219,6 +2728,9 @@ namespace HvacDuctPlugin
             int loopNo = dlg.LoopNumber;
             int addr = dlg.StartAddress;
             string prefix = sensType == CoDeviceType.CO ? "CO" : sensType == CoDeviceType.NO2 ? "NO2" : "CONO2";
+
+            double blkScale = units.MmToDrw(1.0);
+            Scale3d blkSc3 = new Scale3d(blkScale, blkScale, blkScale);
 
             double covRadiusMm = dlg.ShowCoverageCircles
                 ? Math.Sqrt(Math.Max(1.0, calc.CoveragePerSprinklerM2) / Math.PI) * 1000.0
@@ -2239,8 +2751,16 @@ namespace HvacDuctPlugin
                     tr, db, endBlkName,
                     () => FireAlarmGeometryBuilder.BuildStartEndCircleLocal(false, $"CO-E L{loopNo}", 3, isPreview: false));
 
-                var startRef = new BlockReference(startPt, startId) { Layer = FireAlarmGeometryBuilder.CoCableLayer };
-                var endRef = new BlockReference(endPt, endId) { Layer = FireAlarmGeometryBuilder.CoCableLayer };
+                var startRef = new BlockReference(startPt, startId)
+                {
+                    Layer = FireAlarmGeometryBuilder.CoCableLayer,
+                    ScaleFactors = blkSc3
+                };
+                var endRef = new BlockReference(endPt, endId)
+                {
+                    Layer = FireAlarmGeometryBuilder.CoCableLayer,
+                    ScaleFactors = blkSc3
+                };
                 space.AppendEntity(startRef);
                 tr.AddNewlyCreatedDBObject(startRef, true);
                 space.AppendEntity(endRef);
@@ -2256,7 +2776,11 @@ namespace HvacDuctPlugin
                     Point3d pt = new Point3d(p.X, p.Y, 0.0);
                     string codeTag = $"{prefix}-L{loopNo}-{curAddr:00}";
 
-                    var blkRef = new BlockReference(pt, sensId) { Layer = FireAlarmGeometryBuilder.CoSensLayer };
+                    var blkRef = new BlockReference(pt, sensId)
+                    {
+                        Layer = FireAlarmGeometryBuilder.CoSensLayer,
+                        ScaleFactors = blkSc3
+                    };
                     space.AppendEntity(blkRef);
                     tr.AddNewlyCreatedDBObject(blkRef, true);
 
@@ -2267,8 +2791,8 @@ namespace HvacDuctPlugin
                     var tag = new MText
                     {
                         Layer = FireAlarmGeometryBuilder.CoTagLayer,
-                        Location = pt + new Vector3d(0, -195.0, 0),
-                        TextHeight = 115.0,
+                        Location = pt + new Vector3d(0, -195.0 * blkScale, 0),
+                        TextHeight = 115.0 * blkScale,
                         Attachment = AttachmentPoint.TopCenter,
                         Contents = codeTag
                     };
@@ -2283,7 +2807,8 @@ namespace HvacDuctPlugin
                 {
                     cableLenM = LoopRouteOptimizer.DrawAddressableLoopCable(
                         tr, db, space, startPt, ordered, endPt,
-                        FireAlarmGeometryBuilder.CoCableLayer, "CO", loopNo, 3);
+                        FireAlarmGeometryBuilder.CoCableLayer, "CO", loopNo, 3,
+                        units.MmPerDrawingUnit, polyAngleRad, detectorRadiusMm: 155.0);
                 }
 
                 if (dlg.InsertSummaryBox)
@@ -2291,17 +2816,17 @@ namespace HvacDuctPlugin
                     SprinklerPolygonCalculator.GetBounds(polyPts, out double minX, out double minY, out double maxX, out double maxY);
                     string summary =
                         $"CO GAS DETECTION SUMMARY ({dlg.ZoneLabel})\\P" +
-                        $"Area: {calc.RoomAreaM2:0.0} m² ({calc.BoxWidthM:0.0}m x {calc.BoxHeightM:0.0}m)\\P" +
-                        $"Loop: L{loopNo} | Sensors: {ordered.Count} Nos ({prefix})\\P" +
+                        $"Area: {calc.RoomAreaM2:0.0} m² ({calc.BoxWidthM:0.0}m x {calc.BoxHeightM:0.0}m | Units: {units.UnitLabel})\\P" +
+                        $"Loop: L{loopNo} | Sensors: {ordered.Count} Nos ({prefix}) | Grid: {calc.Cols}×{calc.Rows}\\P" +
                         $"Addresses: {prefix}-L{loopNo}-{addr:00} to {prefix}-L{loopNo}-{curAddr - 1:00}\\P" +
-                        $"Spacing: {calc.ActualSxM:0.00}m x {calc.ActualSyM:0.00}m ({calc.CoveragePerSprinklerM2:0.0} m²/sensor)\\P" +
-                        $"CO Cable: {cableLenM:0.0} m";
+                        $"Uniform Spacing: {calc.ActualSxM:0.00}m x {calc.ActualSyM:0.00}m ({calc.CoveragePerSprinklerM2:0.0} m²/sensor)\\P" +
+                        $"Clean CO Loop Cable: {cableLenM:0.0} m";
 
                     var mt = new MText
                     {
                         Layer = FireAlarmGeometryBuilder.CoTagLayer,
-                        Location = new Point3d(maxX + 450.0, maxY, 0.0),
-                        TextHeight = 140.0,
+                        Location = new Point3d(maxX + 450.0 * blkScale, maxY, 0.0),
+                        TextHeight = 140.0 * blkScale,
                         Attachment = AttachmentPoint.TopLeft,
                         Contents = summary
                     };
