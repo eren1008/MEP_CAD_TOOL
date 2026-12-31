@@ -2798,7 +2798,7 @@ namespace HvacDuctPlugin
                 bool isLast = (i == stations.Count - 1);
                 Point3d tapPt = subAxisOrigin + uSub * st.MeanS;
                 bool tapShifted = false;
-                if (obsCtx != null && obsCtx.NeedsRouting && !IsPointStrictlyValidInside(tapPt, obsCtx, Mm(200.0)))
+                if (obsCtx != null && obsCtx.NeedsRouting && !IsPointStrictlyValidInside(tapPt, obsCtx, Mm(180.0), obsMarginOverrideDrw: Mm(100.0)))
                 {
                     var rowAll = new List<Point3d>(st.PosSide.Count + st.NegSide.Count);
                     rowAll.AddRange(st.PosSide);
@@ -2964,6 +2964,7 @@ namespace HvacDuctPlugin
             Point3d curPt = brStartPt;
             double curDn = startDn;
             int total = heads.Count;
+            Vector3d brPerp = new Vector3d(-brDir.Y, brDir.X, 0.0);
 
             for (int k = 0; k < total; k++)
             {
@@ -2975,13 +2976,21 @@ namespace HvacDuctPlugin
                 Point3d projPt = tapOrigin + brDir * Math.Max(distAlong, minDist);
                 double sideShift = heads[k].DistanceTo(projPt);
 
-                if (k > 0 && Math.Abs(curDn - nextDn) >= 5.0)
+                // إذا تمت إزاحة الرشاش جانبياً عن عمود، وكانت النقطة المسقطة projPt داخل العمود أو قريبة جداً منه:
+                // نوجّه الفرع بشكل متعامد 90° مباشرة إلى موقع الرشاش الفعلي heads[k] بدون إدخال أي ماسورة داخل العمود!
+                bool projBlocked = obsCtx != null && obsCtx.HasObstacles &&
+                    IsPointInsideAnyObstacle(new Point2d(projPt.X, projPt.Y), obsCtx.Obstacles, Math.Min(obsCtx.ClearanceDrw, Mm(140.0)));
+                bool routeDirectlyToHead = sideShift > Mm(50.0) && projBlocked;
+                Point3d targetPt = routeDirectlyToHead ? heads[k] : projPt;
+                double curLatShift = Math.Abs((targetPt - curPt).DotProduct(brPerp));
+
+                if (k > 0 && Math.Abs(curDn - nextDn) >= 5.0 && curLatShift < Mm(25.0))
                 {
                     double odPrev = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, curDn) * blkScale;
                     double odNext = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, nextDn) * blkScale;
                     double spkClear = Math.Max(odPrev * 0.70, Mm(80.0));
                     double redLen = Math.Max(Mm(90.0), Math.Abs(odPrev - odNext) * 2.2);
-                    double avail = (projPt - curPt).DotProduct(brDir);
+                    double avail = (targetPt - curPt).DotProduct(brDir);
 
                     Point3d chkBrRedEnd = curPt + brDir * (spkClear + redLen);
                     bool brRedClear = IsSegmentStrictlyClear(curPt, chkBrRedEnd, obsCtx, odPrev * 0.5);
@@ -3001,13 +3010,19 @@ namespace HvacDuctPlugin
                 curDn = nextDn;
 
                 bool showSegTag = writeTag;
-                if ((projPt - curPt).DotProduct(brDir) > Mm(15.0))
-                    AppendFirePipeRouted(tr, db, space, curPt, projPt, curDn, pipeLayer, opt.PipeElevationMm, opt.DoubleLinePipes, showSegTag, blkScale, opt.PipeLabelUnit, obsCtx);
+                if (curLatShift > Mm(25.0))
+                {
+                    ConnectPipeAvoidingObstacles(tr, db, space, curPt, targetPt, brDir, brPerp, curDn, pipeLayer, opt.PipeElevationMm, opt.DoubleLinePipes, showSegTag, blkScale, opt.PipeLabelUnit, obsCtx);
+                }
+                else if ((targetPt - curPt).DotProduct(brDir) > Mm(15.0))
+                {
+                    AppendFirePipeRouted(tr, db, space, curPt, targetPt, curDn, pipeLayer, opt.PipeElevationMm, opt.DoubleLinePipes, showSegTag, blkScale, opt.PipeLabelUnit, obsCtx);
+                }
 
-                if (sideShift > Mm(50.0))
+                if (!routeDirectlyToHead && sideShift > Mm(50.0))
                     AppendFirePipeRouted(tr, db, space, projPt, heads[k], 25.0, pipeLayer, opt.PipeElevationMm, opt.DoubleLinePipes, false, blkScale, opt.PipeLabelUnit, obsCtx);
 
-                curPt = projPt;
+                curPt = targetPt;
             }
 
             double endOd = PipeCatalog.GetOuterDiameter(PipeMaterial.SteelFire, curDn) * blkScale;
@@ -3433,7 +3448,7 @@ namespace HvacDuctPlugin
             {
                 if (!SprinklerPolygonCalculator.IsPointInsideOrNearBoundary(cand, zonePoly))
                     continue;
-                if (IsPointInsideAnyObstacle(cand, obstacles, clrDrw * 0.85))
+                if (IsPointInsideAnyObstacle(cand, obstacles, clrDrw * 0.96))
                     continue;
                 double d = pt.GetDistanceTo(cand);
                 if (d < bestDist)
@@ -3476,7 +3491,7 @@ namespace HvacDuctPlugin
             return false;
         }
 
-        private static bool IsPointStrictlyValidInside(Point3d pt, FireObstacleRouterContext obsCtx, double wallInsetDrw)
+        private static bool IsPointStrictlyValidInside(Point3d pt, FireObstacleRouterContext obsCtx, double wallInsetDrw, double obsMarginOverrideDrw = -1.0)
         {
             if (obsCtx == null) return true;
             Point2d p2 = new Point2d(pt.X, pt.Y);
@@ -3487,7 +3502,8 @@ namespace HvacDuctPlugin
                 if (wallInsetDrw > 1e-4 && SprinklerPolygonCalculator.DistanceToEdgesMm(p2, obsCtx.OuterPoly) < wallInsetDrw * 0.65)
                     return false;
             }
-            if (obsCtx.HasObstacles && IsPointInsideAnyObstacle(p2, obsCtx.Obstacles, obsCtx.ClearanceDrw * 0.9))
+            double obsMargin = obsMarginOverrideDrw >= 0.0 ? obsMarginOverrideDrw : Math.Min(obsCtx.ClearanceDrw * 0.85, obsCtx.WallInsetDrw * 0.75);
+            if (obsCtx.HasObstacles && IsPointInsideAnyObstacle(p2, obsCtx.Obstacles, obsMargin))
                 return false;
             return true;
         }
@@ -3539,7 +3555,14 @@ namespace HvacDuctPlugin
             return cur;
         }
 
-        private static bool SegmentIntersectsAnyObstacle(Point3d p1, Point3d p2, FireObstacleRouterContext obsCtx, double extraMarginDrw)
+        private static double GetObstacleTriggerClearance(FireObstacleRouterContext obsCtx)
+        {
+            if (obsCtx == null) return 0.0;
+            // نُفعّل الالتفاف حول العمود فقط إذا كان هناك تعارض حقيقي أو مسافة أقل من 110مم من جسم العمود (حتى لا تنحرف الماسورة المستقيمة بدون داعٍ)
+            return Math.Min(obsCtx.ClearanceDrw, Math.Max(obsCtx.WallInsetDrw * 0.62, obsCtx.ClearanceDrw * 0.48));
+        }
+
+        private static bool SegmentIntersectsAnyObstacle(Point3d p1, Point3d p2, FireObstacleRouterContext obsCtx, double extraMarginDrw, double overrideBaseClrDrw = -1.0)
         {
             if (obsCtx == null || !obsCtx.HasObstacles) return false;
             Vector3d vec = p2 - p1;
@@ -3547,7 +3570,8 @@ namespace HvacDuctPlugin
             if (len < 1e-4) return false;
             Vector3d u = vec.GetNormal();
             Vector3d v = new Vector3d(-u.Y, u.X, 0.0);
-            double clr = obsCtx.ClearanceDrw + extraMarginDrw;
+            double baseClr = overrideBaseClrDrw >= 0.0 ? overrideBaseClrDrw : GetObstacleTriggerClearance(obsCtx);
+            double clr = baseClr + extraMarginDrw;
 
             foreach (var obs in obsCtx.Obstacles)
             {
@@ -3787,14 +3811,14 @@ namespace HvacDuctPlugin
             {
                 if (!FindNearestWalkable(pStart, out int sr, out int sc) ||
                     !FindNearestWalkable(pEnd, out int tr, out int tc))
-                    return new List<Point3d> { pStart, pEnd };
+                    return BuildClean2LegOrtho(pStart, pEnd, ctx.AxisU, ctx.AxisN, Math.Max(pipeOdDrw, 25.0));
 
                 _curStamp++;
                 int stamp = _curStamp;
 
-                int[] dR = { 0, 0, 1, -1, 1, 1, -1, -1 };
-                int[] dC = { 1, -1, 0, 0, 1, -1, 1, -1 };
-                double[] stepCost = { 1.0, 1.0, 1.0, 1.0, 1.44, 1.44, 1.44, 1.44 };
+                // حركة متعامدة 100% (4 اتجاهات فقط: 0° و 90° و 180° و 270° على محاور الـ Polyline) — ممنوع تماماً المسارات المائلة العشوائية!
+                int[] dR = { 0, 0, 1, -1 };
+                int[] dC = { 1, -1, 0, 0 };
 
                 var heapF = new List<double>(512);
                 var heapR = new List<int>(512);
@@ -3845,7 +3869,7 @@ namespace HvacDuctPlugin
                 _pR[sr, sc] = -1;
                 _pC[sr, sc] = -1;
                 _pDir[sr, sc] = -1;
-                PushNode(Math.Sqrt((tr - sr) * (tr - sr) + (tc - sc) * (tc - sc)), sr, sc);
+                PushNode(Math.Abs(tr - sr) + Math.Abs(tc - sc), sr, sc);
 
                 bool reached = false;
                 int guard = 0;
@@ -3857,15 +3881,15 @@ namespace HvacDuctPlugin
                     double curG = _gCost[cr, cc];
                     sbyte curDir = _pDir[cr, cc];
 
-                    for (int dirIdx = 0; dirIdx < 8; dirIdx++)
+                    for (int dirIdx = 0; dirIdx < 4; dirIdx++)
                     {
                         int nr = cr + dR[dirIdx], nc = cc + dC[dirIdx];
                         if (nr < 0 || nr >= _ny || nc < 0 || nc >= _nx) continue;
                         if (!_walkable[nr, nc]) continue;
-                        if (dirIdx >= 4 && (!_walkable[cr, nc] || !_walkable[nr, cc])) continue;
 
-                        double turnPen = (curDir >= 0 && curDir != dirIdx) ? 0.32 : 0.0;
-                        double ng = curG + stepCost[dirIdx] + turnPen;
+                        // عقوبة الانعطاف تضمن أقل عدد ممكن من الكيعان 90° وتمنع التدرّج (stair-stepping)
+                        double turnPen = (curDir >= 0 && curDir != dirIdx) ? 0.75 : 0.0;
+                        double ng = curG + 1.0 + turnPen;
                         if (_stamp[nr, nc] != stamp || ng < _gCost[nr, nc] - 1e-9)
                         {
                             _stamp[nr, nc] = stamp;
@@ -3873,14 +3897,14 @@ namespace HvacDuctPlugin
                             _pR[nr, nc] = cr;
                             _pC[nr, nc] = cc;
                             _pDir[nr, nc] = (sbyte)dirIdx;
-                            double hDist = Math.Sqrt((tr - nr) * (tr - nr) + (tc - nc) * (tc - nc));
+                            double hDist = Math.Abs(tr - nr) + Math.Abs(tc - nc);
                             PushNode(ng + hDist, nr, nc);
                         }
                     }
                 }
 
                 if (!reached)
-                    return new List<Point3d> { pStart, pEnd };
+                    return BuildClean2LegOrtho(pStart, pEnd, ctx.AxisU, ctx.AxisN, Math.Max(pipeOdDrw, 25.0));
 
                 var raw = new List<Point3d>();
                 int br = tr, bc = tc;
@@ -3892,34 +3916,140 @@ namespace HvacDuctPlugin
                 }
                 raw.Reverse();
 
-                var full = new List<Point3d>(raw.Count + 2) { pStart };
-                full.AddRange(raw);
-                full.Add(pEnd);
-
-                return SmoothPathStrictlyInside(full, ctx, pipeOdDrw * 0.45);
+                // تبسيط نقاط الشبكة إلى زوايا 90° فقط، مع ربط البداية والنهاية بشكل متعامد 90° (وليس بخط مائل إلى مركز الخلية!)
+                var orthoGrid = SimplifyOrthogonalPolyline(raw, Math.Min(_dx, _dy) * 0.25);
+                var snapped = SnapEndpointsOrthogonally(pStart, pEnd, orthoGrid, ctx.AxisU, ctx.AxisN);
+                return TightenOrthogonalPath(snapped, ctx, pipeOdDrw * 0.40);
             }
         }
 
-        private static List<Point3d> SmoothPathStrictlyInside(List<Point3d> pts, FireObstacleRouterContext obsCtx, double extraMarginDrw)
+        /// <summary>
+        /// يضبط أول وآخر ضلع في المسار المتعامد بحيث ينطلق من pStart وينتهي عند pEnd بزاوية 90° نظيفة بدون أي خط مائل
+        /// </summary>
+        private static List<Point3d> SnapEndpointsOrthogonally(
+            Point3d pStart, Point3d pEnd, List<Point3d> gridCorners, Vector3d axisU, Vector3d axisN)
+        {
+            if (gridCorners == null || gridCorners.Count < 2)
+                return BuildClean2LegOrtho(pStart, pEnd, axisU, axisN, 15.0);
+
+            var pts = new List<Point3d>(gridCorners);
+
+            // ضبط بداية المسار على إحداثي pStart مع الحفاظ على تعامد أول ضلع
+            Vector3d seg0 = pts[1] - pts[0];
+            if (seg0.Length > 1e-3)
+            {
+                bool alongU = Math.Abs(seg0.GetNormal().DotProduct(axisU)) >= 0.7;
+                Vector3d runAx = alongU ? axisU : axisN;
+                double dRun = (pts[1] - pStart).DotProduct(runAx);
+                Point3d alignedNext = pStart + runAx * dRun;
+                pts[0] = pStart;
+                pts[1] = alignedNext;
+            }
+            else
+            {
+                pts[0] = pStart;
+            }
+
+            // ضبط نهاية المسار على إحداثي pEnd مع الحفاظ على تعامد آخر ضلع
+            int last = pts.Count - 1;
+            Vector3d segLast = pts[last] - pts[last - 1];
+            if (segLast.Length > 1e-3 && last >= 2)
+            {
+                bool alongU = Math.Abs(segLast.GetNormal().DotProduct(axisU)) >= 0.7;
+                Vector3d runAx = alongU ? axisU : axisN;
+                double dRun = (pts[last - 1] - pEnd).DotProduct(runAx);
+                Point3d alignedPrev = pEnd + runAx * dRun;
+                pts[last - 1] = alignedPrev;
+                pts[last] = pEnd;
+            }
+            else
+            {
+                pts[last] = pEnd;
+            }
+
+            // التأكد أن كل ضلعين متتاليين متعامدان 100% على (axisU, axisN)
+            var strictlyOrtho = new List<Point3d> { pts[0] };
+            for (int i = 1; i < pts.Count; i++)
+            {
+                Point3d prev = strictlyOrtho[strictlyOrtho.Count - 1];
+                Point3d cur = pts[i];
+                double dU = (cur - prev).DotProduct(axisU);
+                double dN = (cur - prev).DotProduct(axisN);
+                if (Math.Abs(dU) > 5.0 && Math.Abs(dN) > 5.0)
+                    strictlyOrtho.Add(prev + axisU * dU);
+                strictlyOrtho.Add(cur);
+            }
+            return SimplifyOrthogonalPolyline(strictlyOrtho, 15.0);
+        }
+
+        /// <summary>
+        /// يختصر أي تعرجات متعامدة زائدة إلى زوايا 90° نظيفة (L-Bend) بدون إنشاء أي خطوط مائلة على الإطلاق!
+        /// </summary>
+        private static List<Point3d> TightenOrthogonalPath(List<Point3d> pts, FireObstacleRouterContext obsCtx, double extraMarginDrw)
         {
             if (pts == null || pts.Count <= 2) return pts;
-            var smoothed = new List<Point3d> { pts[0] };
-            int i = 0;
-            while (i < pts.Count - 1)
+            Vector3d axU = obsCtx != null ? obsCtx.AxisU : Vector3d.XAxis;
+            Vector3d axN = obsCtx != null ? obsCtx.AxisN : Vector3d.YAxis;
+            double tol = Math.Max(extraMarginDrw * 0.4, 15.0);
+
+            var cur = SimplifyOrthogonalPolyline(pts, tol);
+            bool improved = true;
+            int pass = 0;
+
+            while (improved && cur.Count > 3 && pass++ < 8)
             {
-                int farthest = i + 1;
-                for (int j = pts.Count - 1; j > i + 1; j--)
+                improved = false;
+                for (int i = 0; i < cur.Count - 2; i++)
                 {
-                    if (IsSegmentStrictlyClear(pts[i], pts[j], obsCtx, extraMarginDrw))
+                    for (int j = cur.Count - 1; j >= i + 2; j--)
                     {
-                        farthest = j;
-                        break;
+                        Point3d a = cur[i], b = cur[j];
+                        // جرّب استبدال السلسلة بين i و j بضلع مستقيم متعامد أو زاوية 90° واحدة فقط (L-Corner)
+                        double dU = (b - a).DotProduct(axU);
+                        double dN = (b - a).DotProduct(axN);
+
+                        if ((Math.Abs(dU) < tol || Math.Abs(dN) < tol) && IsSegmentStrictlyClear(a, b, obsCtx, extraMarginDrw))
+                        {
+                            var next = new List<Point3d>();
+                            for (int k = 0; k <= i; k++) next.Add(cur[k]);
+                            for (int k = j; k < cur.Count; k++) next.Add(cur[k]);
+                            cur = SimplifyOrthogonalPolyline(next, tol);
+                            improved = true;
+                            break;
+                        }
+
+                        if (j >= i + 3)
+                        {
+                            Point3d corner1 = a + axU * dU;
+                            Point3d corner2 = a + axN * dN;
+                            if (IsSegmentStrictlyClear(a, corner1, obsCtx, extraMarginDrw) &&
+                                IsSegmentStrictlyClear(corner1, b, obsCtx, extraMarginDrw))
+                            {
+                                var next = new List<Point3d>();
+                                for (int k = 0; k <= i; k++) next.Add(cur[k]);
+                                next.Add(corner1);
+                                for (int k = j; k < cur.Count; k++) next.Add(cur[k]);
+                                cur = SimplifyOrthogonalPolyline(next, tol);
+                                improved = true;
+                                break;
+                            }
+                            if (IsSegmentStrictlyClear(a, corner2, obsCtx, extraMarginDrw) &&
+                                IsSegmentStrictlyClear(corner2, b, obsCtx, extraMarginDrw))
+                            {
+                                var next = new List<Point3d>();
+                                for (int k = 0; k <= i; k++) next.Add(cur[k]);
+                                next.Add(corner2);
+                                for (int k = j; k < cur.Count; k++) next.Add(cur[k]);
+                                cur = SimplifyOrthogonalPolyline(next, tol);
+                                improved = true;
+                                break;
+                            }
+                        }
                     }
+                    if (improved) break;
                 }
-                smoothed.Add(pts[farthest]);
-                i = farthest;
             }
-            return SimplifyOrthogonalPolyline(smoothed, Math.Max(extraMarginDrw * 0.5, 1e-3));
+            return cur;
         }
 
         private static List<Point3d> RouteSegmentAroundObstacles(
@@ -3934,8 +4064,11 @@ namespace HvacDuctPlugin
 
             Vector3d u = vec.GetNormal();
             Vector3d v = new Vector3d(-u.Y, u.X, 0.0);
-            double clr = obsCtx.ClearanceDrw + pipeOdDrw * 0.5;
-            double minEndLeg = Math.Max(pipeOdDrw * 1.2, obsCtx.ClearanceDrw * 0.35);
+
+            // triggerClr: مسافة تفعيل الالتفاف (التعارض الفعلي)، bypassClr: مسافة الأمان الكاملة عند الالتفاف بـ 4 كيعان 90°
+            double triggerClr = GetObstacleTriggerClearance(obsCtx) + pipeOdDrw * 0.5;
+            double bypassClr = Math.Max(obsCtx.ClearanceDrw, triggerClr) + pipeOdDrw * 0.55 + Math.Max(pipeOdDrw * 0.15, 1.0);
+            double minEndLeg = Math.Max(pipeOdDrw * 0.9, obsCtx.WallInsetDrw * 0.35);
 
             var hits = new List<(double UMin, double UMax, double VMin, double VMax, int ObsIdx)>();
             for (int oi = 0; oi < obsCtx.Obstacles.Count; oi++)
@@ -3953,10 +4086,13 @@ namespace HvacDuctPlugin
                     if (pv < vMin) vMin = pv;
                     if (pv > vMax) vMax = pv;
                 }
-                double iuMin = uMin - clr, iuMax = uMax + clr;
-                double ivMin = vMin - clr, ivMax = vMax + clr;
-                if (iuMax > minEndLeg * 0.3 && iuMin < len - minEndLeg * 0.3 && ivMin < -1e-3 && ivMax > 1e-3)
-                    hits.Add((iuMin, iuMax, ivMin, ivMax, oi));
+
+                // فحص التعارض بمسافة التفعيل الحقيقية
+                if (uMax + triggerClr > 1e-3 && uMin - triggerClr < len - 1e-3 &&
+                    vMin - triggerClr < -1e-3 && vMax + triggerClr > 1e-3)
+                {
+                    hits.Add((uMin - bypassClr, uMax + bypassClr, vMin - bypassClr, vMax + bypassClr, oi));
+                }
             }
 
             if (hits.Count == 0)
@@ -3964,12 +4100,13 @@ namespace HvacDuctPlugin
 
             hits = hits.OrderBy(h => h.UMin).ToList();
 
+            // دمج الأعمدة المتقاربة على نفس الخط في التفاف واحد نظيف بـ 4 كيعان 90° بدلاً من تكرار الكيعان
             var merged = new List<(double UMin, double UMax, double VMin, double VMax, int ObsIdx)> { hits[0] };
             for (int hi = 1; hi < hits.Count; hi++)
             {
                 var prev = merged[merged.Count - 1];
                 var cur = hits[hi];
-                if (cur.UMin <= prev.UMax + Math.Max(clr * 1.5, obsCtx.LaneStepDrw * 1.5))
+                if (cur.UMin <= prev.UMax + Math.Max(bypassClr * 1.5, obsCtx.LaneStepDrw * 1.5))
                 {
                     merged[merged.Count - 1] = (
                         prev.UMin,
@@ -4011,11 +4148,16 @@ namespace HvacDuctPlugin
                 long laneKey = ((long)h.ObsIdx << 4) | ((long)orientBucket << 1) | (side > 0 ? 1L : 0L);
                 obsCtx.LaneCounters.TryGetValue(laneKey, out int laneIdx);
                 obsCtx.LaneCounters[laneKey] = laneIdx + 1;
-                double stagger = Math.Min(laneIdx, 5) * laneStep;
+                double stagger = Math.Min(laneIdx, 4) * laneStep;
 
                 double uA = Math.Max(minEndLeg, h.UMin - stagger);
                 double uB = Math.Min(len - minEndLeg, h.UMax + stagger);
-                if (uB <= uA + minEndLeg * 0.5) continue;
+                if (uB <= uA + minEndLeg * 0.4)
+                {
+                    uA = Math.Min(len * 0.25, Math.Max(minEndLeg * 0.5, h.UMin));
+                    uB = Math.Max(len * 0.75, Math.Min(len - minEndLeg * 0.5, h.UMax));
+                    if (uB <= uA + 10.0) continue;
+                }
 
                 double vBypass = side > 0 ? (h.VMax + stagger) : (h.VMin - stagger);
 
@@ -4054,13 +4196,28 @@ namespace HvacDuctPlugin
             if (IsSegmentStrictlyClear(p1, p2, obsCtx, pipeOdDrw * 0.5))
                 return new List<Point3d> { p1, p2 };
 
+            // الأولوية الأولى دائماً: التفاف متعامد نظيف بـ 4 كيعان 90° حول الأعمدة والحواجز طالما المسار داخل الـ Polyline
             if (!SegmentExitsOuterPoly(p1, p2, obsCtx) && obsCtx.HasObstacles)
             {
                 var detour = RouteSegmentAroundObstacles(p1, p2, obsCtx, pipeOdDrw, 0);
-                if (detour.Count > 2 && IsPolylineStrictlyClear(detour, obsCtx, pipeOdDrw * 0.35))
-                    return detour;
+                if (detour.Count > 2)
+                {
+                    bool staysInPoly = true;
+                    for (int i = 0; i < detour.Count - 1; i++)
+                    {
+                        if (SegmentExitsOuterPoly(detour[i], detour[i + 1], obsCtx))
+                        {
+                            staysInPoly = false;
+                            break;
+                        }
+                    }
+                    // نتحقق من عدم اصطدام المسار الملتف بجسم عمود/حاجز آخر فقط (بدون رفضه بسبب هامش زائد عند البداية والنهاية)
+                    if (staysInPoly && IsPolylineStrictlyClear(detour, obsCtx, pipeOdDrw * 0.15))
+                        return detour;
+                }
             }
 
+            // الأولوية الثانية (عند الخروج من حدود Polyline غير قائم أو تداخل حواجز معقدة): شبكة A* متعامدة 100% (90° فقط)
             if (obsCtx.OuterPoly != null && obsCtx.OuterPoly.Count >= 3)
             {
                 if (obsCtx.GridRouter == null)
@@ -4092,6 +4249,18 @@ namespace HvacDuctPlugin
             var legB = BuildClean2LegOrtho(a, b, secondAxis, firstAxis, minLeg);
             if (IsPolylineStrictlyClear(legB, obsCtx, pipeOdDrw * 0.45))
                 return legB;
+
+            // توجيه كل ضلع من المسار المتعامد بشكل مستقل بـ 90° قبل اللجوء لـ A*
+            var routedLegsA = new List<Point3d> { legA[0] };
+            bool legsAOk = true;
+            for (int i = 0; i < legA.Count - 1; i++)
+            {
+                var sub = RouteSegmentStrictlyInside(legA[i], legA[i + 1], obsCtx, pipeOdDrw);
+                if (sub == null || sub.Count < 2) { legsAOk = false; break; }
+                for (int k = 1; k < sub.Count; k++) routedLegsA.Add(sub[k]);
+            }
+            if (legsAOk && routedLegsA.Count >= 2)
+                return TightenOrthogonalPath(routedLegsA, obsCtx, pipeOdDrw * 0.35);
 
             return RouteSegmentStrictlyInside(a, b, obsCtx, pipeOdDrw);
         }
