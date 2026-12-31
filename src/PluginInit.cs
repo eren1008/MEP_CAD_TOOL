@@ -90,30 +90,96 @@ namespace HvacDuctPlugin
         private readonly List<RibbonPanel> _designPanels = new List<RibbonPanel>();
         private readonly List<RibbonPanel> _shopPanels = new List<RibbonPanel>();
 
+        private bool _uiBootstrapped = false;
+
+        private static void WriteStartupLog(string msg)
+        {
+            try
+            {
+                string dir = System.IO.Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "MepCadTool");
+                System.IO.Directory.CreateDirectory(dir);
+                string path = System.IO.Path.Combine(dir, "startup_log.txt");
+                string line = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {msg}{Environment.NewLine}";
+                System.IO.File.AppendAllText(path, line);
+            }
+            catch { }
+        }
+
         public void Initialize()
         {
             lock (_initLock)
             {
                 if (_initialized) return;
                 _instance = this;
-                AcadApp.Idle += OnAutoCadIdle;
                 _initialized = true;
             }
+
+            try
+            {
+                string asmLoc = System.Reflection.Assembly.GetExecutingAssembly().Location;
+                WriteStartupLog($"Initialize() called | AutoCAD={AcadApp.Version} | .NET={Environment.Version} | DLL={asmLoc}");
+            }
+            catch { }
+
+            try { AcadApp.Idle += OnAutoCadIdle; } catch (SysException ex) { WriteStartupLog("Idle hook error: " + ex.Message); }
+            try { ComponentManager.ItemInitialized += OnComponentItemInitialized; } catch { }
+
+            // Start watcher immediately so the Ribbon tab is guaranteed to appear even if Idle fires before Ribbon is ready
+            try { StartTabAndStartupAuthWatcher(); } catch (SysException ex) { WriteStartupLog("Watcher start error: " + ex.Message); }
+            try
+            {
+                if (ComponentManager.Ribbon != null)
+                    BootstrapUiAndServices();
+            }
+            catch (SysException ex) { WriteStartupLog("Immediate bootstrap error: " + ex.Message); }
+        }
+
+        private void OnComponentItemInitialized(object sender, RibbonItemEventArgs e)
+        {
+            try
+            {
+                if (ComponentManager.Ribbon != null)
+                {
+                    ComponentManager.ItemInitialized -= OnComponentItemInitialized;
+                    BootstrapUiAndServices();
+                }
+            }
+            catch { }
         }
 
         private void OnAutoCadIdle(object sender, EventArgs e)
         {
             if (ComponentManager.Ribbon != null)
             {
-                AcadApp.Idle -= OnAutoCadIdle;
-                try { EnsureAllRibbonTabs(); } catch { }
-                try { MepSmartOverruleAndHoverHost.Register(); } catch { }
-                try { MepFlowDuctContextMenuManager.Register(); } catch { }
-                try { MepTopDuctBarManager.Register(); } catch { }
-                try { MepDuctTabSelectManager.Register(); } catch { }
-                try { StatusBarModeIndicator.Initialize(); } catch { }
-                StartTabAndStartupAuthWatcher();
+                try { AcadApp.Idle -= OnAutoCadIdle; } catch { }
+                BootstrapUiAndServices();
             }
+        }
+
+        private void BootstrapUiAndServices()
+        {
+            if (_uiBootstrapped)
+            {
+                try { EnsureAllRibbonTabs(); } catch { }
+                return;
+            }
+            _uiBootstrapped = true;
+
+            try { EnsureAllRibbonTabs(); } catch (SysException ex) { WriteStartupLog("EnsureAllRibbonTabs error: " + ex); }
+            try { MepSmartOverruleAndHoverHost.Register(); } catch (SysException ex) { WriteStartupLog("SmartOverrule error: " + ex.Message); }
+            try { MepFlowDuctContextMenuManager.Register(); } catch (SysException ex) { WriteStartupLog("ContextMenu error: " + ex.Message); }
+            try { MepTopDuctBarManager.Register(); } catch (SysException ex) { WriteStartupLog("TopBar error: " + ex.Message); }
+            try { MepDuctTabSelectManager.Register(); } catch (SysException ex) { WriteStartupLog("TabSelect error: " + ex.Message); }
+            try { StatusBarModeIndicator.Initialize(); } catch (SysException ex) { WriteStartupLog("StatusBar error: " + ex.Message); }
+
+            try
+            {
+                var doc = AcadApp.DocumentManager?.MdiActiveDocument;
+                doc?.Editor?.WriteMessage($"\n[MEP CAD Tool v{LicenseConfig.CurrentVersion}] Loaded successfully (AutoCAD {AcadApp.Version}).\n");
+            }
+            catch { }
         }
 
         public static void RestoreAllTabsNow()
@@ -130,6 +196,7 @@ namespace HvacDuctPlugin
 
         private void StartTabAndStartupAuthWatcher()
         {
+            if (_tabWatcher != null) return;
             _tabWatcher = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(900) };
             _tabWatcher.Tick += OnTabWatcherTick;
             _tabWatcher.Start();
@@ -140,9 +207,12 @@ namespace HvacDuctPlugin
             try
             {
                 var curRibbon = ComponentManager.Ribbon;
-                if (curRibbon != null && curRibbon.FindTab("HVAC_MEP_COMBINED_TAB") == null)
+                if (curRibbon != null)
                 {
-                    EnsureAllRibbonTabs();
+                    if (!_uiBootstrapped)
+                        BootstrapUiAndServices();
+                    else if (curRibbon.FindTab("HVAC_MEP_COMBINED_TAB") == null)
+                        EnsureAllRibbonTabs();
                 }
 
                 if (!_startupAuthShown)
@@ -327,6 +397,7 @@ namespace HvacDuctPlugin
             try
             {
                 AcadApp.Idle -= OnAutoCadIdle;
+                ComponentManager.ItemInitialized -= OnComponentItemInitialized;
                 if (_tabWatcher != null)
                 {
                     _tabWatcher.Stop();
