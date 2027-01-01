@@ -92,10 +92,11 @@ jobs:
           }
           Write-Host "Validated PackageContents.xml: SchemaVersion=$($parsed.ApplicationPackage.SchemaVersion), AppVersion=$($parsed.ApplicationPackage.AppVersion)"
 
-          # 3. Update Inno Setup script
+          # 3. Update Inno Setup script (Version + Always-On Manifest URL)
           $issPath = "Installer/MepCadInstaller.iss"
           $iss = Get-Content $issPath -Raw -Encoding UTF8
           $iss = $iss -replace '#define MyAppVersion "[^"]*"', "#define MyAppVersion `"$ver`""
+          $iss = $iss -replace '#define MyManifestUrl "[^"]*"', "#define MyManifestUrl `"$manifestUrl`""
           Set-Content $issPath $iss -Encoding UTF8
 
           Write-Host "Stamped version $ver | Manifest URL: $manifestUrl"
